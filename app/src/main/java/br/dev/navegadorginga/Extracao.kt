@@ -77,7 +77,17 @@ object Extracao {
         } else {
             html
         }
-        return extrairBlocos(fonte)
+        val blocos = extrairBlocos(fonte)
+        // O <title> fica no <head>, fora do <main>/<article>: sem
+        // isto o PDF limpo e o JSON perdiam o titulo da pagina.
+        if (blocos.none { it.tipo == "titulo" }) {
+            val titulo = Regex("(?is)<title[^>]*>(.*?)</title\\s*>")
+                .find(htmlBruto)?.groupValues?.get(1)?.let { textoVisivel(it) }
+            if (!titulo.isNullOrBlank()) {
+                return listOf(Bloco("titulo", titulo)) + blocos
+            }
+        }
+        return blocos
     }
 
     /** Maior <article>/<main> da pagina, se existir. */
@@ -290,5 +300,231 @@ object Extracao {
         } catch (e: Exception) {
             null
         }
+    }
+
+    // ------------------------------------------- web scraping manual
+    //
+    // Ferramentas do menu do Sandro sobre a pagina ja aberta.
+    // Funcoes puras e testaveis; quem chama e so o toque dele.
+
+    data class ResultadoSeletor(
+        val tag: String,
+        val texto: String,
+        val href: String = "",
+        val src: String = "",
+    )
+
+    const val MAX_TABELAS = 20
+    const val MAX_LINHAS_TABELA = 500
+    const val MAX_COLUNAS_TABELA = 50
+    const val MAX_IMAGENS = 500
+    const val MAX_RESULTADOS_SELETOR = 200
+
+    /** Tabelas da pagina: lista de tabelas, linhas e celulas. */
+    fun tabelasDaPagina(htmlBruto: String): List<List<List<String>>> {
+        val html = htmlBruto.take(2_000_000)
+        val tabelas = mutableListOf<List<List<String>>>()
+        val padraoTabela = Regex("(?is)<table\\b[^>]*>(.*?)</table\\s*>")
+        val padraoLinha = Regex("(?is)<tr\\b[^>]*>(.*?)</tr\\s*>")
+        val padraoCelula = Regex("(?is)<t[dh]\\b[^>]*>(.*?)</t[dh]\\s*>")
+        for (t in padraoTabela.findAll(html)) {
+            val linhas = mutableListOf<List<String>>()
+            for (l in padraoLinha.findAll(t.groupValues[1])) {
+                val celulas = padraoCelula.findAll(l.groupValues[1])
+                    .map { textoVisivel(it.groupValues[1]).take(2_000) }
+                    .take(MAX_COLUNAS_TABELA).toList()
+                if (celulas.isNotEmpty()) linhas.add(celulas)
+                if (linhas.size >= MAX_LINHAS_TABELA) break
+            }
+            if (linhas.isNotEmpty()) tabelas.add(linhas)
+            if (tabelas.size >= MAX_TABELAS) break
+        }
+        return tabelas
+    }
+
+    /** CSV com escape RFC 4180: aspas dobradas, campo citado se preciso. */
+    fun tabelaParaCsv(linhas: List<List<String>>): String {
+        fun campo(valor: String): String {
+            // Neutraliza formula de planilha (=, +, -, @ no inicio).
+            val seguro = if (valor.isNotEmpty() && valor[0] in "=+-@\t\r") {
+                "'$valor"
+            } else {
+                valor
+            }
+            return if (seguro.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) {
+                "\"" + seguro.replace("\"", "\"\"") + "\""
+            } else {
+                seguro
+            }
+        }
+        return linhas.joinToString("\r\n") { linha ->
+            linha.joinToString(",") { campo(it) }
+        } + "\r\n"
+    }
+
+    /** Imagens da pagina (alt + URL resolvida), sem repetir URL. */
+    fun imagensDaPagina(htmlBruto: String, urlBase: String): List<Pair<String, String>> {
+        val html = htmlBruto.take(2_000_000)
+        val vistos = LinkedHashSet<String>()
+        val imagens = mutableListOf<Pair<String, String>>()
+        val padraoImg = Regex("(?is)<img\\b([^>]*)>")
+        fun atributo(attrs: String, nome: String): String {
+            val m = Regex("(?is)\\b$nome\\s*=\\s*[\"']([^\"']*)[\"']").find(attrs)
+            return decodificarEntidades(m?.groupValues?.get(1).orEmpty()).trim()
+        }
+        for (m in padraoImg.findAll(html)) {
+            val attrs = m.groupValues[1]
+            var fonte = atributo(attrs, "src")
+            if (fonte.isBlank()) fonte = atributo(attrs, "data-src")
+            if (fonte.isBlank()) {
+                val srcset = atributo(attrs, "srcset")
+                fonte = srcset.substringBefore(',').trim().substringBefore(' ')
+            }
+            val resolvida = resolverLink(urlBase, fonte) ?: continue
+            if (!vistos.add(resolvida)) continue
+            imagens.add(atributo(attrs, "alt").take(300) to resolvida)
+            if (imagens.size >= MAX_IMAGENS) break
+        }
+        return imagens
+    }
+
+    /** Metadados <meta name/property=... content=...>, qualquer ordem. */
+    fun metadadosDaPagina(htmlBruto: String): Map<String, String> {
+        val html = htmlBruto.take(2_000_000)
+        val meta = LinkedHashMap<String, String>()
+        val padrao = Regex("(?is)<meta\\b([^>]*)>")
+        fun atributo(attrs: String, nome: String): String {
+            val m = Regex("(?is)\\b$nome\\s*=\\s*[\"']([^\"']*)[\"']").find(attrs)
+            return decodificarEntidades(m?.groupValues?.get(1).orEmpty()).trim()
+        }
+        for (m in padrao.findAll(html)) {
+            val attrs = m.groupValues[1]
+            val chave = atributo(attrs, "name").ifBlank { atributo(attrs, "property") }
+                .lowercase()
+            val valor = atributo(attrs, "content")
+            if (chave.isBlank() || valor.isBlank()) continue
+            if (chave == "description" || chave.startsWith("og:") ||
+                chave.startsWith("twitter:") || chave == "author" || chave == "keywords"
+            ) {
+                meta.putIfAbsent(chave, valor.take(1_000))
+            }
+            if (meta.size >= 40) break
+        }
+        return meta
+    }
+
+    fun escaparJson(texto: String): String {
+        val sb = StringBuilder()
+        for (c in texto) {
+            when (c) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (c.code < 0x20) {
+                    sb.append(String.format("\\u%04x", c.code))
+                } else {
+                    sb.append(c)
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun jsonTexto(texto: String): String = "\"" + escaparJson(texto) + "\""
+
+    /**
+     * JSON estruturado da pagina aberta: titulo, URL, metadados,
+     * titulos, links, imagens, tabelas e texto principal.
+     */
+    fun dadosDaPaginaJson(html: String, url: String): String {
+        val blocos = blocosDeLeitura(html)
+        val titulo = blocos.firstOrNull { it.tipo == "titulo" }?.texto.orEmpty()
+        val titulos = blocos.filter { it.tipo.startsWith("h") }
+            .take(200)
+            .joinToString(",\n    ") {
+                "{\"nivel\": ${it.tipo.removePrefix("h")}, \"texto\": ${jsonTexto(it.texto)}}"
+            }
+        val links = linksDaPagina(html, url).joinToString(",\n    ") {
+            "{\"texto\": ${jsonTexto(it.first)}, \"url\": ${jsonTexto(it.second)}}"
+        }
+        val imagens = imagensDaPagina(html, url).joinToString(",\n    ") {
+            "{\"alt\": ${jsonTexto(it.first)}, \"url\": ${jsonTexto(it.second)}}"
+        }
+        val tabelas = tabelasDaPagina(html).joinToString(",\n    ") { tabela ->
+            "[" + tabela.joinToString(", ") { linha ->
+                "[" + linha.joinToString(", ") { jsonTexto(it) } + "]"
+            } + "]"
+        }
+        val meta = metadadosDaPagina(html).entries.joinToString(",\n    ") {
+            "${jsonTexto(it.key)}: ${jsonTexto(it.value)}"
+        }
+        val textoPrincipal = blocos.filter { it.tipo != "titulo" }
+            .joinToString("\n") { it.texto }.take(30_000)
+        return """
+        {
+          "titulo": ${jsonTexto(titulo)},
+          "url": ${jsonTexto(url)},
+          "metadados": {
+            $meta
+          },
+          "titulos": [
+            $titulos
+          ],
+          "links": [
+            $links
+          ],
+          "imagens": [
+            $imagens
+          ],
+          "tabelas": [
+            $tabelas
+          ],
+          "texto_principal": ${jsonTexto(textoPrincipal)}
+        }
+        """.trimIndent() + "\n"
+    }
+
+    /** Saida em texto dos resultados de um seletor CSS. */
+    fun resultadosSeletorParaTexto(
+        seletor: String,
+        resultados: List<ResultadoSeletor>,
+    ): String {
+        val sb = StringBuilder()
+        sb.append("# Seletor: ").append(seletor).append("\n")
+        sb.append("# ").append(resultados.size).append(" elemento(s)\n\n")
+        for ((i, r) in resultados.take(MAX_RESULTADOS_SELETOR).withIndex()) {
+            sb.append(i + 1).append(". <").append(r.tag).append("> ")
+                .append(r.texto.take(2_000)).append("\n")
+            if (r.href.isNotBlank()) sb.append("   ").append(r.href).append("\n")
+            if (r.src.isNotBlank()) sb.append("   ").append(r.src).append("\n")
+        }
+        return sb.toString()
+    }
+
+    /** Saida em JSON dos resultados de um seletor CSS. */
+    fun resultadosSeletorParaJson(
+        seletor: String,
+        url: String,
+        resultados: List<ResultadoSeletor>,
+    ): String {
+        val itens = resultados.take(MAX_RESULTADOS_SELETOR).joinToString(",\n    ") { r ->
+            val extras = buildString {
+                if (r.href.isNotBlank()) append(", \"href\": ${jsonTexto(r.href)}")
+                if (r.src.isNotBlank()) append(", \"src\": ${jsonTexto(r.src)}")
+            }
+            "{\"tag\": ${jsonTexto(r.tag)}, \"texto\": ${jsonTexto(r.texto.take(2_000))}$extras}"
+        }
+        return """
+        {
+          "seletor": ${jsonTexto(seletor)},
+          "url": ${jsonTexto(url)},
+          "total": ${resultados.size},
+          "resultados": [
+            $itens
+          ]
+        }
+        """.trimIndent() + "\n"
     }
 }

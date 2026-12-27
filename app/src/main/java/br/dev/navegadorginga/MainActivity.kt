@@ -1,7 +1,6 @@
 package br.dev.navegadorginga
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -47,6 +46,15 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.app.Dialog
+import android.content.res.Configuration
+import android.graphics.drawable.GradientDrawable
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.CheckBox
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -77,6 +85,7 @@ class MainActivity : Activity() {
 
     private var webViewRapido: WebView? = null
     private val sessao = Logic.Sessao()
+    private var ignorarInterruptor = false
     private val relogio = Handler(Looper.getMainLooper())
     private val registro = ArrayDeque<String>()
 
@@ -85,6 +94,13 @@ class MainActivity : Activity() {
 
     @Volatile
     private var carregandoRapido = false
+
+    // Ultima leitura (modo 2 ou 3): id curto -> rotulo, para o clique
+    // sensivel confirmar mesmo quando o comando vem so com o id, e
+    // para transferir clique/digitacao do modo 2 para a tela visivel.
+    @Volatile private var mapaElementos: Map<String, String> = emptyMap()
+    @Volatile private var origemMapa: Int = 3
+    @Volatile private var urlMapa: String = ""
 
     private val servidor = ControlServer(
         sessaoAtiva = { sessao.ativa(SystemClock.elapsedRealtime()) },
@@ -110,29 +126,158 @@ class MainActivity : Activity() {
         tratarIntent(intent)
     }
 
-    private fun montarInterface() {
-        val raiz = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+    // ------------------------------------------------- tema / visual
+    //
+    // Interface programatica leve, sem biblioteca: cores proprias,
+    // claro/escuro seguindo o sistema, icones vetoriais proprios.
+
+    private val escuro: Boolean
+        get() = (resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private val corFundo get() = if (escuro) 0xFF121417.toInt() else 0xFFF4F6F8.toInt()
+    private val corSuperficie get() = if (escuro) 0xFF1D2026.toInt() else 0xFFFFFFFF.toInt()
+    private val corTexto get() = if (escuro) 0xFFF2F3F5.toInt() else 0xFF17191D.toInt()
+    private val corSuave get() = if (escuro) 0xFFA7ADB8.toInt() else 0xFF5C6572.toInt()
+    private val corBorda get() = if (escuro) 0xFF2C3038.toInt() else 0xFFE1E6EC.toInt()
+    private val corDestaque get() = if (escuro) 0xFF35C4A5.toInt() else 0xFF0E7C66.toInt()
+    private val corDestaqueFundo get() = if (escuro) 0xFF173B33.toInt() else 0xFFE2F2ED.toInt()
+
+    private fun dp(valor: Int): Int =
+        (valor * resources.displayMetrics.density).toInt()
+
+    private fun fundoArredondado(cor: Int, raio: Int, borda: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(cor)
+            cornerRadius = dp(raio).toFloat()
+            if (borda != null) setStroke(dp(1), borda)
+        }
+
+    private fun botaoIcone(icone: Int, descricao: String, acao: () -> Unit): ImageButton =
+        ImageButton(this).apply {
+            setImageResource(icone)
+            setColorFilter(corTexto)
+            contentDescription = descricao
+            background = null
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            setOnClickListener { acao() }
+        }
+
+    private fun textoEstilo(
+        texto: String, tamanho: Float, cor: Int, negrito: Boolean = false,
+    ): TextView = TextView(this).apply {
+        text = texto
+        textSize = tamanho
+        setTextColor(cor)
+        if (negrito) typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        includeFontPadding = false
+    }
+
+    /** Dialogo no padrao visual do app (nada de dialogo cru). */
+    private fun dialogoPadrao(
+        titulo: String,
+        mensagem: String? = null,
+        conteudo: View? = null,
+        botoes: List<Triple<String, Boolean, () -> Unit>>,
+        aoCancelar: (() -> Unit)? = null,
+    ): Dialog {
+        val dialogo = Dialog(this)
+        dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val caixa = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = fundoArredondado(corSuperficie, 20)
+            setPadding(dp(24), dp(22), dp(24), dp(16))
+        }
+        caixa.addView(textoEstilo(titulo, 19f, corTexto, negrito = true))
+        if (!mensagem.isNullOrBlank()) {
+            caixa.addView(textoEstilo(mensagem, 15f, corSuave).apply {
+                setPadding(0, dp(10), 0, 0)
+                setLineSpacing(0f, 1.25f)
+            })
+        }
+        if (conteudo != null) {
+            caixa.addView(conteudo.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(16) }
+            })
+        }
+        val linhaBotoes = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, dp(20), 0, 0)
+        }
+        for ((rotulo, principal, acao) in botoes) {
+            linhaBotoes.addView(Button(this).apply {
+                text = rotulo
+                isAllCaps = false
+                textSize = 15f
+                minHeight = dp(48)
+                setPadding(dp(18), 0, dp(18), 0)
+                if (principal) {
+                    background = fundoArredondado(corDestaque, 24)
+                    setTextColor(if (escuro) 0xFF06231C.toInt() else 0xFFFFFFFF.toInt())
+                } else {
+                    background = fundoArredondado(corSuperficie, 24, corBorda)
+                    setTextColor(corTexto)
+                }
+                val margem = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)
+                ).apply { leftMargin = dp(10) }
+                layoutParams = margem
+                setOnClickListener { dialogo.dismiss(); acao() }
+            })
+        }
+        caixa.addView(linhaBotoes)
+        dialogo.setContentView(caixa)
+        dialogo.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setLayout(
+                (resources.displayMetrics.widthPixels * 0.92).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        if (aoCancelar != null) dialogo.setOnCancelListener { aoCancelar() }
+        return dialogo
+    }
+
+    private fun montarInterface() {
+        val raiz = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(corFundo)
+        }
+
+        // Barra superior: navegacao, endereco arredondado, acoes.
         val barra = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(corSuperficie)
+            setPadding(dp(4), dp(6), dp(4), dp(6))
         }
-        fun botao(rotulo: String, acao: () -> Unit): Button =
-            Button(this).apply {
-                text = rotulo
-                minWidth = 0
-                setPadding(18, 6, 18, 6)
-                setOnClickListener { acao() }
-            }
-        barra.addView(botao("◀") { if (webView.canGoBack()) webView.goBack() })
-        barra.addView(botao("▶") { if (webView.canGoForward()) webView.goForward() })
-        barra.addView(botao("⟳") { webView.reload() })
-
+        barra.addView(botaoIcone(R.drawable.ic_voltar, "Voltar") {
+            if (webView.canGoBack()) webView.goBack()
+        })
+        barra.addView(botaoIcone(R.drawable.ic_avancar, "Avancar") {
+            if (webView.canGoForward()) webView.goForward()
+        })
+        barra.addView(botaoIcone(R.drawable.ic_recarregar, "Recarregar") {
+            webView.reload()
+        })
         barraEndereco = EditText(this).apply {
             hint = "Endereco ou busca"
             isSingleLine = true
+            textSize = 15f
+            setTextColor(corTexto)
+            setHintTextColor(corSuave)
+            background = fundoArredondado(corFundo, 24, corBorda)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             imeOptions = EditorInfo.IME_ACTION_GO
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { leftMargin = dp(4); rightMargin = dp(4) }
             setOnEditorActionListener { _, acao, evento ->
                 if (acao == EditorInfo.IME_ACTION_GO ||
                     (evento?.keyCode == KeyEvent.KEYCODE_ENTER &&
@@ -146,33 +291,57 @@ class MainActivity : Activity() {
             }
         }
         barra.addView(barraEndereco)
-        barra.addView(botao("↗") { compartilhar() })
-        barra.addView(botao("☰") { mostrarMenu() })
+        barra.addView(botaoIcone(R.drawable.ic_compartilhar, "Compartilhar link") {
+            compartilhar()
+        })
+        barra.addView(botaoIcone(R.drawable.ic_menu, "Menu") { mostrarMenu() })
         raiz.addView(barra)
 
+        // Linha do controle: interruptor, estado e tempo.
         val linhaSessao = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(16, 4, 16, 4)
+            setBackgroundColor(corSuperficie)
+            setPadding(dp(16), dp(2), dp(12), dp(8))
         }
         interruptor = Switch(this).apply {
             text = "Controle do Ginga"
+            textSize = 15f
+            setTextColor(corTexto)
             setOnCheckedChangeListener { _, ligado ->
-                if (ligado) abrirSessao() else fecharSessao("interruptor desligado")
+                if (ignorarInterruptor) return@setOnCheckedChangeListener
+                if (ligado) escolherDuracao(abrir = true)
+                else fecharSessao("interruptor desligado")
             }
         }
         linhaSessao.addView(interruptor)
         textoSessao = TextView(this).apply {
             text = "desligado"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(16, 0, 8, 0)
+            textSize = 14f
+            setTextColor(corSuave)
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            )
+            setPadding(dp(12), 0, dp(8), 0)
         }
         linhaSessao.addView(textoSessao)
-        linhaSessao.addView(botao("Renovar") {
-            if (sessao.ativa(SystemClock.elapsedRealtime())) {
-                sessao.renovar(SystemClock.elapsedRealtime())
-                registrar("Sessao de controle renovada pelo Sandro")
-                atualizarTextoSessao()
+        linhaSessao.addView(Button(this).apply {
+            text = "Tempo"
+            isAllCaps = false
+            textSize = 14f
+            minHeight = dp(40)
+            setPadding(dp(16), 0, dp(16), 0)
+            background = fundoArredondado(corSuperficie, 20, corBorda)
+            setTextColor(corDestaque)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)
+            )
+            setOnClickListener {
+                if (sessao.ativa(SystemClock.elapsedRealtime())) {
+                    escolherDuracao(abrir = false)
+                } else {
+                    avisar("Ligue o Controle do Ginga para escolher o tempo")
+                }
             }
         })
         raiz.addView(linhaSessao)
@@ -180,6 +349,12 @@ class MainActivity : Activity() {
         progresso = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
+            progressTintList = android.content.res.ColorStateList.valueOf(corDestaque)
+            progressBackgroundTintList =
+                android.content.res.ColorStateList.valueOf(corBorda)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(3)
+            )
         }
         raiz.addView(progresso)
 
@@ -231,6 +406,21 @@ class MainActivity : Activity() {
                 // Erro de certificado nunca e ignorado.
                 handler?.cancel()
                 registrar("Erro de certificado; pagina bloqueada")
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                pedido: WebResourceRequest?,
+            ): WebResourceResponse? {
+                // Pagina publica nao usa o celular como ponte para a
+                // rede interna via subrecurso/fetch.
+                val url = pedido?.url?.toString().orEmpty()
+                if (url.startsWith("http") && !Logic.urlPermitida(url)) {
+                    return WebResourceResponse(
+                        "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                return null
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -353,7 +543,11 @@ class MainActivity : Activity() {
     }
 
     private fun compartilhar() {
-        val url = webView.url ?: return
+        val url = webView.url
+        if (url.isNullOrBlank() || url == "about:blank") {
+            avisar("Abra uma pagina antes de compartilhar")
+            return
+        }
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_TEXT, url)
@@ -389,10 +583,160 @@ class MainActivity : Activity() {
 
     // -------------------------------------------------------- sessao
 
-    private fun abrirSessao() {
-        sessao.abrir(SystemClock.elapsedRealtime())
-        servidor.iniciar()
-        registrar("Sessao de controle aberta (30 min, porta ${ControlServer.PORTA})")
+    private fun preferenciaDuracao(): Int =
+        getSharedPreferences("ginga", MODE_PRIVATE)
+            .getInt("duracao_sessao_min", Logic.SESSAO_PADRAO_MIN)
+
+    private fun salvarPreferenciaDuracao(minutos: Int) {
+        getSharedPreferences("ginga", MODE_PRIVATE).edit()
+            .putInt("duracao_sessao_min", minutos).apply()
+    }
+
+    /**
+     * Ele escolhe o tempo exato que quiser (horas e minutos livres,
+     * ou ate desligar), ao ligar e com a sessao aberta. A ultima
+     * escolha vem preenchida como sugestao editavel. So o toque
+     * fisico dele chega aqui; comando remoto nao altera o tempo.
+     */
+    private fun escolherDuracao(abrir: Boolean) {
+        val salvo = preferenciaDuracao()
+        val minutosSugeridos = if (salvo == Logic.SESSAO_SEM_PRAZO) {
+            Logic.SESSAO_PADRAO_MIN
+        } else {
+            salvo
+        }
+        val campoHoras = EditText(this).apply {
+            hint = "horas"
+            textSize = 17f
+            setTextColor(corTexto)
+            setHintTextColor(corSuave)
+            background = fundoArredondado(corFundo, 14, corBorda)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            gravity = Gravity.CENTER
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText((minutosSugeridos / 60).toString())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val campoMinutos = EditText(this).apply {
+            hint = "minutos"
+            textSize = 17f
+            setTextColor(corTexto)
+            setHintTextColor(corSuave)
+            background = fundoArredondado(corFundo, 14, corBorda)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            gravity = Gravity.CENTER
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText((minutosSugeridos % 60).toString())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val linhaTempo = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(campoHoras)
+            addView(TextView(this@MainActivity).apply { text = " h  " })
+            addView(campoMinutos)
+            addView(TextView(this@MainActivity).apply { text = " min" })
+        }
+        val semPrazo = CheckBox(this).apply {
+            text = "Ate eu desligar (sem prazo)"
+            textSize = 15f
+            setTextColor(corTexto)
+            buttonTintList = android.content.res.ColorStateList.valueOf(corDestaque)
+            isChecked = salvo == Logic.SESSAO_SEM_PRAZO
+            setPadding(0, dp(14), 0, 0)
+        }
+        val caixa = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(linhaTempo)
+            addView(semPrazo)
+        }
+
+        fun minutosDigitados(): Int? {
+            if (semPrazo.isChecked) return Logic.SESSAO_SEM_PRAZO
+            val horas = campoHoras.text.toString().trim().toIntOrNull() ?: 0
+            val minutos = campoMinutos.text.toString().trim().toIntOrNull() ?: 0
+            val total = horas * 60 + minutos
+            return if (Logic.duracaoValida(total)) total else null
+        }
+        fun aplicar(estender: Boolean) {
+            val minutos = minutosDigitados()
+            if (minutos == null) {
+                avisar("Tempo invalido: digite mais que zero (maximo 30 dias)")
+                if (abrir) {
+                    ignorarInterruptor = true
+                    interruptor.isChecked = false
+                    ignorarInterruptor = false
+                    textoSessao.text = "desligado"
+                }
+                return
+            }
+            salvarPreferenciaDuracao(minutos)
+            when {
+                abrir -> abrirSessao(minutos)
+                estender && minutos != Logic.SESSAO_SEM_PRAZO -> {
+                    sessao.estender(minutos, SystemClock.elapsedRealtime())
+                    registrar(
+                        "Sandro estendeu a sessao por " + Logic.rotuloDuracao(minutos)
+                    )
+                    atualizarTextoSessao()
+                }
+                else -> {
+                    sessao.definirDuracao(minutos, SystemClock.elapsedRealtime())
+                    registrar(
+                        "Sandro trocou o tempo da sessao para " +
+                            Logic.rotuloDuracao(minutos)
+                    )
+                    atualizarTextoSessao()
+                }
+            }
+        }
+
+        val botoes = mutableListOf<Triple<String, Boolean, () -> Unit>>()
+        botoes.add(Triple("Cancelar", false) {
+            if (abrir) {
+                ignorarInterruptor = true
+                interruptor.isChecked = false
+                ignorarInterruptor = false
+                textoSessao.text = "desligado"
+            }
+        })
+        if (!abrir) {
+            botoes.add(Triple("Encerrar", false) {
+                fecharSessao("encerrada pelo Sandro na tela")
+            })
+            botoes.add(Triple("Estender", false) { aplicar(true) })
+        }
+        botoes.add(Triple(if (abrir) "Abrir" else "Aplicar", true) { aplicar(false) })
+        dialogoPadrao(
+            titulo = if (abrir) "Tempo da sessao de controle" else "Trocar o tempo",
+            mensagem = "Digite o tempo exato que voce quer. " +
+                "A ultima escolha vem preenchida, mas quem decide e voce.",
+            conteudo = caixa,
+            botoes = botoes,
+            aoCancelar = {
+                if (abrir) {
+                    ignorarInterruptor = true
+                    interruptor.isChecked = false
+                    ignorarInterruptor = false
+                    textoSessao.text = "desligado"
+                }
+            },
+        ).show()
+    }
+
+    private fun abrirSessao(minutos: Int) {
+        if (!servidor.iniciar()) {
+            avisar("Porta ${ControlServer.PORTA} ocupada; controle nao abriu")
+            ignorarInterruptor = true
+            interruptor.isChecked = false
+            ignorarInterruptor = false
+            textoSessao.text = "desligado"
+            return
+        }
+        sessao.definirDuracao(minutos, SystemClock.elapsedRealtime())
+        registrar(
+            "Sessao de controle aberta pelo Sandro (" +
+                Logic.rotuloDuracao(minutos) + ", porta ${ControlServer.PORTA})"
+        )
         atualizarTextoSessao()
         relogio.removeCallbacks(tiqueSessao)
         relogio.postDelayed(tiqueSessao, 1000)
@@ -406,7 +750,11 @@ class MainActivity : Activity() {
         servidor.parar()
         relogio.removeCallbacks(tiqueSessao)
         runOnUiThread {
-            if (interruptor.isChecked) interruptor.isChecked = false
+            if (interruptor.isChecked) {
+                ignorarInterruptor = true
+                interruptor.isChecked = false
+                ignorarInterruptor = false
+            }
             textoSessao.text = "desligado"
         }
     }
@@ -414,7 +762,7 @@ class MainActivity : Activity() {
     private val tiqueSessao = object : Runnable {
         override fun run() {
             if (!sessao.ativa(SystemClock.elapsedRealtime())) {
-                fecharSessao("prazo de 30 minutos vencido")
+                fecharSessao("prazo da sessao vencido")
                 return
             }
             atualizarTextoSessao()
@@ -423,11 +771,15 @@ class MainActivity : Activity() {
     }
 
     private fun atualizarTextoSessao() {
-        val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
-        textoSessao.text = String.format(
-            Locale.ROOT, "ligado — restam %02d:%02d (porta %d)",
-            restante / 60, restante % 60, ControlServer.PORTA,
-        )
+        textoSessao.text = if (sessao.semPrazo) {
+            "ligado — sem prazo, ate desligar (porta ${ControlServer.PORTA})"
+        } else {
+            val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
+            String.format(
+                Locale.ROOT, "ligado — restam %02d:%02d (porta %d)",
+                restante / 60, restante % 60, ControlServer.PORTA,
+            )
+        }
     }
 
     // ------------------------------------- ferramentas do Sandro
@@ -442,27 +794,230 @@ class MainActivity : Activity() {
     // sensivel (Logic.cliqueSensivel).
 
     private fun mostrarMenu() {
-        val opcoes = arrayOf(
-            "Salvar página em PDF",
-            "Salvar PDF limpo (leitura)",
-            "Salvar texto da página (.md)",
-            "Salvar HTML da página",
-            "Copiar links da página",
-            "Registro de ações do Ginga",
-        )
-        AlertDialog.Builder(this)
-            .setTitle("Menu")
-            .setItems(opcoes) { _, indice ->
-                when (indice) {
-                    0 -> salvarPdfImprimir()
-                    1 -> comHtmlDaPagina { html -> salvarPdfLimpo(html) }
-                    2 -> comHtmlDaPagina { html -> salvarTexto(html) }
-                    3 -> comHtmlDaPagina { html -> salvarHtml(html) }
-                    4 -> comHtmlDaPagina { html -> copiarLinks(html) }
-                    else -> mostrarRegistro()
-                }
+        val dialogo = Dialog(this)
+        dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val folha = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(corSuperficie)
+                cornerRadii = floatArrayOf(
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    dp(24).toFloat(), dp(24).toFloat(), 0f, 0f, 0f, 0f,
+                )
             }
-            .show()
+            setPadding(dp(20), dp(12), dp(20), dp(28))
+        }
+        // Alca da folha.
+        folha.addView(View(this).apply {
+            background = fundoArredondado(corBorda, 3)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(5)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(16)
+            }
+        })
+
+        // Cabecalho: pagina atual + estado do controle.
+        val cabecalho = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titulos = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            )
+        }
+        titulos.addView(
+            textoEstilo(
+                webView.title?.takeIf { it.isNotBlank() } ?: "Navegador do Ginga",
+                18f, corTexto, negrito = true,
+            ).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        )
+        titulos.addView(
+            textoEstilo(
+                Logic.urlParaRegistro(webView.url).ifBlank { "nenhuma pagina aberta" },
+                13f, corSuave,
+            ).apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            }
+        )
+        cabecalho.addView(titulos)
+        cabecalho.addView(botaoIcone(R.drawable.ic_fechar, "Fechar menu") {
+            dialogo.dismiss()
+        })
+        folha.addView(cabecalho)
+
+        val sessaoAberta = sessao.ativa(SystemClock.elapsedRealtime())
+        val estadoControle = when {
+            !sessaoAberta -> "Controle do Ginga desligado"
+            sessao.semPrazo -> "Controle ligado — ate voce desligar"
+            else -> {
+                val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
+                String.format(
+                    Locale.ROOT, "Controle ligado — restam %02d:%02d",
+                    restante / 60, restante % 60,
+                )
+            }
+        }
+        folha.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = fundoArredondado(
+                if (sessaoAberta) corDestaqueFundo else corFundo, 14
+            )
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16) }
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_escudo)
+                setColorFilter(if (sessaoAberta) corDestaque else corSuave)
+                contentDescription = null
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+            })
+            addView(textoEstilo(estadoControle, 14f, corTexto, negrito = true).apply {
+                setPadding(dp(10), 0, 0, 0)
+            })
+        })
+
+        fun secao(nome: String) {
+            folha.addView(
+                textoEstilo(nome.uppercase(), 12f, corSuave, negrito = true).apply {
+                    letterSpacing = 0.08f
+                    setPadding(dp(4), dp(22), 0, dp(6))
+                }
+            )
+        }
+        fun item(
+            icone: Int, titulo: String, subtitulo: String, acao: () -> Unit,
+        ) {
+            val linha = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
+                contentDescription = "$titulo. $subtitulo"
+                setPadding(dp(8), dp(10), dp(4), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
+                )
+                setOnClickListener { dialogo.dismiss(); acao() }
+            }
+            linha.addView(FrameLayout(this).apply {
+                background = fundoArredondado(corDestaqueFundo, 12)
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(icone)
+                    setColorFilter(corDestaque)
+                    contentDescription = null
+                    layoutParams = FrameLayout.LayoutParams(dp(22), dp(22)).apply {
+                        gravity = Gravity.CENTER
+                    }
+                })
+            })
+            val textos = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { leftMargin = dp(14) }
+            }
+            textos.addView(textoEstilo(titulo, 16f, corTexto))
+            textos.addView(textoEstilo(subtitulo, 13f, corSuave).apply {
+                setPadding(0, dp(3), 0, 0)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            linha.addView(textos)
+            linha.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_chevron)
+                setColorFilter(corSuave)
+                contentDescription = null
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+            })
+            folha.addView(linha)
+            folha.addView(View(this).apply {
+                setBackgroundColor(corBorda)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+                ).apply { leftMargin = dp(64) }
+            })
+        }
+
+        secao("Pagina")
+        item(R.drawable.ic_compartilhar, "Compartilhar link", "Envia o endereco desta pagina") {
+            compartilhar()
+        }
+        item(R.drawable.ic_recarregar, "Recarregar", "Busca a pagina de novo") {
+            webView.reload()
+        }
+
+        secao("Salvar para estudar")
+        item(R.drawable.ic_livro, "Salvar PDF limpo (leitura)",
+            "So o conteudo, A4 em Downloads") {
+            comHtmlDaPagina { html -> salvarPdfLimpo(html) }
+        }
+        item(R.drawable.ic_pdf, "Salvar pagina em PDF",
+            "Layout original, voce escolhe a pasta") { salvarPdfImprimir() }
+        item(R.drawable.ic_texto, "Salvar texto da pagina",
+            "Conteudo limpo em Markdown, em Downloads") {
+            comHtmlDaPagina { html -> salvarTexto(html) }
+        }
+
+        secao("Web scraping")
+        item(R.drawable.ic_tabela, "Extrair tabelas (CSV)",
+            "Cada tabela vira um CSV em Downloads") {
+            comHtmlDaPagina { html -> extrairTabelasCsv(html) }
+        }
+        item(R.drawable.ic_json, "Extrair dados da pagina (JSON)",
+            "Titulo, metadados, links, imagens e tabelas") {
+            comHtmlDaPagina { html -> extrairDadosJson(html) }
+        }
+        item(R.drawable.ic_seletor, "Extrair por seletor CSS",
+            "Ex.: .preco, article p, table td") { pedirSeletorCss() }
+        item(R.drawable.ic_imagem, "Listar imagens da pagina",
+            "URLs copiadas, sem baixar nenhuma") {
+            comHtmlDaPagina { html -> listarImagens(html) }
+        }
+        item(R.drawable.ic_codigo, "Salvar HTML da pagina",
+            "Codigo ja carregado, em Downloads") {
+            comHtmlDaPagina { html -> salvarHtml(html) }
+        }
+        item(R.drawable.ic_link, "Copiar links da pagina",
+            "Texto e endereco de cada link") {
+            comHtmlDaPagina { html -> copiarLinks(html) }
+        }
+
+        secao("Controle do Ginga")
+        item(R.drawable.ic_relogio, "Tempo da sessao",
+            if (sessaoAberta) "Trocar, estender ou encerrar"
+            else "Ligue o interruptor para abrir") {
+            if (sessao.ativa(SystemClock.elapsedRealtime())) {
+                escolherDuracao(abrir = false)
+            } else {
+                avisar("Ligue o Controle do Ginga na barra para abrir a sessao")
+            }
+        }
+        item(R.drawable.ic_registro, "Registro de acoes",
+            "Tudo o que o Ginga fez, guardado no aparelho") { mostrarRegistro() }
+
+        val rolagem = ScrollView(this).apply {
+            addView(folha)
+            isFillViewport = true
+        }
+        dialogo.setContentView(rolagem)
+        dialogo.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            setGravity(Gravity.BOTTOM)
+        }
+        dialogo.show()
     }
 
     /** PDF pelo imprimir do Android: ele escolhe "Salvar como PDF". */
@@ -550,6 +1105,176 @@ class MainActivity : Activity() {
         registrar("Sandro copiou ${links.size} links da pagina")
     }
 
+
+    // --------------------------------- web scraping manual dele
+    //
+    // Mesma regra das outras ferramentas: so o toque fisico do
+    // Sandro dispara. O servidor de controle nao tem comando para
+    // nada disto, e o clique remoto nao alcanca a interface nativa.
+
+    private fun extrairTabelasCsv(html: String) {
+        val tabelas = Extracao.tabelasDaPagina(html)
+        if (tabelas.isEmpty()) {
+            avisar("Nenhuma tabela nesta pagina")
+            return
+        }
+        val base = Extracao.nomeArquivo(webView.title, "").removeSuffix(".")
+        try {
+            tabelas.forEachIndexed { i, tabela ->
+                val nome = if (tabelas.size == 1) {
+                    "$base-tabela.csv"
+                } else {
+                    "$base-tabela-${i + 1}.csv"
+                }
+                val csv = Extracao.tabelaParaCsv(tabela)
+                salvarEmDownloads(nome, "text/csv") { saida ->
+                    saida.write(csv.toByteArray(Charsets.UTF_8))
+                }
+            }
+            registrar("Sandro extraiu ${tabelas.size} tabela(s) em CSV")
+            avisar("${tabelas.size} tabela(s) em CSV salvas em Downloads")
+        } catch (e: Exception) {
+            avisar("Falha ao salvar CSV: ${e.message}")
+        }
+    }
+
+    private fun extrairDadosJson(html: String) {
+        val nome = Extracao.nomeArquivo(webView.title, "json")
+        val json = Extracao.dadosDaPaginaJson(html, webView.url.orEmpty())
+        salvarTextoEmDownloads(nome, "application/json", json)
+        registrar("Sandro extraiu os dados da pagina em JSON: $nome")
+    }
+
+    private fun listarImagens(html: String) {
+        val imagens = Extracao.imagensDaPagina(html, webView.url.orEmpty())
+        if (imagens.isEmpty()) {
+            avisar("Nenhuma imagem nesta pagina")
+            return
+        }
+        val texto = imagens.joinToString("\n") { (alt, url) ->
+            if (alt.isBlank()) url else "$alt\n$url"
+        }
+        runOnUiThread {
+            val area = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            area.setPrimaryClip(ClipData.newPlainText("Imagens da pagina", texto))
+            avisar("${imagens.size} imagens copiadas (sem baixar nenhuma)")
+        }
+        registrar("Sandro listou ${imagens.size} imagens da pagina")
+    }
+
+    private fun pedirSeletorCss() {
+        val entrada = EditText(this).apply {
+            hint = "Ex.: .preco, article p, table td"
+            isSingleLine = true
+            textSize = 16f
+            setTextColor(corTexto)
+            setHintTextColor(corSuave)
+            background = fundoArredondado(corFundo, 14, corBorda)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        dialogoPadrao(
+            titulo = "Extrair por seletor CSS",
+            mensagem = "Seletor CSS dos elementos da pagina aberta. " +
+                "Ate ${Extracao.MAX_RESULTADOS_SELETOR} resultados, em Downloads.",
+            conteudo = entrada,
+            botoes = listOf(
+                Triple("Cancelar", false) { },
+                Triple("Salvar JSON", false) {
+                    executarSeletorCss(entrada.text.toString().trim(), json = true)
+                },
+                Triple("Salvar texto", true) {
+                    executarSeletorCss(entrada.text.toString().trim(), json = false)
+                },
+            ),
+        ).show()
+    }
+
+    /**
+     * O seletor entra como dado (JSONObject.quote), nunca como
+     * codigo: querySelectorAll nao executa nada do seletor.
+     * Seletor invalido volta como erro claro, sem travar.
+     */
+    private fun executarSeletorCss(seletor: String, json: Boolean) {
+        if (seletor.isBlank() || seletor.length > 500) {
+            avisar("Seletor vazio ou longo demais (maximo 500 caracteres)")
+            return
+        }
+        val script = """
+            (function(){
+              var lista;
+              try { lista = document.querySelectorAll(${JSONObject.quote(seletor)}); }
+              catch (e) { return JSON.stringify({erro:'Seletor CSS invalido: ' + e.message}); }
+              var resultados = [];
+              for (var i=0;i<lista.length && resultados.length<${Extracao.MAX_RESULTADOS_SELETOR};i++){
+                var el = lista[i];
+                var item = {
+                  tag: el.tagName.toLowerCase(),
+                  texto: (el.innerText||el.value||'').replace(/\s+/g,' ').trim().slice(0,2000)
+                };
+                if (el.href) item.href = el.href;
+                if (el.src) item.src = el.src;
+                resultados.push(item);
+              }
+              return JSON.stringify({total: lista.length, resultados: resultados});
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(script) { valor ->
+            val resposta = try {
+                JSONObject(desembrulharJs(valor))
+            } catch (e: Exception) {
+                avisar("Nao consegui ler o resultado do seletor")
+                return@evaluateJavascript
+            }
+            val erro = resposta.optString("erro")
+            if (erro.isNotBlank()) {
+                avisar(erro)
+                return@evaluateJavascript
+            }
+            val itens = resposta.optJSONArray("resultados")
+            val resultados = mutableListOf<Extracao.ResultadoSeletor>()
+            if (itens != null) {
+                for (i in 0 until itens.length()) {
+                    val item = itens.optJSONObject(i) ?: continue
+                    resultados.add(
+                        Extracao.ResultadoSeletor(
+                            tag = item.optString("tag"),
+                            texto = item.optString("texto"),
+                            href = item.optString("href"),
+                            src = item.optString("src"),
+                        )
+                    )
+                }
+            }
+            if (resultados.isEmpty()) {
+                avisar("Nenhum elemento casa com \"$seletor\"")
+                return@evaluateJavascript
+            }
+            val base = Extracao.nomeArquivo(
+                (webView.title.orEmpty()) + "-" + seletor, ""
+            ).removeSuffix(".")
+            Thread {
+                if (json) {
+                    val nome = "$base.json"
+                    salvarTextoEmDownloads(
+                        nome, "application/json",
+                        Extracao.resultadosSeletorParaJson(
+                            seletor, webView.url.orEmpty(), resultados
+                        ),
+                    )
+                } else {
+                    val nome = "$base.md"
+                    salvarTextoEmDownloads(
+                        nome, "text/markdown",
+                        Extracao.resultadosSeletorParaTexto(seletor, resultados),
+                    )
+                }
+                registrar(
+                    "Sandro extraiu por seletor CSS (${resultados.size} elementos)"
+                )
+            }.start()
+        }
+    }
+
     private fun salvarTextoEmDownloads(nome: String, tipo: String, texto: String) {
         try {
             val destino = salvarEmDownloads(nome, tipo) { saida ->
@@ -579,12 +1304,23 @@ class MainActivity : Activity() {
                 put(MediaStore.Downloads.DISPLAY_NAME, nome)
                 put(MediaStore.Downloads.MIME_TYPE, tipo)
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = contentResolver.insert(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI, valores
             ) ?: throw IllegalStateException("MediaStore recusou o arquivo")
-            contentResolver.openOutputStream(uri)?.use(escrever)
-                ?: throw IllegalStateException("nao abriu o arquivo para escrever")
+            try {
+                contentResolver.openOutputStream(uri)?.use(escrever)
+                    ?: throw IllegalStateException("nao abriu o arquivo para escrever")
+            } catch (e: Exception) {
+                // Sem arquivo parcial sobrando em Downloads.
+                try { contentResolver.delete(uri, null, null) } catch (_: Exception) { }
+                throw e
+            }
+            val pronto = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, pronto, null, null)
             return uri
         }
         val pasta = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
@@ -685,7 +1421,16 @@ class MainActivity : Activity() {
                 continue
             }
             var linha = ""
-            for (palavra in paragrafo.split(Regex("\\s+"))) {
+            for (palavraBruta in paragrafo.split(Regex("\\s+"))) {
+                // Palavra maior que a linha (URL, hash): quebra na marra.
+                var palavra = palavraBruta
+                while (tinta.measureText(palavra) > larguraMax && palavra.length > 1) {
+                    val cabem = tinta.breakText(palavra, true, larguraMax, null)
+                        .coerceAtLeast(1)
+                    if (linha.isNotEmpty()) { linhas.add(linha); linha = "" }
+                    linhas.add(palavra.substring(0, cabem))
+                    palavra = palavra.substring(cabem)
+                }
                 val candidata = if (linha.isEmpty()) palavra else "$linha $palavra"
                 if (tinta.measureText(candidata) <= larguraMax || linha.isEmpty()) {
                     linha = candidata
@@ -743,17 +1488,22 @@ class MainActivity : Activity() {
             registro.joinToString("\n")
         }
         val rolagem = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(360)
+            )
             addView(TextView(this@MainActivity).apply {
-                setPadding(32, 24, 32, 24)
                 textSize = 13f
+                setTextColor(corTexto)
+                setLineSpacing(0f, 1.3f)
                 setText(texto)
             })
         }
-        AlertDialog.Builder(this)
-            .setTitle("Registro de acoes do Ginga")
-            .setView(rolagem)
-            .setPositiveButton("Fechar", null)
-            .show()
+        dialogoPadrao(
+            titulo = "Registro de acoes do Ginga",
+            mensagem = "Guardado no aparelho, sem senhas nem valores digitados.",
+            conteudo = rolagem,
+            botoes = listOf(Triple("Fechar", true) { }),
+        ).show()
     }
 
     // ---------------------------------------------- confirmacao tela
@@ -774,16 +1524,19 @@ class MainActivity : Activity() {
         val trava = CountDownLatch(1)
         val resposta = AtomicReference(false)
         runOnUiThread {
-            AlertDialog.Builder(this)
-                .setTitle("Confirmar acao")
-                .setMessage(pergunta)
-                .setCancelable(false)
-                .setPositiveButton("Sim") { _, _ ->
-                    resposta.set(true)
-                    trava.countDown()
-                }
-                .setNegativeButton("Nao") { _, _ -> trava.countDown() }
-                .show()
+            val dialogo = dialogoPadrao(
+                titulo = "Confirmar acao",
+                mensagem = pergunta,
+                botoes = listOf(
+                    Triple("Nao", false) { trava.countDown() },
+                    Triple("Sim", true) {
+                        resposta.set(true)
+                        trava.countDown()
+                    },
+                ),
+            )
+            dialogo.setCancelable(false)
+            dialogo.show()
         }
         // Sem resposta em 60s = nao.
         trava.await(60, TimeUnit.SECONDS)
@@ -815,11 +1568,6 @@ class MainActivity : Activity() {
                 "captura" -> captura()
                 "esperar" -> esperar(pedido)
                 "enviar" -> enviarFormulario()
-                "encerrar" -> {
-                    registrar("Ginga encerrou a sessao")
-                    fecharSessao("encerrada pelo Ginga")
-                    JSONObject().put("ok", true).put("sessao", "fechada")
-                }
                 else -> JSONObject().put("ok", false)
                     .put("erro", "comando desconhecido: $comando")
             }
@@ -829,10 +1577,11 @@ class MainActivity : Activity() {
     }
 
     private fun status(): JSONObject {
-        val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
+        val restanteMs = sessao.restanteMs(SystemClock.elapsedRealtime())
         return JSONObject()
             .put("ok", true)
-            .put("sessao_restante_s", restante)
+            .put("sessao_sem_prazo", sessao.semPrazo)
+            .put("sessao_restante_s", if (restanteMs < 0) -1 else restanteMs / 1000)
             .put("url", webView.url.orEmpty())
             .put("titulo", webView.title.orEmpty())
             .put("carregando", carregando)
@@ -931,6 +1680,7 @@ class MainActivity : Activity() {
             Thread.sleep(200)
         }
         val pagina = avaliarJs(webViewRapido, JS_EXTRAIR(max))
+        guardarMapa(pagina, 2, url)
         return JSONObject().put("ok", true).put("modo", 2)
             .put("url", url).put("pagina", pagina)
     }
@@ -956,13 +1706,40 @@ class MainActivity : Activity() {
         )
         rapido.layout(0, 0, 1080, 1920)
         rapido.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                pedido: WebResourceRequest?,
+            ): Boolean {
+                val url = pedido?.url?.toString().orEmpty()
+                return !(url == "about:blank" || Logic.urlPermitida(url))
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: android.webkit.SslErrorHandler?,
+                erro: android.net.http.SslError?,
+            ) {
+                handler?.cancel()
+                carregandoRapido = false
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                pedido: WebResourceRequest?,
+                erro: android.webkit.WebResourceError?,
+            ) {
+                if (pedido?.isForMainFrame == true) carregandoRapido = false
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 pedido: WebResourceRequest?,
             ): WebResourceResponse? {
                 val urlPedido = pedido?.url?.toString().orEmpty()
                 val host = pedido?.url?.host
-                return if (Logic.ehRastreador(host) || Logic.ehMidiaOuFonte(urlPedido)) {
+                return if (Logic.ehRastreador(host) || Logic.ehMidiaOuFonte(urlPedido) ||
+                    (urlPedido.startsWith("http") && !Logic.urlPermitida(urlPedido))
+                ) {
                     WebResourceResponse(
                         "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
                     )
@@ -982,8 +1759,36 @@ class MainActivity : Activity() {
     private fun lerVisivel(max: Int): JSONObject {
         registrar("Ginga leu a pagina visivel ${Logic.urlParaRegistro(webView.url)}")
         val pagina = avaliarJs(webView, JS_EXTRAIR(max))
+        guardarMapa(pagina, 3, webView.url.orEmpty())
         return JSONObject().put("ok", true).put("modo", 3)
             .put("url", webView.url.orEmpty()).put("pagina", pagina)
+    }
+
+    private fun guardarMapa(pagina: JSONObject, origem: Int, url: String) {
+        val elementos = pagina.optJSONArray("elementos") ?: return
+        val mapa = mutableMapOf<String, String>()
+        for (i in 0 until elementos.length()) {
+            val item = elementos.optJSONObject(i) ?: continue
+            mapa[item.optString("id")] = item.optString("texto")
+        }
+        mapaElementos = mapa
+        origemMapa = origem
+        urlMapa = url
+    }
+
+    /**
+     * ID vindo da leitura rapida (modo 2) nao existe na pagina
+     * visivel: abre a mesma URL na tela e relê para reconstruir os
+     * IDs na mesma ordem antes de clicar/digitar.
+     */
+    private fun prepararIdVisivel(id: String) {
+        if (id.isBlank() || origemMapa != 2 || urlMapa.isBlank()) return
+        if (webView.url != urlMapa) {
+            registrar("Transferindo acao do modo 2 para a tela visivel")
+            runOnUiThread { webView.loadUrl(urlMapa) }
+            esperarCarregar(20_000)
+        }
+        lerVisivel(Logic.limitarMax(6000))
     }
 
     private fun clicar(pedido: JSONObject): JSONObject {
@@ -992,9 +1797,10 @@ class MainActivity : Activity() {
         if (id.isBlank() && texto.isBlank()) {
             return JSONObject().put("ok", false).put("erro", "informe id ou texto do clique")
         }
-        if (Logic.cliqueSensivel(texto)) {
+        val rotuloAlvo = texto.ifBlank { mapaElementos[id].orEmpty() }
+        if (Logic.cliqueSensivel(rotuloAlvo)) {
             val aprovado = confirmarNaTela(
-                "O Ginga quer clicar em \"$texto\" na pagina " +
+                "O Ginga quer clicar em \"$rotuloAlvo\" na pagina " +
                     "\"${webView.title.orEmpty()}\".\n\nClicar?"
             )
             registrar("Clique sensivel " + if (aprovado) "aprovado" else "negado")
@@ -1002,6 +1808,7 @@ class MainActivity : Activity() {
                 return JSONObject().put("ok", false).put("erro", "clique negado na tela")
             }
         }
+        prepararIdVisivel(id)
         val script = """
             (function(){
               var alvo = null;
@@ -1034,6 +1841,7 @@ class MainActivity : Activity() {
         if (id.isBlank() && rotulo.isBlank()) {
             return JSONObject().put("ok", false).put("erro", "informe id ou campo")
         }
+        prepararIdVisivel(id)
         val script = """
             (function(){
               var alvo = null;

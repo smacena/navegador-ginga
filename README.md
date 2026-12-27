@@ -1,55 +1,114 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Prototipo (0.1.1).
+do Sandro. Versao **0.2.0** (fechamento do escopo prometido).
 
 ## O que ele e
 
 - Navegador de uma aba, utilizavel normalmente: barra de endereco com
   busca, voltar, avancar, recarregar, compartilhar. Pode ser o
   navegador padrao do Android (abre links http/https de outros apps).
-- WebView do sistema, interface programatica, sem AndroidX/Compose,
-  sem telemetria, sem servico permanente em segundo plano. APK de
-  poucos MB, so arm64.
+- WebView do sistema, interface programatica com visual proprio
+  (claro/escuro seguindo o sistema, icones vetoriais), sem
+  AndroidX/Compose, sem telemetria, sem servico permanente em segundo
+  plano. APK de poucos MB, so arm64, unica permissao: INTERNET.
 - Perfil proprio e persistente: cookies e logins ficam nele,
   separados do Chrome. Nada sincroniza.
 
-## Ferramentas manuais do Sandro (menu ☰)
+## Instalar
 
-So o toque fisico dele nestes itens dispara qualquer uma delas.
-O servidor de controle nao tem comando para isso, e o clique remoto
-so clica em elemento da pagina via JavaScript, nunca na interface
-nativa. Um elemento da pagina com texto parecido (ex.: "Salvar
-pagina em PDF") ainda cai na confirmacao de clique sensivel.
+1. Baixe `navegador-ginga.apk` (release `latest` ou o arquivo entregue
+   no chat) e toque nele no S22.
+2. Se o Android bloquear, permita "Instalar apps desconhecidos" para
+   o app de onde voce abriu o APK e toque de novo.
+3. Atualizacoes instalam **por cima**, sem desinstalar e sem perder
+   logins do perfil: todo APK sai com a mesma chave fixa de
+   assinatura (ver "Assinatura" abaixo).
 
-- **Salvar página em PDF** — imprimir do Android; ele escolhe
-  "Salvar como PDF" e a pasta. Layout original da pagina.
-- **Salvar PDF limpo (leitura)** — modo leitura sobre a pagina
-  aberta: titulo, texto, titulos, listas, tabelas e codigo, sem
-  menu, anuncio, rodape nem banner. PDF A4 legivel em **Downloads**,
-  nome derivado do titulo da pagina. Pagina muito interativa pode
-  sair incompleta.
-- **Salvar texto da página (.md)** — o mesmo conteudo limpo em
-  Markdown, em Downloads.
-- **Salvar HTML da página** — HTML ja carregado (com o que o
-  JavaScript montou), em Downloads.
-- **Copiar links da página** — texto e endereco de cada link
-  http/https, sem repetir, para a area de transferencia.
-- **Registro de ações do Ginga** — o registro visivel de sempre.
+## Menu (botao ☰)
+
+Folha com secoes, estado do controle no topo e, em cada item, o que
+sai e onde cai:
+
+- **Pagina** — compartilhar link, recarregar.
+- **Salvar para estudar**
+  - *Salvar PDF limpo (leitura)* — so o conteudo principal (titulo,
+    texto, titulos, listas, tabelas, codigo), sem menu/anuncio/rodape,
+    PDF A4 em **Downloads**, nome derivado do titulo. Bom para o
+    EstudaPDF. Pagina muito interativa pode sair incompleta.
+  - *Salvar pagina em PDF* — imprimir do Android, layout original;
+    voce escolhe "Salvar como PDF" e a pasta.
+  - *Salvar texto da pagina* — conteudo limpo em Markdown (.md), em
+    Downloads.
+- **Web scraping** (manual, sobre a pagina ja aberta)
+  - *Extrair tabelas (CSV)* — cada tabela vira um CSV em Downloads
+    (`titulo-tabela.csv`, `-1`, `-2`...), com escape de virgula, aspas
+    e quebra de linha, e neutralizacao de formula de planilha.
+    Exemplo: abra uma pagina com tabela de precos e toque aqui; o CSV
+    abre no Excel/Sheets.
+  - *Extrair dados da pagina (JSON)* — JSON em Downloads com titulo,
+    URL, metadados (`description`, `og:*`, `twitter:*`), titulos
+    h1-h6, links (texto+URL), imagens (alt+URL), tabelas e texto
+    principal.
+  - *Extrair por seletor CSS* — voce digita o seletor (ex.: `.preco`,
+    `article p`, `table td`) e salva o texto dos elementos em `.md`
+    ou JSON, em Downloads. Ate 200 resultados. Seletor invalido mostra
+    erro claro, sem travar. O seletor entra como dado, nunca como
+    codigo.
+  - *Listar imagens da pagina* — alt + URL de cada imagem para a area
+    de transferencia, **sem baixar nenhuma**.
+  - *Salvar HTML da pagina* — HTML ja carregado (com o que o
+    JavaScript montou), em Downloads.
+  - *Copiar links da pagina* — texto e endereco de cada link
+    http/https, sem repetir, para a area de transferencia.
+- **Controle do Ginga** — tempo da sessao e registro de acoes.
+
+Todas essas ferramentas sao **so do Sandro**: so o toque fisico dele
+dispara qualquer uma. O servidor de controle nao tem comando para
+isso, e o clique remoto so clica em elemento da pagina via JavaScript,
+nunca na interface nativa. Um elemento da pagina com texto parecido
+(ex.: "Salvar pagina em PDF", "Extrair tabelas") ainda cai na
+confirmacao de clique sensivel.
+
+Fora do escopo por decisao registrada: seguir links do mesmo site em
+lote (proximo passo possivel, com limite escolhido na tela), abas
+multiplas, sincronizacao, extensoes e upload de arquivo.
 
 ## Controle pelo Ginga
 
-- Desligado por padrao. O interruptor **Controle do Ginga** abre uma
-  sessao de **30 minutos** (renovavel), com contagem visivel na tela.
+- **Desligado por padrao.** Ao ligar o interruptor **Controle do
+  Ginga**, voce digita o tempo exato que quer (horas e minutos
+  livres, ex.: 7 min, 1 h 23 min) ou marca **"Ate eu desligar"**.
+  Sem valores pre-definidos; a ultima escolha vem preenchida como
+  sugestao editavel. Sanidade tecnica apenas: mais que zero, maximo
+  30 dias.
+- Com a sessao aberta, o botao **Tempo** (ou o item no menu) troca
+  para outro tempo exato, **estende** pelo tempo digitado ou
+  **encerra na hora**. Contagem regressiva visivel na barra e no
+  menu; sem prazo, o aviso diz "ate desligar".
+- So o seu toque abre, estende ou encerra. Nenhum comando remoto
+  altera a duracao, renova ou encerra a sessao.
 - Durante a sessao, um servidor HTTP enxuto escuta na porta **8770** e
-  so aceita conexoes da faixa do Tailscale (**100.64.0.0/10**). Nao ha
-  token: ele nao chegaria pelo Tailscale no Android. A seguranca e
-  sessao aberta pelo Sandro + faixa de rede + confirmacoes + registro.
+  so aceita conexoes da faixa do Tailscale (**100.64.0.0/10**) com o
+  cabecalho `X-Ginga-Controle`. Nao ha token: a fronteira e sessao
+  aberta por voce + faixa de rede + cabecalho + confirmacoes +
+  registro.
 - Acoes sensiveis pedem confirmacao na tela antes de executar: enviar
-  formulario, baixar arquivo, conceder camera/microfone/localizacao a
-  um site. Leitura e navegacao comum nao pedem.
-- Toda acao do Ginga fica no registro visivel (botao ☰), guardado no
+  formulario, clicar em comprar/pagar/enviar e semelhantes, baixar
+  arquivo, conceder camera/microfone/localizacao a um site. Leitura e
+  navegacao comum nao pedem. Sem resposta em 60 s, a resposta e nao.
+- Toda acao do Ginga fica no registro visivel (menu), guardado no
   aparelho, sem senhas nem valores digitados.
+
+### Ligar o Tailscale (passo a passo, quando voce quiser)
+
+1. Instale o app **Tailscale** no S22 e entre na sua tailnet.
+2. Aprove a entrada do Muse na tailnet pelo link que o Ginga te
+   mandar (so voce aprova).
+3. Antes de login importante, crie uma regra de acesso (ACL) na
+   tailnet limitando o Muse a alcancar **so a porta 8770** do S22.
+4. Abra o Navegador do Ginga, ligue o interruptor, escolha o tempo.
+   O Ginga confere com `GET /status` no endereco `100.x` do celular.
 
 ## Tres modos de leitura
 
@@ -58,25 +117,28 @@ pagina em PDF") ainda cai na confirmacao de clique sensivel.
    de tamanho. Sem WebView, sem pintura, memoria minima.
 2. **Leitura rapida** — WebView fora da tela com imagens, midia,
    fontes e rastreadores bloqueados; devolve texto e estrutura do DOM
-   com IDs curtos (`e1`, `e2`...) para clicar/digitar depois.
+   com IDs curtos (`e1`, `e2`...). Clique/digitacao por ID do modo 2
+   sao transferidos para a tela visivel (abre a mesma URL e rele).
 3. **Interacao visivel** — a pagina aberta na tela, para login,
    clique e formulario.
 
 Se o modo mais leve falhar (ex.: conteudo que nasce via JavaScript),
-o comando sobe automaticamente para o proximo.
+o comando sobe automaticamente para o proximo. Bloqueio de seguranca
+(rede interna) nunca escala.
 
 ## Protocolo de controle
 
 ```
 GET  /status                 estado da sessao e da pagina
 POST /cmd   {"cmd": "..."}   um comando
-POST /lote  {"cmds": [...]}  varios comandos numa ida so
+POST /lote  {"cmds": [...]}  varios comandos numa ida so (max. 20)
 ```
 
-Comandos: `status`, `abrir`, `voltar`, `avancar`, `recarregar`,
-`ler`, `extrair`, `ler_rapido`, `clicar` (por `id` ou `texto`),
-`digitar` (por `id` ou `campo`, com `valor` e `enviar` opcional),
-`rolar`, `captura`, `esperar`, `enviar`, `encerrar`.
+Toda chamada exige o cabecalho `X-Ginga-Controle` e, nos POSTs,
+`Content-Type: application/json`. Comandos: `status`, `abrir`,
+`voltar`, `avancar`, `recarregar`, `ler`, `extrair`, `ler_rapido`,
+`clicar` (por `id` ou `texto`), `digitar` (por `id` ou `campo`, com
+`valor` e `enviar` opcional), `rolar`, `captura`, `esperar`, `enviar`.
 Respostas sao JSON curto e filtrado (economia de tokens).
 
 ## Build
@@ -84,7 +146,12 @@ Respostas sao JSON curto e filtrado (economia de tokens).
 APK compilado pelo GitHub Actions (`.github/workflows/ci.yml`):
 testes do Rust, nucleo compilado para arm64 com cargo-ndk, testes
 unitarios e lint do app, `assembleDebug`, publicacao na release
-`latest` com `SHA256SUMS.txt`.
+`latest` com `SHA256SUMS.txt`. **Estado em 27/12/2026:** o CI esta
+bloqueado pelo billing/limite de gastos da conta em repositorio
+privado (os jobs nem iniciam); o APK entregue foi compilado e
+assinado localmente com a mesma chave. Decisao pendente do Sandro:
+resolver o Billing, tornar o repositorio publico ou seguir so com o
+APK local.
 
 Assinatura: chave debug **fixa** do projeto
 (`app/keystore/debug.keystore.b64`, alias `androiddebugkey`), para
@@ -94,13 +161,25 @@ so vale para este prototipo, nao e chave de producao nem de loja.
 Fingerprint SHA-256 do certificado:
 `34:78:71:29:CB:EA:58:F4:07:89:A9:4B:57:D2:4F:B7:37:33:32:A8:F0:93:DE:04:8E:D1:27:78:12:AF:63:65`.
 
-## Limites honestos do prototipo
+## Limites honestos
 
 - Nao e o Chrome: sem extensoes, sem historico/senhas dele. Login do
   Google pode recusar WebView; DRM e passkey podem falhar.
 - Sem abas multiplas, sem upload, sem downloads gerenciados alem do
   DownloadManager do Android, sem segundo plano prolongado: com o app
   suspenso, o controle cai.
-- Quem estiver na tailnet e alcancar a porta durante uma sessao
-  aberta pode mandar comandos. Antes de login importante, vale uma
-  regra de acesso (ACL) limitando o Muse a so essa porta.
+- Quem estiver na tailnet, com a sessao aberta e mandando o
+  cabecalho, comanda o navegador. ACL fecha isso.
+- O modo leitura e heuristico: pagina muito interativa ou conteudo
+  que so nasce com rolagem/clique pode sair incompleto; o PDF comum e
+  o HTML salvo sao as saidas.
+- Nada disto foi provado no S22 ainda: instalar/testar no aparelho, a
+  etapa Tailscale e o CI verde sao as provas que faltam.
+
+## Decisoes do Sandro (nao aplicadas)
+
+- Acessar aparelhos da rede local pelo navegador (hoje bloqueado).
+- Cookies de terceiros no modo 3 (hoje ligados, para login).
+- Token de controle alem da faixa+sessao+cabecalho (ACL recomendada).
+- Chave de assinatura de producao/loja.
+- Seguir links do mesmo site em lote no scraping manual.

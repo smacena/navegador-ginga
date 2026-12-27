@@ -54,24 +54,70 @@ object Logic {
         }
     }
 
-    /** Sessao de controle: prazo fixo a partir da abertura/renovacao. */
+    const val SESSAO_SEM_PRAZO = -1
+    const val SESSAO_PADRAO_MIN = 30
+    // Sanidade tecnica apenas: ate 30 dias. Quem escolhe e o Sandro,
+    // sem valores pre-definidos.
+    const val SESSAO_MAX_MIN = 30 * 24 * 60
+
+    fun duracaoValida(minutos: Int): Boolean = minutos in 1..SESSAO_MAX_MIN
+
+    fun rotuloDuracao(minutos: Int): String = when {
+        minutos == SESSAO_SEM_PRAZO -> "ate eu desligar"
+        minutos < 60 -> "$minutos min"
+        minutos % 60 == 0 -> "${minutos / 60} h"
+        else -> "${minutos / 60} h ${minutos % 60} min"
+    }
+
+    /** Sessao de controle: prazo escolhido pelo Sandro, ou sem prazo. */
     class Sessao(private val duracaoMs: Long = 30 * 60 * 1000L) {
         var expiraEmMs: Long = 0L
             private set
+        var semPrazo: Boolean = false
+            private set
+        var duracaoMin: Int = SESSAO_PADRAO_MIN
+            private set
 
         fun abrir(agoraMs: Long) {
+            semPrazo = false
             expiraEmMs = agoraMs + duracaoMs
         }
 
-        fun renovar(agoraMs: Long) = abrir(agoraMs)
+        /** Abre (ou muda) a sessao para a duracao escolhida, a partir de agora. */
+        fun definirDuracao(minutos: Int, agoraMs: Long) {
+            duracaoMin = minutos
+            if (minutos == SESSAO_SEM_PRAZO) {
+                semPrazo = true
+                expiraEmMs = Long.MAX_VALUE
+            } else {
+                semPrazo = false
+                expiraEmMs = agoraMs + minutos.coerceIn(1, SESSAO_MAX_MIN) * 60_000L
+            }
+        }
+
+        fun renovar(agoraMs: Long) = definirDuracao(duracaoMin, agoraMs)
+
+        /** Estende pelo tempo digitado, somando ao que resta. */
+        fun estender(minutos: Int, agoraMs: Long) {
+            if (semPrazo || minutos <= 0) return
+            val base = maxOf(expiraEmMs, agoraMs)
+            expiraEmMs = minOf(
+                base + minutos.coerceAtMost(SESSAO_MAX_MIN) * 60_000L,
+                agoraMs + SESSAO_MAX_MIN * 60_000L,
+            )
+            duracaoMin += minutos
+        }
 
         fun fechar() {
             expiraEmMs = 0L
+            semPrazo = false
         }
 
-        fun ativa(agoraMs: Long): Boolean = expiraEmMs > agoraMs
+        fun ativa(agoraMs: Long): Boolean = semPrazo || expiraEmMs > agoraMs
 
-        fun restanteMs(agoraMs: Long): Long = maxOf(0L, expiraEmMs - agoraMs)
+        /** -1 quando sem prazo. */
+        fun restanteMs(agoraMs: Long): Long =
+            if (semPrazo) -1L else maxOf(0L, expiraEmMs - agoraMs)
     }
 
     /** Dominios de rastreadores bloqueados no modo 2 (leitura rapida). */
@@ -123,6 +169,9 @@ object Logic {
             o[0] >= 224
     }
 
+    /** IP literal privado/local/reservado (para conferir DNS). */
+    fun ipPrivadoOuLocal(ip: String): Boolean = hostPrivadoOuLocal(ip)
+
     /** URL que o controle pode abrir: so http/https publico. */
     fun urlPermitida(url: String): Boolean {
         return try {
@@ -148,6 +197,8 @@ object Logic {
             // pagina com esse texto nao e acionado sem ele confirmar.
             "salvar pagina em pdf", "salvar pdf", "pdf limpo",
             "salvar texto", "salvar html", "copiar links", "imprimir",
+            "web scraping", "extrair tabelas", "extrair dados",
+            "extrair por seletor", "listar imagens",
         ).any { t.contains(it) }
     }
 

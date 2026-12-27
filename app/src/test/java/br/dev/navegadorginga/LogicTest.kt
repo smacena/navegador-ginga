@@ -92,4 +92,76 @@ class LogicTest {
         assertTrue(Logic.ehMidiaOuFonte("https://x.com/fonte.woff2"))
         assertFalse(Logic.ehMidiaOuFonte("https://x.com/pagina.html"))
     }
+
+    @Test
+    fun duracoesEscolhidasExpiramNoPrazo() {
+        val sessao = Logic.Sessao()
+        sessao.definirDuracao(15, 0)
+        assertTrue(sessao.ativa(14 * 60_000L))
+        assertFalse(sessao.ativa(15 * 60_000L + 1))
+        assertEquals(15, sessao.duracaoMin)
+        assertEquals("15 min", Logic.rotuloDuracao(15))
+        assertEquals("1 h", Logic.rotuloDuracao(60))
+        assertEquals("4 h", Logic.rotuloDuracao(240))
+    }
+
+    @Test
+    fun estenderReduzirEEncerrar() {
+        val sessao = Logic.Sessao()
+        sessao.definirDuracao(15, 0)
+        // Estende: novo prazo conta de agora.
+        sessao.definirDuracao(120, 10 * 60_000L)
+        assertTrue(sessao.ativa(100 * 60_000L))
+        // Reduz: vence antes do prazo anterior.
+        sessao.definirDuracao(15, 10 * 60_000L)
+        assertFalse(sessao.ativa(26 * 60_000L))
+        // Encerra na hora.
+        sessao.definirDuracao(60, 0)
+        sessao.fechar()
+        assertFalse(sessao.ativa(0))
+        assertFalse(sessao.semPrazo)
+    }
+
+    @Test
+    fun ateEuDesligarNaoExpira() {
+        val sessao = Logic.Sessao()
+        sessao.definirDuracao(Logic.SESSAO_SEM_PRAZO, 0)
+        assertTrue(sessao.semPrazo)
+        assertTrue(sessao.ativa(365L * 24 * 60 * 60_000L))
+        assertEquals(-1L, sessao.restanteMs(0))
+        assertEquals("ate eu desligar", Logic.rotuloDuracao(Logic.SESSAO_SEM_PRAZO))
+        sessao.fechar()
+        assertFalse(sessao.ativa(0))
+    }
+
+    @Test
+    fun tempoLivreExatoSemValoresPreDefinidos() {
+        val sessao = Logic.Sessao()
+        sessao.definirDuracao(7, 0)
+        assertTrue(sessao.ativa(6 * 60_000L))
+        assertFalse(sessao.ativa(7 * 60_000L + 1))
+        sessao.definirDuracao(83, 0) // 1 h 23 min
+        assertTrue(sessao.ativa(82 * 60_000L))
+        assertFalse(sessao.ativa(83 * 60_000L + 1))
+        assertEquals("7 min", Logic.rotuloDuracao(7))
+        assertEquals("1 h 23 min", Logic.rotuloDuracao(83))
+    }
+
+    @Test
+    fun tempoInvalidoRecusado() {
+        assertFalse(Logic.duracaoValida(0))
+        assertFalse(Logic.duracaoValida(-5))
+        assertFalse(Logic.duracaoValida(Logic.SESSAO_MAX_MIN + 1))
+        assertTrue(Logic.duracaoValida(1))
+        assertTrue(Logic.duracaoValida(Logic.SESSAO_MAX_MIN))
+    }
+
+    @Test
+    fun estenderSomaAoQueResta() {
+        val sessao = Logic.Sessao()
+        sessao.definirDuracao(10, 0)
+        sessao.estender(5, 8 * 60_000L) // restavam 2, vira 7 a partir de agora
+        assertTrue(sessao.ativa(14 * 60_000L))
+        assertFalse(sessao.ativa(15 * 60_000L + 1))
+    }
 }

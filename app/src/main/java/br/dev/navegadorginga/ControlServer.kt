@@ -2,8 +2,8 @@ package br.dev.navegadorginga
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
@@ -36,14 +36,21 @@ class ControlServer(
     @Volatile
     private var rodando = false
     private var socketServidor: ServerSocket? = null
+    private val clientes = java.util.Collections.synchronizedSet(mutableSetOf<Socket>())
 
-    fun iniciar() {
-        if (rodando) return
+    /** Abre a porta na hora: devolve false se nao conseguiu escutar. */
+    fun iniciar(): Boolean {
+        if (rodando) return true
+        val servidor = try {
+            ServerSocket(porta)
+        } catch (e: Exception) {
+            registrar("Servidor de controle nao abriu: ${e.message}")
+            return false
+        }
+        socketServidor = servidor
         rodando = true
         thread(name = "ginga-controle", isDaemon = true) {
             try {
-                val servidor = ServerSocket(porta)
-                socketServidor = servidor
                 while (rodando) {
                     val cliente = try {
                         servidor.accept()
@@ -54,16 +61,19 @@ class ControlServer(
                         try { cliente.close() } catch (e: Exception) { }
                         continue
                     }
+                    clientes.add(cliente)
                     thread(isDaemon = true) {
-                        try { atender(cliente) } finally { vagas.release() }
+                        try { atender(cliente) } finally {
+                            clientes.remove(cliente)
+                            vagas.release()
+                        }
                     }
                 }
-            } catch (e: Exception) {
-                registrar("Servidor de controle nao abriu: ${e.message}")
             } finally {
                 rodando = false
             }
         }
+        return true
     }
 
     fun parar() {
@@ -74,6 +84,12 @@ class ControlServer(
             // ja fechado
         }
         socketServidor = null
+        // Fecha tambem quem ja estava conectado: comando em andamento
+        // nao continua depois da sessao fechada.
+        synchronized(clientes) {
+            clientes.forEach { try { it.close() } catch (e: Exception) { } }
+            clientes.clear()
+        }
     }
 
     fun estaRodando(): Boolean = rodando
@@ -106,10 +122,22 @@ class ControlServer(
                 return
             }
 
-            val leitor = BufferedReader(
-                InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8)
-            )
-            val linhaPedido = leitor.readLine().orEmpty()
+            val entrada = BufferedInputStream(socket.getInputStream())
+            fun lerLinha(teto: Int): String? {
+                val bytes = ByteArrayOutputStream()
+                while (bytes.size() <= teto) {
+                    val b = entrada.read()
+                    if (b < 0) break
+                    if (b == '\n'.code) break
+                    if (b != '\r'.code) bytes.write(b)
+                }
+                if (bytes.size() > teto) return null
+                return String(bytes.toByteArray(), StandardCharsets.UTF_8)
+            }
+            val linhaPedido = lerLinha(8192) ?: run {
+                responder(431, """{"ok":false,"erro":"cabecalhos grandes demais"}""")
+                return
+            }
             val partes = linhaPedido.split(" ")
             if (partes.size < 2) {
                 responder(400, """{"ok":false,"erro":"pedido invalido"}""")
@@ -123,10 +151,12 @@ class ControlServer(
             var tipoJson = false
             var linhasCabecalho = 0
             while (true) {
-                val linha = leitor.readLine() ?: break
+                val linha = lerLinha(8192) ?: run {
+                    responder(431, """{"ok":false,"erro":"cabecalhos grandes demais"}""")
+                    return
+                }
                 if (linha.isEmpty()) break
-                // Teto de cabecalhos: linha infinita nao pode travar a thread.
-                if (++linhasCabecalho > 64 || linha.length > 8192) {
+                if (++linhasCabecalho > 64) {
                     responder(431, """{"ok":false,"erro":"cabecalhos grandes demais"}""")
                     return
                 }
@@ -150,15 +180,17 @@ class ControlServer(
                 responder(413, """{"ok":false,"erro":"corpo grande demais"}""")
                 return
             }
+            // Content-Length e em bytes: ler bytes e decodificar depois,
+            // senao valor com acento (multibyte) trava esperando mais.
             val corpo = if (tamanhoCorpo > 0) {
-                val buffer = CharArray(tamanhoCorpo.coerceAtMost(200_000))
+                val buffer = ByteArray(tamanhoCorpo)
                 var lidos = 0
                 while (lidos < buffer.size) {
-                    val n = leitor.read(buffer, lidos, buffer.size - lidos)
+                    val n = entrada.read(buffer, lidos, buffer.size - lidos)
                     if (n < 0) break
                     lidos += n
                 }
-                String(buffer, 0, lidos)
+                String(buffer, 0, lidos, StandardCharsets.UTF_8)
             } else {
                 ""
             }
@@ -169,6 +201,10 @@ class ControlServer(
                         responder(200, executar(JSONObject().put("cmd", "status")).toString())
                     }
                     metodo == "POST" && caminho == "/cmd" -> {
+                        if (!sessaoAtiva()) {
+                            responder(403, """{"ok":false,"erro":"sessao de controle fechada"}""")
+                            return
+                        }
                         val pedido = JSONObject(corpo.ifBlank { "{}" })
                         responder(200, executar(pedido).toString())
                     }
@@ -181,10 +217,11 @@ class ControlServer(
                         }
                         val resultados = JSONArray()
                         for (i in 0 until pedidos.length()) {
+                            // Sessao vencida/fechada no meio do lote para o resto.
+                            if (!sessaoAtiva()) break
                             val um = pedidos.optJSONObject(i) ?: continue
                             resultados.put(executar(um))
                             // Encerrar sessao no meio do lote para o resto.
-                            if (um.optString("cmd") == "encerrar") break
                         }
                         responder(
                             200,

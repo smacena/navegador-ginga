@@ -85,3 +85,47 @@ confirmacoes na tela e registro.
   cabecalho, comanda o navegador. ACL fecha isso.
 - Nada disto foi provado no S22 ainda; CI verde e teste no aparelho
   sao as provas que faltam.
+
+## Fechamento 0.2.0 (27/12/2026)
+
+Conferencia do escopo prometido contra o codigo, item a item, mais
+ferramentas de web scraping manual, tempo de sessao livre escolhido
+pelo Sandro e menu refeito. Achados reais fechados nesta rodada:
+
+1. **Clique sensivel por ID contornava a confirmacao** (o texto vinha
+   vazio quando o comando trazia so o `id`). Agora o rotulo do
+   elemento da ultima leitura entra na checagem.
+2. **IDs do modo 2 nao existiam na tela visivel**: clique/digitacao
+   por ID da leitura rapida falhavam. Agora a acao e transferida
+   (abre a URL na tela e rele os IDs na mesma ordem).
+3. **Modo 2 sem travas de rede**: redirect/subrecurso podia ir para
+   rede interna e erro de certificado nao cancelava. Mesmas travas
+   do modo 3; subrecurso privado bloqueado nos dois modos.
+4. **Servidor de controle**: corpo lido em caracteres travava com
+   valor acentuado (Content-Length e em bytes); cabecalho sem teto
+   durante a leitura; sessao nao era rechecada por comando/lote;
+   fechar a sessao nao derrubava conexoes abertas; porta ocupada
+   parecia sessao aberta. Tudo corrigido, com teste de integracao.
+5. **Reserva Kotlin do modo 1** sem checagem de DNS privado, sem
+   revalidar redirect e sem conferir tipo de conteudo. Corrigido.
+6. **Titulo perdido** no PDF limpo/JSON quando a pagina tinha
+   `<main>`/`<article>` (o `<title>` fica no `<head>`). Corrigido.
+7. **PDF limpo** estourava a margem com palavra longa (URL/hash);
+   arquivo parcial podia sobrar em Downloads se a escrita falhasse
+   (agora `IS_PENDING` + remocao em erro).
+8. **Comando remoto `encerrar` removido**: so o Sandro abre, estende
+   e encerra a sessao, pelo toque fisico. Tempo livre digitado por
+   ele (horas/minutos ou ate desligar, maximo tecnico de 30 dias),
+   ultima escolha salva como sugestao editavel.
+9. **Scraping manual** (tabelas CSV, dados JSON, seletor CSS,
+   imagens): funcoes puras testadas, tetos de tamanho/quantidade,
+   nome de arquivo sanitizado, CSV com escape e neutralizacao de
+   formula, seletor como dado (nunca codigo), nenhum disparo remoto.
+
+Provas: Kotlin 27/27 (JUnit), Rust 7/7 (`cargo test --locked`),
+harness de integracao do servidor 8/8 (faixa, cabecalho, acento em
+bytes, lote parando com a sessao, tetos, rotas), app compilado contra
+android.jar API 36, APK validado com aapt2/apksigner/zipalign e
+assinado com a chave fixa. Sem emulador viavel neste ambiente (sem
+imagem de sistema; APK arm64) e sem o aparelho: instalacao, uso real
+no S22, Tailscale e CI verde continuam sem prova.
