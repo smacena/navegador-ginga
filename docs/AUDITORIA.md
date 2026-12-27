@@ -290,3 +290,16 @@ corrigidos junto: `String.format` sem Locale no escape JSON da
 Extracao e drawable `ic_copiar` nao usado posto em uso (item Copiar links; Compartilhar link usa `ic_link`). Os demais
 warnings do lint nao foram lidos um a um (log completo exige
 login); nenhum outro erro havia.
+- CI #6 (0.2.2): jobs `rust` e `android` verdes (lint passou,
+  artefato produzido); job `publicar` falhou ao resolver
+  `actions/download-artifact` — o SHA pinado estava errado
+  (`...9741b933...`); corrigido para o commit da v4.3.0
+  (`d3f86a106a0bac45b974a628896c90dbdf5c8093`).
+- CI #7 (commit `7502e05`, correcao do SHA): verde nos tres jobs
+  (`rust`, `android`, `publicar`); release `latest` publicada com
+  `navegador-ginga.apk` 0.2.2 (4.700.800 bytes, SHA-256
+  `2ff69e8bb80538ac14722b8284f71f7a3a1cd66f09b375004d48e347c15fdede`,
+  batendo com o `SHA256SUMS.txt` da release) e assinatura conferida
+  com apksigner: certificado SHA-256
+  `34787129cbea58f40789a94b57d24fb7373332a8f093de048ed1277812af6365`,
+  a mesma chave fixa do APK local.
