@@ -19,6 +19,20 @@ android {
         }
     }
 
+    signingConfigs {
+        // Chave debug FIXA do projeto: todo APK (local e CI) sai com a
+        // mesma assinatura, para atualizar por cima sem o Android
+        // reclamar que e outro app. O keystore fica no repositorio
+        // (privado) em base64 (app/keystore/debug.keystore.b64); o CI
+        // decodifica antes de compilar. Nao e chave de producao.
+        getByName("debug") {
+            storeFile = file("keystore/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true

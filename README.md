@@ -63,6 +63,14 @@ testes do Rust, nucleo compilado para arm64 com cargo-ndk, testes
 unitarios e lint do app, `assembleDebug`, publicacao na release
 `latest` com `SHA256SUMS.txt`.
 
+Assinatura: chave debug **fixa** do projeto
+(`app/keystore/debug.keystore.b64`, alias `androiddebugkey`), para
+todo APK sair com a mesma assinatura e atualizar por cima sem o
+Android tratar como app diferente. O repositorio e privado; a chave
+so vale para este prototipo, nao e chave de producao nem de loja.
+Fingerprint SHA-256 do certificado:
+`34:78:71:29:CB:EA:58:F4:07:89:A9:4B:57:D2:4F:B7:37:33:32:A8:F0:93:DE:04:8E:D1:27:78:12:AF:63:65`.
+
 ## Limites honestos do prototipo
 
 - Nao e o Chrome: sem extensoes, sem historico/senhas dele. Login do

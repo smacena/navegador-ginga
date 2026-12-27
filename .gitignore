@@ -6,3 +6,6 @@ rust/ginga-core/target/
 local.properties
 *.iml
 .idea/
+
+# keystore binario e gerado do .b64 (CI e local)
+app/keystore/debug.keystore
