@@ -49,12 +49,32 @@ object Core {
 
     /** Reserva em Kotlin: baixa e tira tags na marra. So emergencia. */
     private fun extrairFallback(url: String, maxChars: Int): JSONObject {
+        if (!Logic.urlPermitida(url)) {
+            return JSONObject().put("ok", false).put("modo", 1)
+                .put("erro_tipo", "bloqueio")
+                .put("erro", "bloqueado: URL fora do permitido")
+        }
         return try {
             val conexao = URL(url).openConnection() as HttpURLConnection
             conexao.connectTimeout = 15_000
             conexao.readTimeout = 15_000
+            conexao.instanceFollowRedirects = false
             conexao.setRequestProperty("User-Agent", "NavegadorGinga/0.1")
-            val html = conexao.inputStream.bufferedReader().use { it.readText() }
+            // Teto de leitura durante o download, nao depois.
+            val bytes = conexao.inputStream.use { entrada ->
+                val saida = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val n = entrada.read(buffer)
+                    if (n < 0) break
+                    total += n
+                    if (total > 2_000_000) break
+                    saida.write(buffer, 0, n)
+                }
+                saida.toByteArray()
+            }
+            val html = String(bytes, Charsets.UTF_8)
             val titulo = Regex("(?is)<title>(.*?)</title>")
                 .find(html)?.groupValues?.get(1)?.trim().orEmpty()
             val texto = html

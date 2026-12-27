@@ -23,4 +23,5 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# unwind (nao abort): panic nao pode derrubar o app via JNI
+panic = "unwind"

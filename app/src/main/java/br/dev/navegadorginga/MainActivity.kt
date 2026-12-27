@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
+import android.os.SystemClock
 import android.os.Looper
 import android.util.Base64
 import android.view.Gravity
@@ -75,7 +76,7 @@ class MainActivity : Activity() {
     private var carregandoRapido = false
 
     private val servidor = ControlServer(
-        sessaoAtiva = { sessao.ativa(System.currentTimeMillis()) },
+        sessaoAtiva = { sessao.ativa(SystemClock.elapsedRealtime()) },
         executar = { pedido -> executarComando(pedido) },
         registrar = { mensagem -> registrar(mensagem) },
     )
@@ -157,8 +158,8 @@ class MainActivity : Activity() {
         }
         linhaSessao.addView(textoSessao)
         linhaSessao.addView(botao("Renovar") {
-            if (sessao.ativa(System.currentTimeMillis())) {
-                sessao.renovar(System.currentTimeMillis())
+            if (sessao.ativa(SystemClock.elapsedRealtime())) {
+                sessao.renovar(SystemClock.elapsedRealtime())
                 registrar("Sessao de controle renovada pelo Sandro")
                 atualizarTextoSessao()
             }
@@ -191,10 +192,36 @@ class MainActivity : Activity() {
         ajustes.useWideViewPort = true
         ajustes.mediaPlaybackRequiresUserGesture = true
         ajustes.cacheMode = WebSettings.LOAD_DEFAULT
+        ajustes.allowFileAccess = false
+        ajustes.allowContentAccess = false
+        ajustes.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        ajustes.safeBrowsingEnabled = true
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                pedido: WebResourceRequest?,
+            ): Boolean {
+                val url = pedido?.url?.toString().orEmpty()
+                // So http/https publico navega; file:, content:,
+                // javascript:, intent: e rede interna ficam fora.
+                if (url == "about:blank" || Logic.urlPermitida(url)) return false
+                registrar("Navegacao bloqueada: ${Logic.urlParaRegistro(url)}")
+                return true
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: android.webkit.SslErrorHandler?,
+                erro: android.net.http.SslError?,
+            ) {
+                // Erro de certificado nunca e ignorado.
+                handler?.cancel()
+                registrar("Erro de certificado; pagina bloqueada")
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 carregando = true
                 runOnUiThread {
@@ -227,10 +254,18 @@ class MainActivity : Activity() {
                 }
                 threadConfirmacao(
                     "Um site quer usar: $recursos.\n\n" +
-                        "Origem: ${pedido.origin}\nPermitir?"
+                        "Origem: ${Logic.urlParaRegistro(pedido.origin.toString())}\nPermitir?"
                 ) { aprovado ->
                     runOnUiThread {
-                        if (aprovado) pedido.grant(pedido.resources) else pedido.deny()
+                        val permitidos = pedido.resources.filter {
+                            it == PermissionRequest.RESOURCE_VIDEO_CAPTURE ||
+                                it == PermissionRequest.RESOURCE_AUDIO_CAPTURE
+                        }.toTypedArray()
+                        if (aprovado && permitidos.isNotEmpty()) {
+                            pedido.grant(permitidos)
+                        } else {
+                            pedido.deny()
+                        }
                     }
                     registrar(
                         "Permissao de site ($recursos) " +
@@ -268,7 +303,12 @@ class MainActivity : Activity() {
             }
         }
         webView.setDownloadListener { url, agente, disposicao, tipo, _ ->
+            if (!Logic.urlPermitida(url)) {
+                registrar("Download bloqueado: ${Logic.urlParaRegistro(url)}")
+                return@setDownloadListener
+            }
             val nome = URLUtil.guessFileName(url, disposicao, tipo)
+                .replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
             threadConfirmacao("Baixar o arquivo \"$nome\"?") { aprovado ->
                 if (aprovado) baixar(url, nome, agente)
                 registrar("Download de $nome " + if (aprovado) "aprovado" else "negado")
@@ -285,8 +325,10 @@ class MainActivity : Activity() {
                 )
                 .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, nome)
             if (!agente.isNullOrBlank()) pedido.addRequestHeader("User-Agent", agente)
-            val cookies = CookieManager.getInstance().getCookie(url)
-            if (!cookies.isNullOrBlank()) pedido.addRequestHeader("Cookie", cookies)
+            if (url.startsWith("https://")) {
+                val cookies = CookieManager.getInstance().getCookie(url)
+                if (!cookies.isNullOrBlank()) pedido.addRequestHeader("Cookie", cookies)
+            }
             (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(pedido)
         } catch (e: Exception) {
             registrar("Download falhou: ${e.message}")
@@ -312,7 +354,9 @@ class MainActivity : Activity() {
     private fun tratarIntent(intent: Intent?) {
         if (intent == null) return
         when (intent.action) {
-            Intent.ACTION_VIEW -> intent.dataString?.let { webView.loadUrl(it) }
+            Intent.ACTION_VIEW -> intent.dataString?.let { url ->
+                if (Logic.urlPermitida(url)) webView.loadUrl(url)
+            }
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.let { texto ->
                 webView.loadUrl(Logic.normalizarEndereco(texto))
             }
@@ -324,10 +368,18 @@ class MainActivity : Activity() {
         if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
     }
 
+    override fun onDestroy() {
+        servidor.parar()
+        sessao.fechar()
+        webViewRapido?.destroy()
+        webView.destroy()
+        super.onDestroy()
+    }
+
     // -------------------------------------------------------- sessao
 
     private fun abrirSessao() {
-        sessao.abrir(System.currentTimeMillis())
+        sessao.abrir(SystemClock.elapsedRealtime())
         servidor.iniciar()
         registrar("Sessao de controle aberta (30 min, porta ${ControlServer.PORTA})")
         atualizarTextoSessao()
@@ -336,7 +388,7 @@ class MainActivity : Activity() {
     }
 
     private fun fecharSessao(motivo: String) {
-        if (sessao.ativa(System.currentTimeMillis()) || servidor.estaRodando()) {
+        if (sessao.ativa(SystemClock.elapsedRealtime()) || servidor.estaRodando()) {
             registrar("Sessao de controle fechada: $motivo")
         }
         sessao.fechar()
@@ -350,7 +402,7 @@ class MainActivity : Activity() {
 
     private val tiqueSessao = object : Runnable {
         override fun run() {
-            if (!sessao.ativa(System.currentTimeMillis())) {
+            if (!sessao.ativa(SystemClock.elapsedRealtime())) {
                 fecharSessao("prazo de 30 minutos vencido")
                 return
             }
@@ -360,7 +412,7 @@ class MainActivity : Activity() {
     }
 
     private fun atualizarTextoSessao() {
-        val restante = sessao.restanteMs(System.currentTimeMillis()) / 1000
+        val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
         textoSessao.text = String.format(
             Locale.ROOT, "ligado — restam %02d:%02d (porta %d)",
             restante / 60, restante % 60, ControlServer.PORTA,
@@ -376,7 +428,12 @@ class MainActivity : Activity() {
         registro.addLast(linha)
         while (registro.size > 200) registro.removeFirst()
         try {
-            File(filesDir, "registro.txt").appendText(linha + "\n")
+            val arquivo = File(filesDir, "registro.txt")
+            if (arquivo.exists() && arquivo.length() > 64_000) {
+                arquivo.writeText(registro.joinToString("\n") + "\n")
+            } else {
+                arquivo.appendText(linha + "\n")
+            }
         } catch (e: Exception) {
             // registro em memoria continua valendo
         }
@@ -416,7 +473,18 @@ class MainActivity : Activity() {
     // ---------------------------------------------- confirmacao tela
 
     /** Pergunta na tela e espera a resposta (thread do servidor). */
+    private val travaConfirmacao = java.util.concurrent.locks.ReentrantLock()
+
     private fun confirmarNaTela(pergunta: String): Boolean {
+        travaConfirmacao.lock()
+        try {
+            return confirmarNaTelaInterno(pergunta)
+        } finally {
+            travaConfirmacao.unlock()
+        }
+    }
+
+    private fun confirmarNaTelaInterno(pergunta: String): Boolean {
         val trava = CountDownLatch(1)
         val resposta = AtomicReference(false)
         runOnUiThread {
@@ -452,7 +520,7 @@ class MainActivity : Activity() {
                 "voltar" -> navegar { if (webView.canGoBack()) webView.goBack() }
                 "avancar" -> navegar { if (webView.canGoForward()) webView.goForward() }
                 "recarregar" -> navegar { webView.reload() }
-                "ler" -> lerVisivel(pedido.optInt("max", 6000))
+                "ler" -> lerVisivel(Logic.limitarMax(pedido.optInt("max", 6000)))
                 "extrair" -> extrairComEscalada(pedido)
                 "ler_rapido" -> lerRapidoComEscalada(pedido)
                 "clicar" -> clicar(pedido)
@@ -475,7 +543,7 @@ class MainActivity : Activity() {
     }
 
     private fun status(): JSONObject {
-        val restante = sessao.restanteMs(System.currentTimeMillis()) / 1000
+        val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
         return JSONObject()
             .put("ok", true)
             .put("sessao_restante_s", restante)
@@ -487,9 +555,13 @@ class MainActivity : Activity() {
 
     private fun abrir(pedido: JSONObject): JSONObject {
         val url = Logic.normalizarEndereco(pedido.optString("url"))
+        if (!Logic.urlPermitida(url)) {
+            return JSONObject().put("ok", false)
+                .put("erro", "URL fora do permitido (so http/https publico)")
+        }
         registrar("Ginga abriu ${Logic.urlParaRegistro(url)}")
         runOnUiThread { webView.loadUrl(url) }
-        esperarCarregar(pedido.optLong("timeout_ms", 20_000))
+        esperarCarregar(Logic.limitarTimeoutMs(pedido.optLong("timeout_ms", 20_000)))
         return JSONObject().put("ok", true).put("modo", 3)
             .put("url", webView.url.orEmpty())
             .put("titulo", webView.title.orEmpty())
@@ -517,10 +589,16 @@ class MainActivity : Activity() {
     /** Modo 1 (Rust) com subida automatica para o modo 2 se falhar. */
     private fun extrairComEscalada(pedido: JSONObject): JSONObject {
         val url = Logic.normalizarEndereco(pedido.optString("url"))
-        val max = pedido.optInt("max", 6000)
+        val max = Logic.limitarMax(pedido.optInt("max", 6000))
+        if (!Logic.urlPermitida(url)) {
+            return JSONObject().put("ok", false).put("modo", 1)
+                .put("erro", "URL fora do permitido (so http/https publico)")
+        }
         registrar("Ginga extraiu (modo 1) ${Logic.urlParaRegistro(url)}")
         val resultado = Core.extrair(url, max)
-        if (resultado.optBoolean("ok") || !pedido.optBoolean("escalar", true)) {
+        if (resultado.optBoolean("ok") || !pedido.optBoolean("escalar", true) ||
+            resultado.optString("erro_tipo") == "bloqueio"
+        ) {
             return resultado
         }
         val motivo = resultado.optString("erro")
@@ -532,7 +610,11 @@ class MainActivity : Activity() {
     /** Modo 2 com subida para o modo 3 se o texto vier vazio. */
     private fun lerRapidoComEscalada(pedido: JSONObject): JSONObject {
         val url = Logic.normalizarEndereco(pedido.optString("url"))
-        val max = pedido.optInt("max", 6000)
+        val max = Logic.limitarMax(pedido.optInt("max", 6000))
+        if (!Logic.urlPermitida(url)) {
+            return JSONObject().put("ok", false).put("modo", 2)
+                .put("erro", "URL fora do permitido (so http/https publico)")
+        }
         val resultado = lerRapido(url, max)
         val texto = resultado.optJSONObject("pagina")?.optString("texto").orEmpty()
         if (texto.length >= 120 || !pedido.optBoolean("escalar", true)) {
@@ -575,7 +657,13 @@ class MainActivity : Activity() {
         ajustes.loadsImagesAutomatically = false
         ajustes.blockNetworkImage = true
         ajustes.cacheMode = WebSettings.LOAD_DEFAULT
-        CookieManager.getInstance().setAcceptThirdPartyCookies(rapido, true)
+        ajustes.allowFileAccess = false
+        ajustes.allowContentAccess = false
+        ajustes.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        ajustes.safeBrowsingEnabled = true
+        // Modo 2 le com o perfil (cookies proprios), mas sem cookies
+        // de terceiros: menos rastreamento na leitura rapida.
+        CookieManager.getInstance().setAcceptThirdPartyCookies(rapido, false)
         rapido.measure(
             View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY),
@@ -615,6 +703,19 @@ class MainActivity : Activity() {
     private fun clicar(pedido: JSONObject): JSONObject {
         val id = pedido.optString("id")
         val texto = pedido.optString("texto")
+        if (id.isBlank() && texto.isBlank()) {
+            return JSONObject().put("ok", false).put("erro", "informe id ou texto do clique")
+        }
+        if (Logic.cliqueSensivel(texto)) {
+            val aprovado = confirmarNaTela(
+                "O Ginga quer clicar em \"$texto\" na pagina " +
+                    "\"${webView.title.orEmpty()}\".\n\nClicar?"
+            )
+            registrar("Clique sensivel " + if (aprovado) "aprovado" else "negado")
+            if (!aprovado) {
+                return JSONObject().put("ok", false).put("erro", "clique negado na tela")
+            }
+        }
         val script = """
             (function(){
               var alvo = null;
@@ -633,10 +734,7 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
         val resultado = avaliarJs(webView, script)
-        registrar(
-            "Ginga clicou em " +
-                resultado.optString("clicou", id.ifBlank { texto }).take(60)
-        )
+        registrar("Ginga clicou num elemento da pagina")
         esperarCarregar(8_000)
         resultado.put("url", webView.url.orEmpty())
         resultado.put("titulo", webView.title.orEmpty())
@@ -647,6 +745,9 @@ class MainActivity : Activity() {
         val id = pedido.optString("id")
         val rotulo = pedido.optString("campo")
         val valor = pedido.optString("valor")
+        if (id.isBlank() && rotulo.isBlank()) {
+            return JSONObject().put("ok", false).put("erro", "informe id ou campo")
+        }
         val script = """
             (function(){
               var alvo = null;
@@ -660,9 +761,10 @@ class MainActivity : Activity() {
               }
               if (!alvo) return JSON.stringify({ok:false,erro:'campo nao encontrado'});
               alvo.focus();
-              var setter = Object.getOwnPropertyDescriptor(
-                alvo.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
-                'value');
+              var proto = alvo.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype
+                : alvo.tagName==='SELECT' ? HTMLSelectElement.prototype
+                : HTMLInputElement.prototype;
+              var setter = Object.getOwnPropertyDescriptor(proto, 'value');
               if (setter && setter.set) { setter.set.call(alvo, ${JSONObject.quote(valor)}); }
               else { alvo.value = ${JSONObject.quote(valor)}; }
               alvo.dispatchEvent(new Event('input',{bubbles:true}));
@@ -683,7 +785,8 @@ class MainActivity : Activity() {
     private fun enviarFormulario(): JSONObject {
         val aprovado = confirmarNaTela(
             "O Ginga quer enviar o formulario da pagina " +
-                "\"${webView.title.orEmpty()}\".\n\nEnviar?"
+                "\"${webView.title.orEmpty()}\" " +
+                "(${Logic.urlParaRegistro(webView.url)}).\n\nEnviar?"
         )
         registrar("Envio de formulario " + if (aprovado) "aprovado" else "negado")
         if (!aprovado) {
@@ -709,7 +812,7 @@ class MainActivity : Activity() {
     }
 
     private fun rolar(pedido: JSONObject): JSONObject {
-        val dy = pedido.optInt("dy", 800)
+        val dy = pedido.optInt("dy", 800).coerceIn(-20_000, 20_000)
         val script = "window.scrollBy(0, $dy); JSON.stringify({ok:true,y:window.scrollY})"
         val resultado = avaliarJs(webView, script)
         registrar("Ginga rolou a pagina")
@@ -719,7 +822,7 @@ class MainActivity : Activity() {
     private fun esperar(pedido: JSONObject): JSONObject {
         val texto = pedido.optString("texto")
         val id = pedido.optString("id")
-        val timeout = pedido.optLong("timeout_ms", 15_000)
+        val timeout = Logic.limitarTimeoutMs(pedido.optLong("timeout_ms", 15_000))
         val fim = System.currentTimeMillis() + timeout
         while (System.currentTimeMillis() < fim) {
             if (!carregando) {

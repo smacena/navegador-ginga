@@ -21,7 +21,10 @@ pub const MAX_BYTES: usize = 2_000_000;
 /// A faixa 100.64.0.0/10 e a faixa CGNAT que o Tailscale usa para os
 /// enderecos da tailnet. So conexoes dessa faixa podem comandar o app.
 pub fn ip_na_faixa_tailscale(ip: &str) -> bool {
-    let partes: Vec<&str> = ip.trim().split('.').collect();
+    // IPv4 mapeado em IPv6 (::ffff:100.64.0.1) conta como o IPv4.
+    let limpo = ip.trim().to_ascii_lowercase();
+    let limpo = limpo.strip_prefix("::ffff:").unwrap_or(&limpo);
+    let partes: Vec<&str> = limpo.split('.').collect();
     if partes.len() != 4 {
         return false;
     }
@@ -40,18 +43,21 @@ pub fn filtrar_texto(bruto: &str, max_chars: usize) -> String {
     let mut saida = String::with_capacity(bruto.len().min(max_chars + 16));
     let mut ultimo_espaco = true; // evita espaco inicial
     let mut cortou = false;
+    let mut contagem = 0usize;
     let mut caracteres = bruto.chars().peekable();
     while let Some(ch) = caracteres.next() {
         if ch.is_whitespace() {
             if !ultimo_espaco {
                 saida.push(' ');
+                contagem += 1;
                 ultimo_espaco = true;
             }
         } else {
             saida.push(ch);
+            contagem += 1;
             ultimo_espaco = false;
         }
-        if saida.chars().count() >= max_chars {
+        if contagem >= max_chars {
             // So marca corte se ainda resta conteudo de verdade.
             cortou = caracteres.any(|c| !c.is_whitespace());
             break;
@@ -120,6 +126,9 @@ pub fn extrair_html(html: &str, url_base: &str, max_chars: usize) -> Value {
         Selector::parse("main p, main li, main h1, main h2, main h3, article p, article li, article h1, article h2, article h3")
             .expect("seletor fixo valido");
     for el in documento.select(&seletor_blocos) {
+        if texto_bruto.len() > max_chars * 4 + 4_000 {
+            break;
+        }
         let trecho = el.text().collect::<String>();
         if trecho.trim().len() > 1 {
             texto_bruto.push_str(trecho.trim());
@@ -177,12 +186,101 @@ pub fn extrair_html(html: &str, url_base: &str, max_chars: usize) -> Value {
     })
 }
 
+/// IP privado/local/reservado nao pode ser alvo do modo 1: o celular
+/// nao vira ponte para roteador, localhost ou outros aparelhos da
+/// tailnet (SSRF). Vale para o host literal e para o que o DNS
+/// resolver; redirects sao revalidados a cada salto.
+pub fn ip_privado_ou_local(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_documentation()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 198 && (18..=19).contains(&o[1]))
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_privado_ou_local(&std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0xfd7a && seg[1] == 0x115c) // faixa IPv6 do Tailscale
+        }
+    }
+}
+
+/// Valida esquema/host da URL e resolve o DNS barrando IP privado.
+/// Resta um TOCTOU classico (DNS mudar entre a checagem e a conexao);
+/// a barreira principal e nao aceitar alvo interno conhecido.
+pub fn url_publica_permitida(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "URL invalida".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("esquema nao permitido".into());
+    }
+    let host = parsed.host_str().ok_or("URL sem host")?.to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+    {
+        return Err("host local nao permitido".into());
+    }
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+        if ip_privado_ou_local(&ip) {
+            return Err("IP privado/local nao permitido".into());
+        }
+        return Ok(());
+    }
+    let porta = parsed.port_or_known_default().unwrap_or(443);
+    match std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), porta)) {
+        Ok(enderecos) => {
+            let mut algum = false;
+            for endereco in enderecos {
+                algum = true;
+                if ip_privado_ou_local(&endereco.ip()) {
+                    return Err("host resolve para IP privado/local".into());
+                }
+            }
+            if algum {
+                Ok(())
+            } else {
+                Err("host nao resolveu".into())
+            }
+        }
+        Err(_) => Err("host nao resolveu".into()),
+    }
+}
+
 /// Modo 1 completo: baixa a URL (HTTPS com rustls, sem cookies — o
 /// perfil com login vive no WebView, modos 2/3) e extrai.
 pub fn buscar_e_extrair(url: &str, max_chars: usize) -> Value {
+    if let Err(motivo) = url_publica_permitida(url) {
+        return json!({"ok": false, "modo": 1, "erro_tipo": "bloqueio",
+                      "erro": format!("bloqueado: {motivo}")});
+    }
     let cliente = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::custom(|tentativa| {
+            if tentativa.previous().len() >= 5 {
+                tentativa.error("redirects demais")
+            } else if url_publica_permitida(tentativa.url().as_str()).is_err() {
+                tentativa.error("redirect para alvo nao permitido")
+            } else {
+                tentativa.follow()
+            }
+        }))
         .user_agent("Mozilla/5.0 (Linux; Android 14; SM-S908E) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36 NavegadorGinga/0.1")
         .build()
     {
@@ -205,10 +303,12 @@ pub fn buscar_e_extrair(url: &str, max_chars: usize) -> Value {
         return json!({"ok": false, "modo": 1, "status": status,
                       "erro": format!("conteudo nao e HTML ({tipo}); subir para o modo 2")});
     }
-    let bytes = match resposta.bytes() {
-        Ok(b) => b,
-        Err(e) => return json!({"ok": false, "modo": 1, "erro": format!("leitura: {e}")}),
-    };
+    use std::io::Read;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut leitor = resposta.take((MAX_BYTES + 1) as u64);
+    if let Err(e) = leitor.read_to_end(&mut bytes) {
+        return json!({"ok": false, "modo": 1, "erro": format!("leitura: {e}")});
+    }
     if bytes.len() > MAX_BYTES {
         return json!({"ok": false, "modo": 1, "status": status,
                       "erro": "pagina grande demais para o modo 1; subir para o modo 2"});
@@ -258,7 +358,10 @@ mod jni_bridge {
             .get_string(&entrada)
             .map(|s| s.into())
             .unwrap_or_default();
-        let resposta = super::extrair_json(&pedido);
+        let resposta = std::panic::catch_unwind(|| super::extrair_json(&pedido))
+            .unwrap_or_else(|_| {
+                "{\"ok\":false,\"modo\":1,\"erro\":\"falha interna do nucleo\"}".to_string()
+            });
         match env.new_string(resposta) {
             Ok(s) => s.into_raw(),
             Err(_) => std::ptr::null_mut(),
@@ -358,6 +461,25 @@ mod tests {
         let urls: Vec<&str> = links.iter().filter_map(|l| l["u"].as_str()).collect();
         assert!(urls.contains(&"https://exemplo.com/alvo"));
         assert_eq!(urls.iter().filter(|u| **u == "https://exemplo.com/alvo").count(), 1);
+    }
+
+    #[test]
+    fn ssrf_bloqueia_privado_local_e_tailnet() {
+        for url in [
+            "http://127.0.0.1/admin",
+            "http://192.168.0.1/",
+            "http://10.0.0.5/",
+            "http://100.100.1.2:8770/cmd",
+            "http://[::1]/",
+            "http://[fd7a:115c:a1e0::1]/",
+            "https://localhost/x",
+            "https://roteador.local/",
+            "file:///etc/passwd",
+        ] {
+            assert!(url_publica_permitida(url).is_err(), "{url}");
+        }
+        assert!(url_publica_permitida("https://8.8.8.8/").is_ok());
+        assert!(ip_na_faixa_tailscale("::ffff:100.100.1.2"));
     }
 
     #[test]

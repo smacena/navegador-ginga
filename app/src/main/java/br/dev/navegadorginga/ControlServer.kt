@@ -7,6 +7,7 @@ import java.io.InputStreamReader
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
 
 /**
@@ -28,6 +29,10 @@ class ControlServer(
     private val executar: (JSONObject) -> JSONObject,
     private val registrar: (String) -> Unit,
 ) {
+    // Teto de conexoes simultaneas: sem isso, um processo na tailnet
+    // abre threads sem limite e derruba o app (DoS local).
+    private val vagas = Semaphore(4)
+
     @Volatile
     private var rodando = false
     private var socketServidor: ServerSocket? = null
@@ -45,7 +50,13 @@ class ControlServer(
                     } catch (e: Exception) {
                         break
                     }
-                    thread(isDaemon = true) { atender(cliente) }
+                    if (!vagas.tryAcquire()) {
+                        try { cliente.close() } catch (e: Exception) { }
+                        continue
+                    }
+                    thread(isDaemon = true) {
+                        try { atender(cliente) } finally { vagas.release() }
+                    }
                 }
             } catch (e: Exception) {
                 registrar("Servidor de controle nao abriu: ${e.message}")
@@ -69,7 +80,7 @@ class ControlServer(
 
     private fun atender(cliente: Socket) {
         cliente.use { socket ->
-            socket.soTimeout = 120_000
+            socket.soTimeout = 30_000
             val ipRemoto = socket.inetAddress?.hostAddress.orEmpty()
             val saida = socket.getOutputStream()
             fun responder(codigo: Int, corpo: String) {
@@ -108,12 +119,36 @@ class ControlServer(
             val caminho = partes[1].substringBefore('?')
 
             var tamanhoCorpo = 0
+            var cabecalhoControle = false
+            var tipoJson = false
+            var linhasCabecalho = 0
             while (true) {
                 val linha = leitor.readLine() ?: break
                 if (linha.isEmpty()) break
-                if (linha.lowercase().startsWith("content-length:")) {
-                    tamanhoCorpo = linha.substringAfter(':').trim().toIntOrNull() ?: 0
+                // Teto de cabecalhos: linha infinita nao pode travar a thread.
+                if (++linhasCabecalho > 64 || linha.length > 8192) {
+                    responder(431, """{"ok":false,"erro":"cabecalhos grandes demais"}""")
+                    return
                 }
+                val minuscula = linha.lowercase()
+                if (minuscula.startsWith("content-length:")) {
+                    tamanhoCorpo = linha.substringAfter(':').trim().toIntOrNull() ?: -1
+                }
+                if (minuscula.startsWith("x-ginga-controle:")) cabecalhoControle = true
+                if (minuscula.startsWith("content-type:") &&
+                    minuscula.contains("application/json")) tipoJson = true
+            }
+            // Anti-CSRF/DNS-rebinding: um site aberto no navegador nao
+            // consegue mandar cabecalho customizado nem JSON sem
+            // preflight CORS (que nao respondemos). So o cliente do
+            // Ginga, que manda X-Ginga-Controle, comanda.
+            if (!cabecalhoControle || (metodo == "POST" && !tipoJson)) {
+                responder(403, """{"ok":false,"erro":"cabecalho de controle ausente"}""")
+                return
+            }
+            if (tamanhoCorpo < 0 || tamanhoCorpo > 200_000) {
+                responder(413, """{"ok":false,"erro":"corpo grande demais"}""")
+                return
             }
             val corpo = if (tamanhoCorpo > 0) {
                 val buffer = CharArray(tamanhoCorpo.coerceAtMost(200_000))
@@ -140,6 +175,10 @@ class ControlServer(
                     metodo == "POST" && caminho == "/lote" -> {
                         val pedidos = JSONObject(corpo.ifBlank { "{}" })
                             .optJSONArray("cmds") ?: JSONArray()
+                        if (pedidos.length() > 20) {
+                            responder(400, """{"ok":false,"erro":"lote com mais de 20 comandos"}""")
+                            return
+                        }
                         val resultados = JSONArray()
                         for (i in 0 until pedidos.length()) {
                             val um = pedidos.optJSONObject(i) ?: continue
@@ -158,7 +197,7 @@ class ControlServer(
                 responder(
                     500,
                     JSONObject().put("ok", false)
-                        .put("erro", "falha interna: ${e.message}").toString()
+                        .put("erro", "falha interna").toString()
                 )
             }
         }
