@@ -1,0 +1,26 @@
+[package]
+name = "ginga-core"
+version = "0.1.0"
+edition = "2021"
+description = "Nucleo Rust do Navegador do Ginga: extracao sem navegador (modo 1), filtro de texto e faixa de rede"
+
+[lib]
+name = "ginga_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "brotli"] }
+scraper = "0.22"
+serde_json = "1.0"
+jni = { version = "0.21", optional = true }
+
+[features]
+default = []
+android = ["jni"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,75 @@
+# Navegador do Ginga
+
+Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
+do Sandro. Prototipo (0.1.0).
+
+## O que ele e
+
+- Navegador de uma aba, utilizavel normalmente: barra de endereco com
+  busca, voltar, avancar, recarregar, compartilhar. Pode ser o
+  navegador padrao do Android (abre links http/https de outros apps).
+- WebView do sistema, interface programatica, sem AndroidX/Compose,
+  sem telemetria, sem servico permanente em segundo plano. APK de
+  poucos MB, so arm64.
+- Perfil proprio e persistente: cookies e logins ficam nele,
+  separados do Chrome. Nada sincroniza.
+
+## Controle pelo Ginga
+
+- Desligado por padrao. O interruptor **Controle do Ginga** abre uma
+  sessao de **30 minutos** (renovavel), com contagem visivel na tela.
+- Durante a sessao, um servidor HTTP enxuto escuta na porta **8770** e
+  so aceita conexoes da faixa do Tailscale (**100.64.0.0/10**). Nao ha
+  token: ele nao chegaria pelo Tailscale no Android. A seguranca e
+  sessao aberta pelo Sandro + faixa de rede + confirmacoes + registro.
+- Acoes sensiveis pedem confirmacao na tela antes de executar: enviar
+  formulario, baixar arquivo, conceder camera/microfone/localizacao a
+  um site. Leitura e navegacao comum nao pedem.
+- Toda acao do Ginga fica no registro visivel (botao ☰), guardado no
+  aparelho, sem senhas nem valores digitados.
+
+## Tres modos de leitura
+
+1. **Extracao sem navegador** — nucleo em Rust (`rust/ginga-core`)
+   baixa a pagina e extrai titulo, texto e links filtrados, com teto
+   de tamanho. Sem WebView, sem pintura, memoria minima.
+2. **Leitura rapida** — WebView fora da tela com imagens, midia,
+   fontes e rastreadores bloqueados; devolve texto e estrutura do DOM
+   com IDs curtos (`e1`, `e2`...) para clicar/digitar depois.
+3. **Interacao visivel** — a pagina aberta na tela, para login,
+   clique e formulario.
+
+Se o modo mais leve falhar (ex.: conteudo que nasce via JavaScript),
+o comando sobe automaticamente para o proximo.
+
+## Protocolo de controle
+
+```
+GET  /status                 estado da sessao e da pagina
+POST /cmd   {"cmd": "..."}   um comando
+POST /lote  {"cmds": [...]}  varios comandos numa ida so
+```
+
+Comandos: `status`, `abrir`, `voltar`, `avancar`, `recarregar`,
+`ler`, `extrair`, `ler_rapido`, `clicar` (por `id` ou `texto`),
+`digitar` (por `id` ou `campo`, com `valor` e `enviar` opcional),
+`rolar`, `captura`, `esperar`, `enviar`, `encerrar`.
+Respostas sao JSON curto e filtrado (economia de tokens).
+
+## Build
+
+APK compilado pelo GitHub Actions (`.github/workflows/ci.yml`):
+testes do Rust, nucleo compilado para arm64 com cargo-ndk, testes
+unitarios e lint do app, `assembleDebug`, publicacao na release
+`latest` com `SHA256SUMS.txt`.
+
+## Limites honestos do prototipo
+
+- Nao e o Chrome: sem extensoes, sem historico/senhas dele. Login do
+  Google pode recusar WebView; DRM e passkey podem falhar.
+- Sem abas multiplas, sem upload, sem downloads gerenciados alem do
+  DownloadManager do Android, sem segundo plano prolongado: com o app
+  suspenso, o controle cai.
+- Quem estiver na tailnet e alcancar a porta durante uma sessao
+  aberta pode mandar comandos. Antes de login importante, vale uma
+  regra de acesso (ACL) limitando o Muse a so essa porta.
