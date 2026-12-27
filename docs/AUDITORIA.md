@@ -266,3 +266,27 @@ feita nesta rodada.
   Gradle (sem Gradle viavel neste ambiente) e comportamento real
   do WebView (clique em duas fases, DNS no intercept, render
   process gone) sem aparelho.
+
+## Correcao 0.2.2 — predictive back (27/12/2026)
+
+Causa do CI vermelho lida no log do CI #5 (job android, passo
+"Testes, lint e APK"): testes unitarios e `assembleDebug`
+executaram; o lint falhou com 1 erro e 21 warnings — regra
+`GestureBackNavigation` no `onBackPressed` do MainActivity
+(Android 16/API 36 nao chama mais `onBackPressed` nem manda a
+tecla de voltar).
+
+Correcao sem AndroidX e sem baseline: `OnBackInvokedCallback`
+nativo registrado no `onBackInvokedDispatcher` (API 33+) apenas
+enquanto o WebView tem historico (`doUpdateVisitedHistory`,
+`onPageFinished`, recriacao do WebView e apos o proprio voltar
+atualizam o registro); sem historico nao ha callback e o sistema
+fecha com a animacao preditiva dele. Manifesto com
+`android:enableOnBackInvokedCallback="true"`. API 26-32 mantem o
+`onBackPressed`, que o sistema ainda chama nessas versoes, com
+suppress pontual da regra nesse metodo (a migracao foi feita; o
+override e o caminho legado intencional). Warnings baratos
+corrigidos junto: `String.format` sem Locale no escape JSON da
+Extracao e drawable `ic_copiar` nao usado posto em uso (item Copiar links; Compartilhar link usa `ic_link`). Os demais
+warnings do lint nao foram lidos um a um (log completo exige
+login); nenhum outro erro havia.

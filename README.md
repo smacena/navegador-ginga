@@ -1,7 +1,7 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.2.1** (correcao pos-auditoria ampla; ver docs/AUDITORIA.md).
+do Sandro. Versao **0.2.2** (volta do sistema via predictive back; ver docs/AUDITORIA.md).
 
 ## O que ele e
 
@@ -174,11 +174,15 @@ unitarios e lint do app, `assembleDebug`, publicacao na release
 `latest` com `SHA256SUMS.txt`. O APK **nao e depuravel** nos dois
 tipos de build (`isDebuggable = false` em debug e release; release
 tambem sai com a chave fixa). **Estado em 27/12/2026:** o
-repositorio virou publico por decisao do Sandro; o CI #4 falhou no
-job Android (causa ainda nao lida nos logs) e o APK 0.2.1 entregue
-foi compilado e assinado localmente com a mesma chave (aapt2 +
-kotlinc + d8 + zipalign + apksigner, nucleo Rust recompilado para
-arm64 com cargo-ndk).
+repositorio virou publico por decisao do Sandro. Os CI #4/#5
+falharam no job Android: o log do #5 mostrou testes e
+`assembleDebug` passando e o lint derrubando com 1 erro
+(`GestureBackNavigation`: no Android 16/API 36 o `onBackPressed`
+nao e mais chamado). A 0.2.2 migra o voltar para o
+`OnBackInvokedCallback` nativo (API 33+, registrado so enquanto ha
+historico no WebView; API 26-32 segue no caminho antigo) e o APK
+local e compilado e assinado com a mesma chave (aapt2 + kotlinc +
+d8 + zipalign + apksigner).
 
 Assinatura: chave debug **fixa** do projeto
 (`app/keystore/debug.keystore.b64`, alias `androiddebugkey`), para

@@ -1,6 +1,7 @@
 package br.dev.navegadorginga
 
 import java.text.Normalizer
+import java.util.Locale
 
 /**
  * Ferramentas manuais do Sandro (menu ☰): modo leitura e scraping
@@ -453,7 +454,7 @@ object Extracao {
                 '\r' -> sb.append("\\r")
                 '\t' -> sb.append("\\t")
                 else -> if (c.code < 0x20) {
-                    sb.append(String.format("\\u%04x", c.code))
+                    sb.append(String.format(Locale.ROOT, "\\u%04x", c.code))
                 } else {
                     sb.append(c)
                 }

@@ -1,5 +1,6 @@
 package br.dev.navegadorginga
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.DownloadManager
 import android.content.ClipData
@@ -54,6 +55,8 @@ import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.view.ViewGroup
 import android.view.Window
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -92,6 +95,13 @@ class MainActivity : Activity() {
     private lateinit var textoSessao: TextView
 
     private var webViewRapido: WebView? = null
+
+    // Predictive back (API 33+): callback nativo registrado so
+    // enquanto o WebView tem para onde voltar; sem historico, o
+    // sistema faz o padrao (fecha, com a animacao dele). Tipo Any
+    // para nao referenciar a classe em API < 33.
+    private var callbackVoltar: Any? = null
+    private var callbackVoltarRegistrado = false
     private lateinit var recipienteWebView: FrameLayout
     private val sessao = Logic.Sessao()
 
@@ -155,6 +165,7 @@ class MainActivity : Activity() {
         configurarWebView()
         carregarRegistro()
         tratarIntent(intent)
+        atualizarCallbackVoltar()
         if (urlAtual.isBlank()) {
             webView.loadUrl("about:blank")
         }
@@ -548,6 +559,7 @@ class MainActivity : Activity() {
                 tituloAtual = view?.title.orEmpty().take(300)
                 CookieManager.getInstance().flush()
                 runOnUiThread {
+                    atualizarCallbackVoltar()
                     progresso.visibility = View.GONE
                     if (!barraEndereco.isFocused) barraEndereco.setText(url.orEmpty())
                 }
@@ -559,6 +571,7 @@ class MainActivity : Activity() {
                 isReload: Boolean,
             ) {
                 if (!url.isNullOrBlank()) urlAtual = url
+                runOnUiThread { atualizarCallbackVoltar() }
             }
 
             override fun onRenderProcessGone(
@@ -609,6 +622,7 @@ class MainActivity : Activity() {
         recipienteWebView.addView(webView)
         configurarWebView()
         webView.loadUrl("about:blank")
+        atualizarCallbackVoltar()
         avisar("A pagina travou e o navegador foi reaberto")
     }
 
@@ -762,7 +776,50 @@ class MainActivity : Activity() {
         }
     }
 
-    @Deprecated("onBackPressed")
+    /**
+     * Voltar do sistema, sem AndroidX:
+     * - API 33+: OnBackInvokedCallback nativo, registrado apenas
+     *   enquanto ha historico no WebView (atualizarCallbackVoltar).
+     *   Sem historico nao ha callback e o sistema fecha o app com
+     *   a animacao preditiva dele. E o unico caminho no Android 16
+     *   (API 36), que nao chama mais onBackPressed nem manda a
+     *   tecla de voltar.
+     * - API 26-32: onBackPressed abaixo, que o sistema ainda chama
+     *   nessas versoes (enableOnBackInvokedCallback so vale de 33+).
+     */
+    private fun atualizarCallbackVoltar() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val podeVoltar = ::webView.isInitialized && webView.canGoBack()
+        if (podeVoltar && !callbackVoltarRegistrado) {
+            val callback = OnBackInvokedCallback {
+                if (::webView.isInitialized && webView.canGoBack()) {
+                    webView.goBack()
+                    // Historico muda de forma assincrona; confere de
+                    // novo para desregistrar se chegou ao inicio.
+                    relogio.post { atualizarCallbackVoltar() }
+                } else {
+                    finish()
+                }
+            }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback,
+            )
+            callbackVoltar = callback
+            callbackVoltarRegistrado = true
+        } else if (!podeVoltar && callbackVoltarRegistrado) {
+            (callbackVoltar as? OnBackInvokedCallback)?.let {
+                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+            }
+            callbackVoltar = null
+            callbackVoltarRegistrado = false
+        }
+    }
+
+    // Suppress pontual e justificado: a migracao foi feita (callback
+    // nativo de 33+); este override so e chamado pelo sistema em
+    // API 26-32, onde nao existe OnBackInvokedCallback.
+    @SuppressLint("GestureBackNavigation")
+    @Deprecated("So API 26-32; de 33+ vale o OnBackInvokedCallback")
     override fun onBackPressed() {
         if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
     }
@@ -1204,7 +1261,7 @@ class MainActivity : Activity() {
         }
 
         secao("Pagina")
-        item(R.drawable.ic_compartilhar, "Compartilhar link", "Envia o endereco desta pagina") {
+        item(R.drawable.ic_link, "Compartilhar link", "Envia o endereco desta pagina") {
             compartilhar()
         }
         item(R.drawable.ic_recarregar, "Recarregar", "Busca a pagina de novo") {
@@ -1242,7 +1299,7 @@ class MainActivity : Activity() {
             "Codigo ja carregado, em Downloads") {
             comHtmlDaPagina { foto -> salvarHtml(foto) }
         }
-        item(R.drawable.ic_link, "Copiar links da pagina",
+        item(R.drawable.ic_copiar, "Copiar links da pagina",
             "Texto e endereco de cada link") {
             comHtmlDaPagina { foto -> copiarLinks(foto) }
         }
