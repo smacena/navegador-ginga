@@ -61,9 +61,13 @@ object Extracao {
      * inteiro ja sem as partes de navegacao/anuncio.
      */
     fun blocosDeLeitura(htmlBruto: String): List<Bloco> {
+        val inicio = System.nanoTime()
         var html = htmlBruto.take(2_000_000)
         html = html.replace(Regex("(?s)<!--.*?-->"), " ")
         for (tag in tagsRemoverComConteudo) {
+            // HTML hostil nao trava a ferramenta: passadas de regex
+            // param no prazo e o resto da limpeza segue com o que ha.
+            if (System.nanoTime() - inicio > 10_000_000_000L) break
             html = html.replace(
                 Regex("(?is)<$tag\\b[^>]*>.*?</$tag\\s*>"), " "
             )
@@ -242,25 +246,48 @@ object Extracao {
 
     // ------------------------------------------------------ saidas
 
-    /** Markdown simples dos blocos, para o "Salvar texto da pagina". */
+    /**
+     * Markdown simples dos blocos, para o "Salvar texto da pagina".
+     * Codigo vai em cerca mais longa que qualquer sequencia de
+     * crases dentro dele (senao o bloco fecha no meio e o resto
+     * vira Markdown/HTML ativo); texto comum escapa "<tag".
+     * Fonte sem query/fragmento/userinfo.
+     */
     fun blocosParaMarkdown(blocos: List<Bloco>, url: String): String {
+        fun escaparHtml(texto: String): String =
+            texto.replace(Regex("<(?=[A-Za-z/!])"), "&lt;")
+        fun cerca(codigo: String): String {
+            var maior = 0
+            var atual = 0
+            for (c in codigo) {
+                if (c == '`') { atual++; if (atual > maior) maior = atual }
+                else atual = 0
+            }
+            return "`".repeat(maxOf(3, maior + 1))
+        }
         val sb = StringBuilder()
         for (bloco in blocos) {
+            val texto = escaparHtml(bloco.texto)
             when (bloco.tipo) {
-                "titulo" -> sb.append("# ").append(bloco.texto).append("\n\n")
-                "h1" -> sb.append("# ").append(bloco.texto).append("\n\n")
-                "h2" -> sb.append("## ").append(bloco.texto).append("\n\n")
-                "h3" -> sb.append("### ").append(bloco.texto).append("\n\n")
-                "h4", "h5", "h6" -> sb.append("#### ").append(bloco.texto).append("\n\n")
-                "item" -> sb.append("- ").append(bloco.texto).append("\n")
-                "codigo" -> sb.append("```\n").append(bloco.texto).append("\n```\n\n")
-                "citacao" -> sb.append("> ").append(bloco.texto).append("\n\n")
-                "tabela" -> sb.append(bloco.texto).append("\n")
-                else -> sb.append(bloco.texto).append("\n\n")
+                "titulo" -> sb.append("# ").append(texto).append("\n\n")
+                "h1" -> sb.append("# ").append(texto).append("\n\n")
+                "h2" -> sb.append("## ").append(texto).append("\n\n")
+                "h3" -> sb.append("### ").append(texto).append("\n\n")
+                "h4", "h5", "h6" -> sb.append("#### ").append(texto).append("\n\n")
+                "item" -> sb.append("- ").append(texto).append("\n")
+                "codigo" -> {
+                    val c = cerca(bloco.texto)
+                    sb.append(c).append("\n").append(bloco.texto)
+                        .append("\n").append(c).append("\n\n")
+                }
+                "citacao" -> sb.append("> ").append(texto).append("\n\n")
+                "tabela" -> sb.append(texto).append("\n")
+                else -> sb.append(texto).append("\n\n")
             }
         }
-        if (url.isNotBlank()) {
-            sb.append("\nFonte: ").append(url).append('\n')
+        val fonte = Logic.urlParaFonte(url)
+        if (fonte.isNotBlank()) {
+            sb.append("\nFonte: ").append(fonte).append('\n')
         }
         return sb.toString().trim() + "\n"
     }
@@ -290,10 +317,13 @@ object Extracao {
         ) {
             return null
         }
+        if (href.length > 2_048) return null
         return try {
             val uri = java.net.URI(base).resolve(href)
             if (uri.scheme == "http" || uri.scheme == "https") {
-                uri.toString()
+                // Sem userinfo nem fragmento no que sai da pagina.
+                Logic.urlSemUserinfoFragmento(uri.toString())
+                    .takeIf { it.length <= 2_048 }
             } else {
                 null
             }
@@ -441,18 +471,27 @@ object Extracao {
     fun dadosDaPaginaJson(html: String, url: String): String {
         val blocos = blocosDeLeitura(html)
         val titulo = blocos.firstOrNull { it.tipo == "titulo" }?.texto.orEmpty()
+        val listaLinks = linksDaPagina(html, url)
+        val listaImagens = imagensDaPagina(html, url)
+        val listaTabelas = tabelasDaPagina(html)
+        // Truncamento sinalizado, nao silencioso.
+        val limites = mutableListOf<String>()
+        if (listaLinks.size >= 500) limites.add("links")
+        if (listaImagens.size >= MAX_IMAGENS) limites.add("imagens")
+        if (listaTabelas.size >= MAX_TABELAS) limites.add("tabelas")
+        if (blocos.size >= 2_000) limites.add("blocos")
         val titulos = blocos.filter { it.tipo.startsWith("h") }
             .take(200)
             .joinToString(",\n    ") {
                 "{\"nivel\": ${it.tipo.removePrefix("h")}, \"texto\": ${jsonTexto(it.texto)}}"
             }
-        val links = linksDaPagina(html, url).joinToString(",\n    ") {
+        val links = listaLinks.joinToString(",\n    ") {
             "{\"texto\": ${jsonTexto(it.first)}, \"url\": ${jsonTexto(it.second)}}"
         }
-        val imagens = imagensDaPagina(html, url).joinToString(",\n    ") {
+        val imagens = listaImagens.joinToString(",\n    ") {
             "{\"alt\": ${jsonTexto(it.first)}, \"url\": ${jsonTexto(it.second)}}"
         }
-        val tabelas = tabelasDaPagina(html).joinToString(",\n    ") { tabela ->
+        val tabelas = listaTabelas.joinToString(",\n    ") { tabela ->
             "[" + tabela.joinToString(", ") { linha ->
                 "[" + linha.joinToString(", ") { jsonTexto(it) } + "]"
             } + "]"
@@ -460,12 +499,16 @@ object Extracao {
         val meta = metadadosDaPagina(html).entries.joinToString(",\n    ") {
             "${jsonTexto(it.key)}: ${jsonTexto(it.value)}"
         }
-        val textoPrincipal = blocos.filter { it.tipo != "titulo" }
-            .joinToString("\n") { it.texto }.take(30_000)
+        val textoCompleto = blocos.filter { it.tipo != "titulo" }
+            .joinToString("\n") { it.texto }
+        if (textoCompleto.length > 30_000) limites.add("texto_principal")
+        val textoPrincipal = textoCompleto.take(30_000)
+        val limitesJson = limites.joinToString(", ") { jsonTexto(it) }
         return """
         {
           "titulo": ${jsonTexto(titulo)},
-          "url": ${jsonTexto(url)},
+          "url": ${jsonTexto(Logic.urlParaFonte(url))},
+          "limites_atingidos": [$limitesJson],
           "metadados": {
             $meta
           },
@@ -490,15 +533,23 @@ object Extracao {
     fun resultadosSeletorParaTexto(
         seletor: String,
         resultados: List<ResultadoSeletor>,
+        totalReal: Int = resultados.size,
     ): String {
         val sb = StringBuilder()
         sb.append("# Seletor: ").append(seletor).append("\n")
-        sb.append("# ").append(resultados.size).append(" elemento(s)\n\n")
+        sb.append("# ").append(resultados.size).append(" de ")
+            .append(totalReal).append(" elemento(s)")
+        if (totalReal > resultados.size) sb.append(" (truncado no limite)")
+        sb.append("\n\n")
         for ((i, r) in resultados.take(MAX_RESULTADOS_SELETOR).withIndex()) {
             sb.append(i + 1).append(". <").append(r.tag).append("> ")
                 .append(r.texto.take(2_000)).append("\n")
-            if (r.href.isNotBlank()) sb.append("   ").append(r.href).append("\n")
-            if (r.src.isNotBlank()) sb.append("   ").append(r.src).append("\n")
+            if (Logic.hrefPermitido(r.href)) {
+                sb.append("   ").append(Logic.urlSemUserinfoFragmento(r.href)).append("\n")
+            }
+            if (Logic.hrefPermitido(r.src)) {
+                sb.append("   ").append(Logic.urlSemUserinfoFragmento(r.src)).append("\n")
+            }
         }
         return sb.toString()
     }
@@ -508,19 +559,26 @@ object Extracao {
         seletor: String,
         url: String,
         resultados: List<ResultadoSeletor>,
+        totalReal: Int = resultados.size,
     ): String {
         val itens = resultados.take(MAX_RESULTADOS_SELETOR).joinToString(",\n    ") { r ->
             val extras = buildString {
-                if (r.href.isNotBlank()) append(", \"href\": ${jsonTexto(r.href)}")
-                if (r.src.isNotBlank()) append(", \"src\": ${jsonTexto(r.src)}")
+                if (Logic.hrefPermitido(r.href)) {
+                    append(", \"href\": ${jsonTexto(Logic.urlSemUserinfoFragmento(r.href))}")
+                }
+                if (Logic.hrefPermitido(r.src)) {
+                    append(", \"src\": ${jsonTexto(Logic.urlSemUserinfoFragmento(r.src))}")
+                }
             }
             "{\"tag\": ${jsonTexto(r.tag)}, \"texto\": ${jsonTexto(r.texto.take(2_000))}$extras}"
         }
         return """
         {
           "seletor": ${jsonTexto(seletor)},
-          "url": ${jsonTexto(url)},
-          "total": ${resultados.size},
+          "url": ${jsonTexto(Logic.urlParaFonte(url))},
+          "total": $totalReal,
+          "devolvidos": ${resultados.size},
+          "truncado": ${totalReal > resultados.size},
           "resultados": [
             $itens
           ]

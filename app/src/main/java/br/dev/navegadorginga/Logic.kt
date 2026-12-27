@@ -1,25 +1,109 @@
 package br.dev.navegadorginga
 
 import java.net.URI
+import java.text.Normalizer
 
 /**
  * Logica pura (sem Android), testavel em CI: faixa de rede do
- * Tailscale, normalizacao de endereco, prazo de sessao e redacao do
- * registro. O nucleo Rust tem a mesma regra de faixa; aqui ela fica
- * como rede de seguranca se a biblioteca nativa nao carregar.
+ * Tailscale, normalizacao de endereco, prazo/geracao de sessao,
+ * redacao do registro, SSRF (formas nao-canonicas de IP incluidas)
+ * e clique sensivel. O nucleo Rust tem regras espelhadas; aqui elas
+ * ficam como rede de seguranca se a biblioteca nativa nao carregar.
  */
 object Logic {
 
-    /** 100.64.0.0/10: faixa que o Tailscale usa na tailnet. */
+    // ------------------------------------------------------ Tailscale
+
+    /**
+     * Faixas que o Tailscale usa na tailnet: 100.64.0.0/10 (IPv4) e
+     * fd7a:115c:a1e0::/48 (IPv6). IPv4 mapeado em IPv6
+     * (::ffff:100.64.0.1 ou ::ffff:6440:1) conta como o IPv4.
+     */
     fun ipNaFaixaTailscale(ip: String): Boolean {
-        // IPv4 mapeado em IPv6 (::ffff:100.64.0.1) conta como o IPv4.
-        val limpo = ip.trim().lowercase().removePrefix("::ffff:")
-        val partes = limpo.split(".")
-        if (partes.size != 4) return false
-        val octetos = partes.map { it.toIntOrNull() ?: return false }
-        if (octetos.any { it !in 0..255 }) return false
+        val limpo = ip.trim().lowercase().removeSurrounding("[", "]")
+            .substringBefore('%')
+        if (limpo.contains(':')) {
+            val grupos = expandirIpv6(limpo) ?: return false
+            // Mapeado ::ffff:a.b.c.d
+            if (grupos[0] == 0 && grupos[1] == 0 && grupos[2] == 0 &&
+                grupos[3] == 0 && grupos[4] == 0 && grupos[5] == 0xffff
+            ) {
+                return grupos[6] shr 8 == 100 && (grupos[6] and 0xff) in 64..127
+            }
+            return grupos[0] == 0xfd7a && grupos[1] == 0x115c && grupos[2] == 0xa1e0
+        }
+        val octetos = ipv4Canonico(limpo) ?: return false
         return octetos[0] == 100 && octetos[1] in 64..127
     }
+
+    /** IPv4 decimal canonico (sem zero a esquerda), ou null. */
+    private fun ipv4Canonico(texto: String): IntArray? {
+        val partes = texto.split(".")
+        if (partes.size != 4) return null
+        val octetos = IntArray(4)
+        for ((i, parte) in partes.withIndex()) {
+            if (parte.isEmpty() || parte.length > 3) return null
+            if (!parte.all { it.isDigit() }) return null
+            if (parte.length > 1 && parte[0] == '0') return null
+            val valor = parte.toIntOrNull() ?: return null
+            if (valor !in 0..255) return null
+            octetos[i] = valor
+        }
+        return octetos
+    }
+
+    /**
+     * Expande IPv6 para 8 grupos de 16 bits, incluindo IPv4 embutido
+     * no fim (::ffff:127.0.0.1, ::127.0.0.1). Null se invalido.
+     */
+    private fun expandirIpv6(texto: String): IntArray? {
+        var resto = texto
+        var gruposFinais: IntArray? = null
+        if (resto.contains('.')) {
+            val ultimoDoisPontos = resto.lastIndexOf(':')
+            if (ultimoDoisPontos < 0) return null
+            val v4 = ipv4Canonico(resto.substring(ultimoDoisPontos + 1)) ?: return null
+            gruposFinais = intArrayOf((v4[0] shl 8) or v4[1], (v4[2] shl 8) or v4[3])
+            val prefixo = resto.substring(0, ultimoDoisPontos)
+            // "::127.0.0.1" -> "::"; "1::127.0.0.1" -> "1::";
+            // "1:2:3:4:5:6:127.0.0.1" -> "1:2:3:4:5:6"
+            resto = if (prefixo.endsWith(":")) prefixo + ":" else prefixo
+        }
+        val totalEsperado = if (gruposFinais != null) 6 else 8
+        val grupos = IntArray(8)
+        fun lerGrupos(trecho: String): List<Int>? {
+            if (trecho.isEmpty()) return emptyList()
+            val lista = mutableListOf<Int>()
+            for (parte in trecho.split(":")) {
+                if (parte.isEmpty() || parte.length > 4) return null
+                val valor = parte.toIntOrNull(16) ?: return null
+                lista.add(valor)
+            }
+            return lista
+        }
+        val indiceDuplo = resto.indexOf("::")
+        if (indiceDuplo >= 0) {
+            if (resto.indexOf("::", indiceDuplo + 2) >= 0) return null
+            val esquerda = lerGrupos(resto.substring(0, indiceDuplo)) ?: return null
+            val direita = lerGrupos(resto.substring(indiceDuplo + 2)) ?: return null
+            if (esquerda.size + direita.size > totalEsperado) return null
+            esquerda.forEachIndexed { i, v -> grupos[i] = v }
+            direita.forEachIndexed { i, v ->
+                grupos[totalEsperado - direita.size + i] = v
+            }
+        } else {
+            val todos = lerGrupos(resto) ?: return null
+            if (todos.size != totalEsperado) return null
+            todos.forEachIndexed { i, v -> grupos[i] = v }
+        }
+        if (gruposFinais != null) {
+            grupos[6] = gruposFinais[0]
+            grupos[7] = gruposFinais[1]
+        }
+        return grupos
+    }
+
+    // ------------------------------------------------------- endereco
 
     /**
      * Transforma o que foi digitado na barra em URL: completa esquema,
@@ -42,17 +126,76 @@ object Logic {
         }
     }
 
-    /** Host + caminho, sem query/fragmento: o registro nao guarda segredo de URL. */
+    /**
+     * So o host, sem caminho/query/fragmento: o registro nao guarda
+     * segredo de URL (token pode morar no caminho). Teto de 120.
+     */
     fun urlParaRegistro(url: String?): String {
         if (url.isNullOrBlank()) return ""
         return try {
-            val uri = URI(url)
-            val host = uri.host ?: return url.substringBefore('?').substringBefore('#').take(80)
-            host + (uri.path ?: "")
+            val host = URI(url).host ?: return ""
+            limparMensagemRegistro(host)
         } catch (e: Exception) {
-            url.substringBefore('?').substringBefore('#').take(80)
+            ""
         }
     }
+
+    /** Host + caminho sem query/fragmento, para a confirmacao de envio. */
+    fun destinoParaConfirmacao(url: String?): String {
+        if (url.isNullOrBlank()) return "(destino desconhecido)"
+        return try {
+            val uri = URI(url)
+            val host = uri.host ?: return "(destino desconhecido)"
+            limparMensagemRegistro(host + (uri.path ?: ""))
+        } catch (e: Exception) {
+            "(destino desconhecido)"
+        }
+    }
+
+    /** URL sem userinfo e sem fragmento (query mantida). */
+    fun urlSemUserinfoFragmento(url: String): String {
+        return try {
+            val uri = URI(url)
+            if (uri.scheme == null || uri.host == null) return url.take(2_048)
+            URI(
+                uri.scheme, null, uri.host, uri.port,
+                uri.path, uri.query, null,
+            ).toString().take(2_048)
+        } catch (e: Exception) {
+            url.substringBefore('#').take(2_048)
+        }
+    }
+
+    /** Fonte para arquivos salvos: esquema://host[:porta]/caminho, sem query. */
+    fun urlParaFonte(url: String?): String {
+        if (url.isNullOrBlank()) return ""
+        return try {
+            val uri = URI(url)
+            if (uri.scheme == null || uri.host == null) return ""
+            URI(uri.scheme, null, uri.host, uri.port, uri.path, null, null)
+                .toString().take(2_048)
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    /** href/src que pode voltar ao chamador: http/https e teto de tamanho. */
+    fun hrefPermitido(href: String?): Boolean {
+        if (href.isNullOrBlank() || href.length > 2_048) return false
+        if (href.any { it.code < 0x20 || it.code == 0x7f }) return false
+        val minusculo = href.lowercase()
+        return minusculo.startsWith("http://") || minusculo.startsWith("https://")
+    }
+
+    /** Mensagem de registro: uma linha so, sem controle, teto ~120. */
+    fun limparMensagemRegistro(mensagem: String): String {
+        val limpa = mensagem.map { c ->
+            if (c.code < 0x20 || c.code == 0x7f) ' ' else c
+        }.joinToString("").replace(Regex(" {2,}"), " ").trim()
+        return if (limpa.length <= 120) limpa else limpa.take(117) + "..."
+    }
+
+    // --------------------------------------------------------- sessao
 
     const val SESSAO_SEM_PRAZO = -1
     const val SESSAO_PADRAO_MIN = 30
@@ -62,6 +205,14 @@ object Logic {
 
     fun duracaoValida(minutos: Int): Boolean = minutos in 1..SESSAO_MAX_MIN
 
+    /** Horas/minutos digitados, em Long: sem overflow de horas*60. */
+    fun minutosDigitadosValidos(horas: Long, minutos: Long): Int? {
+        if (horas < 0 || minutos < 0) return null
+        if (horas > SESSAO_MAX_MIN || minutos > SESSAO_MAX_MIN) return null
+        val total = horas * 60 + minutos
+        return if (total in 1..SESSAO_MAX_MIN.toLong()) total.toInt() else null
+    }
+
     fun rotuloDuracao(minutos: Int): String = when {
         minutos == SESSAO_SEM_PRAZO -> "ate eu desligar"
         minutos < 60 -> "$minutos min"
@@ -69,22 +220,37 @@ object Logic {
         else -> "${minutos / 60} h ${minutos % 60} min"
     }
 
-    /** Sessao de controle: prazo escolhido pelo Sandro, ou sem prazo. */
+    /**
+     * Sessao de controle: prazo escolhido pelo Sandro, ou sem prazo.
+     * Thread-safe (servidor, UI e relogio leem/escrevem). A geracao
+     * (epoch) muda ao fechar e ao abrir sessao nova: comando ou lote
+     * da geracao antiga nao continua numa sessao nova, e dialogo de
+     * confirmacao pendente nao ressuscita sessao vencida.
+     */
     class Sessao(private val duracaoMs: Long = 30 * 60 * 1000L) {
-        var expiraEmMs: Long = 0L
+        @Volatile var expiraEmMs: Long = 0L
             private set
-        var semPrazo: Boolean = false
+        @Volatile var semPrazo: Boolean = false
             private set
-        var duracaoMin: Int = SESSAO_PADRAO_MIN
+        @Volatile var duracaoMin: Int = SESSAO_PADRAO_MIN
+            private set
+        @Volatile var geracao: Long = 0L
             private set
 
+        @Synchronized
         fun abrir(agoraMs: Long) {
+            if (!ativaInterna(agoraMs)) geracao++
             semPrazo = false
             expiraEmMs = agoraMs + duracaoMs
         }
 
         /** Abre (ou muda) a sessao para a duracao escolhida, a partir de agora. */
+        @Synchronized
         fun definirDuracao(minutos: Int, agoraMs: Long) {
+            // Sessao nova (estava fechada/vencida) = geracao nova.
+            // Trocar o tempo com a sessao aberta mantem a geracao:
+            // comando em andamento nao morre por ajuste de prazo.
+            if (!ativaInterna(agoraMs)) geracao++
             duracaoMin = minutos
             if (minutos == SESSAO_SEM_PRAZO) {
                 semPrazo = true
@@ -95,30 +261,44 @@ object Logic {
             }
         }
 
+        @Synchronized
         fun renovar(agoraMs: Long) = definirDuracao(duracaoMin, agoraMs)
 
         /** Estende pelo tempo digitado, somando ao que resta. */
+        @Synchronized
         fun estender(minutos: Int, agoraMs: Long) {
-            if (semPrazo || minutos <= 0) return
+            if (semPrazo || minutos <= 0 || !ativaInterna(agoraMs)) return
             val base = maxOf(expiraEmMs, agoraMs)
             expiraEmMs = minOf(
                 base + minutos.coerceAtMost(SESSAO_MAX_MIN) * 60_000L,
                 agoraMs + SESSAO_MAX_MIN * 60_000L,
             )
-            duracaoMin += minutos
+            duracaoMin = (duracaoMin.toLong() + minutos)
+                .coerceAtMost(SESSAO_MAX_MIN.toLong()).toInt()
         }
 
+        @Synchronized
         fun fechar() {
             expiraEmMs = 0L
             semPrazo = false
+            geracao++
         }
 
-        fun ativa(agoraMs: Long): Boolean = semPrazo || expiraEmMs > agoraMs
+        private fun ativaInterna(agoraMs: Long): Boolean =
+            semPrazo || expiraEmMs > agoraMs
+
+        fun ativa(agoraMs: Long): Boolean = ativaInterna(agoraMs)
+
+        /** Ativa e ainda na mesma geracao em que o comando comecou. */
+        fun valida(geracaoEsperada: Long, agoraMs: Long): Boolean =
+            geracao == geracaoEsperada && ativaInterna(agoraMs)
 
         /** -1 quando sem prazo. */
         fun restanteMs(agoraMs: Long): Long =
             if (semPrazo) -1L else maxOf(0L, expiraEmMs - agoraMs)
     }
+
+    // ----------------------------------------------------- rastreador
 
     /** Dominios de rastreadores bloqueados no modo 2 (leitura rapida). */
     private val rastreadores = listOf(
@@ -131,75 +311,226 @@ object Logic {
 
     fun ehRastreador(host: String?): Boolean {
         if (host.isNullOrBlank()) return false
-        val h = host.lowercase()
+        val h = host.lowercase().trimEnd('.')
         return rastreadores.any { h == it || h.endsWith(".$it") }
     }
 
+    // ------------------------------------------------------------ SSRF
+
     /**
-     * Host literal privado/local/reservado: o navegador nao deve ser
-     * usado como ponte para a rede interna (roteador, localhost,
-     * outros aparelhos da tailnet). Nomes publicos que resolvem para
-     * IP privado sao barrados no nucleo Rust (modo 1); no WebView a
-     * barreira e o literal + localhost/.local.
+     * Host literal privado/local/reservado, incluindo formas
+     * nao-canonicas que o resolvedor aceita como IP: decimal unico
+     * (2130706433), hex (0x7f000001), octal (0177.0.0.1), curto
+     * (127.1), ponto final (localhost., roteador.local.) e IPv6
+     * expandido/mapeado/compativel ([0:0:0:0:0:0:0:1],
+     * [::ffff:7f00:1], [::127.0.0.1]). Host numerico fora da forma
+     * canonica e recusado inteiro, mesmo se apontasse para IP
+     * publico: forma estranha nao tem uso legitimo aqui.
      */
     fun hostPrivadoOuLocal(host: String?): Boolean {
         if (host.isNullOrBlank()) return true
         val h = host.trim().lowercase().removeSurrounding("[", "]")
-            .removePrefix("::ffff:")
+            .substringBefore('%').trimEnd('.')
+        if (h.isEmpty()) return true
         if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
             h.endsWith(".internal") || h.endsWith(".home.arpa")
         ) return true
         if (h.contains(':')) {
-            // IPv6: loopback, link-local, unique-local e faixa do Tailscale.
-            return h == "::1" || h == "::" || h.startsWith("fe8") || h.startsWith("fe9") ||
-                h.startsWith("fea") || h.startsWith("feb") || h.startsWith("fc") ||
-                h.startsWith("fd") || h.startsWith("ff")
+            val grupos = expandirIpv6(h) ?: return true
+            return ipv6PrivadoOuLocal(grupos)
         }
+        // Forma numerica (inet_aton): 1 a 4 partes decimal/octal/hex.
         val partes = h.split(".")
-        if (partes.size != 4) return false
-        val o = partes.map { it.toIntOrNull() ?: return false }
-        if (o.any { it !in 0..255 }) return true
-        return o[0] == 0 || o[0] == 10 || o[0] == 127 ||
+        if (partes.size in 1..4 && partes.all { parteNumerica(it) }) {
+            val canonico = ipv4Canonico(h)
+            if (canonico == null) return true // nao-canonico: recusado
+            return ipv4PrivadoOuLocal(canonico)
+        }
+        return false
+    }
+
+    private fun parteNumerica(parte: String): Boolean {
+        if (parte.isEmpty()) return false
+        return if (parte.startsWith("0x")) {
+            parte.length > 2 && parte.substring(2).all {
+                it.isDigit() || it in 'a'..'f'
+            }
+        } else {
+            parte.all { it.isDigit() }
+        }
+    }
+
+    private fun ipv4PrivadoOuLocal(o: IntArray): Boolean =
+        o[0] == 0 || o[0] == 10 || o[0] == 127 ||
             (o[0] == 100 && o[1] in 64..127) ||
             (o[0] == 169 && o[1] == 254) ||
             (o[0] == 172 && o[1] in 16..31) ||
             (o[0] == 192 && o[1] == 168) ||
             (o[0] == 192 && o[1] == 0) ||
             (o[0] == 198 && o[1] in 18..19) ||
+            (o[0] == 198 && o[1] == 51 && o[2] == 100) ||
+            (o[0] == 203 && o[1] == 0 && o[2] == 113) ||
             o[0] >= 224
+
+    private fun ipv6PrivadoOuLocal(g: IntArray): Boolean {
+        // :: (nao especificado) e ::1 (loopback)
+        if (g.all { it == 0 }) return true
+        if (g[7] == 1 && g.take(7).all { it == 0 }) return true
+        // Mapeado ::ffff:a.b.c.d e compativel ::a.b.c.d
+        if (g.take(5).all { it == 0 } && (g[5] == 0xffff || g[5] == 0)) {
+            return ipv4PrivadoOuLocal(
+                intArrayOf(g[6] shr 8, g[6] and 0xff, g[7] shr 8, g[7] and 0xff)
+            )
+        }
+        // NAT64 64:ff9b::/96 e 64:ff9b:1::/48 com IPv4 embutido
+        if ((g[0] == 0x64 && g[1] == 0xff9b && g[2] == 0) ||
+            (g[0] == 0x64 && g[1] == 0xff9b && g[2] == 1)
+        ) {
+            return ipv4PrivadoOuLocal(
+                intArrayOf(g[6] shr 8, g[6] and 0xff, g[7] shr 8, g[7] and 0xff)
+            )
+        }
+        // 6to4 2002::/16 com IPv4 privado embutido
+        if (g[0] == 0x2002) {
+            return ipv4PrivadoOuLocal(
+                intArrayOf(g[1] shr 8, g[1] and 0xff, g[2] shr 8, g[2] and 0xff)
+            )
+        }
+        return (g[0] and 0xfe00) == 0xfc00 || // unique-local fc00::/7 (inclui Tailscale)
+            (g[0] and 0xffc0) == 0xfe80 || // link-local fe80::/10
+            (g[0] and 0xffc0) == 0xfec0 || // site-local fec0::/10 (obsoleto)
+            (g[0] and 0xff00) == 0xff00 || // multicast
+            (g[0] == 0x2001 && g[1] == 0x0db8) || // documentacao 2001:db8::/32
+            (g[0] == 0x2001 && g[1] == 0x0002) || // benchmarking 2001:2::/48
+            (g[0] == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0) // descarte 100::/64
     }
 
     /** IP literal privado/local/reservado (para conferir DNS). */
     fun ipPrivadoOuLocal(ip: String): Boolean = hostPrivadoOuLocal(ip)
 
-    /** URL que o controle pode abrir: so http/https publico. */
+    /** URL que pode abrir: so http/https publico, com host de verdade. */
     fun urlPermitida(url: String): Boolean {
         return try {
             val uri = URI(url)
             (uri.scheme == "http" || uri.scheme == "https") &&
+                uri.host != null &&
+                (uri.port == -1 || uri.port in 1..65535) &&
                 !hostPrivadoOuLocal(uri.host)
         } catch (e: Exception) {
             false
         }
     }
 
-    /** Texto de botao que exige confirmacao antes do clique. */
+    // ------------------------------------------------- clique sensivel
+
+    /** Sem acento, minusculo, espacos colapsados: comparacao de rotulo. */
+    fun normalizarRotulo(texto: String): String =
+        Normalizer.normalize(texto.lowercase(), Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+
+    /** Casamento exato normalizado (nunca substring). */
+    fun rotulosIguais(a: String, b: String): Boolean =
+        normalizarRotulo(a) == normalizarRotulo(b) && normalizarRotulo(a).isNotEmpty()
+
+    /**
+     * Texto de botao que exige confirmacao antes do clique.
+     * Fronteira de palavra: "pix" nao casa em "Pixel", "pay" nao
+     * casa em "paper". Frases das ferramentas manuais do Sandro
+     * entram tambem: elemento da pagina com esse texto nao e
+     * acionado sem ele confirmar.
+     */
     fun cliqueSensivel(texto: String): Boolean {
-        // Sem acento: "Salvar página" e "salvar pagina" sao o mesmo.
-        val t = java.text.Normalizer.normalize(
-            texto.lowercase(), java.text.Normalizer.Form.NFD
-        ).replace(Regex("\\p{Mn}+"), "")
-        return listOf(
-            "comprar", "pagar", "finalizar", "confirmar compra", "checkout",
-            "enviar", "submit", "excluir", "apagar", "deletar", "remover conta",
-            "assinar", "contratar", "transferir", "pix",
-            // Ferramentas manuais do Sandro (menu): um elemento da
-            // pagina com esse texto nao e acionado sem ele confirmar.
-            "salvar pagina em pdf", "salvar pdf", "pdf limpo",
-            "salvar texto", "salvar html", "copiar links", "imprimir",
-            "web scraping", "extrair tabelas", "extrair dados",
-            "extrair por seletor", "listar imagens",
-        ).any { t.contains(it) }
+        val t = normalizarRotulo(texto)
+        if (t.isEmpty()) return false
+        val palavras = t.split(" ").toSet()
+        val sensiveis = setOf(
+            // Portugues
+            "comprar", "compre", "pagar", "pague", "pagamento", "finalizar",
+            "finalize", "confirmar", "confirme", "aceitar", "aceite",
+            "autorizar", "autorize", "concordo", "resgatar", "resgate",
+            "obter", "obtenha", "instalar", "instale", "remover", "remova",
+            "cancelar", "cancele", "publicar", "publique", "sacar", "saque",
+            "entrar", "entre", "login", "enviar", "envie", "excluir",
+            "exclua", "apagar", "apague", "deletar", "delete", "assinar",
+            "assine", "contratar", "contrate", "transferir", "transfira",
+            "pix", "checkout", "imprimir", "baixar", "download",
+            // Ingles
+            "buy", "pay", "payment", "purchase", "checkout", "delete",
+            "remove", "send", "confirm", "subscribe", "withdraw",
+            "submit", "allow", "accept", "authorize", "authorise",
+            "install", "redeem", "publish", "cancel",
+        )
+        if (palavras.any { it in sensiveis }) return true
+        val frases = listOf(
+            "place order", "sign in", "log in", "confirmar compra",
+            "remover conta", "excluir conta", "salvar pagina em pdf",
+            "salvar pdf", "pdf limpo", "salvar texto", "salvar html",
+            "copiar links", "web scraping", "extrair tabelas",
+            "extrair dados", "extrair por seletor", "listar imagens",
+        )
+        val cercado = " $t "
+        return frases.any { cercado.contains(" $it ") }
+    }
+
+    /** Campo cuja digitacao pede confirmacao (senha, OTP, cartao). */
+    fun campoSensivel(tipo: String?, autocomplete: String?, nomeOuId: String?): Boolean {
+        val t = tipo.orEmpty().lowercase()
+        val auto = autocomplete.orEmpty().lowercase()
+        val nome = normalizarRotulo(nomeOuId.orEmpty())
+        if (t == "password") return true
+        if (auto.contains("one-time-code") || auto.contains("cc-") ||
+            auto.contains("current-password") || auto.contains("new-password")
+        ) return true
+        val palavras = nome.split(" ").toSet()
+        return palavras.any {
+            it in setOf("senha", "password", "otp", "cvv", "cvc", "cartao", "card")
+        }
+    }
+
+    // ------------------------------------------------------- comandos
+
+    /**
+     * Lista fechada de comandos do servidor de controle. As
+     * ferramentas manuais do Sandro (PDF, scraping, salvar) nao
+     * estao aqui e nunca entram: so o toque fisico dele dispara.
+     */
+    val comandosPermitidos = setOf(
+        "status", "abrir", "voltar", "avancar", "recarregar", "ler",
+        "extrair", "ler_rapido", "clicar", "digitar", "rolar",
+        "captura", "esperar", "enviar",
+    )
+
+    fun comandoPermitido(comando: String): Boolean = comando in comandosPermitidos
+
+    /**
+     * Profundidade de aninhamento do JSON antes do parse: JSON muito
+     * aninhado nao pode estourar a pilha do parser.
+     */
+    fun jsonProfundidadeOk(texto: String, teto: Int = 32): Boolean {
+        var profundidade = 0
+        var emString = false
+        var escapado = false
+        for (c in texto) {
+            if (emString) {
+                when {
+                    escapado -> escapado = false
+                    c == '\\' -> escapado = true
+                    c == '"' -> emString = false
+                }
+                continue
+            }
+            when (c) {
+                '"' -> emString = true
+                '{', '[' -> {
+                    profundidade++
+                    if (profundidade > teto) return false
+                }
+                '}', ']' -> profundidade--
+            }
+        }
+        return true
     }
 
     fun limitarMax(valor: Int): Int = valor.coerceIn(200, 30_000)

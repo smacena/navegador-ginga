@@ -129,3 +129,140 @@ android.jar API 36, APK validado com aapt2/apksigner/zipalign e
 assinado com a chave fixa. Sem emulador viavel neste ambiente (sem
 imagem de sistema; APK arm64) e sem o aparelho: instalacao, uso real
 no S22, Tailscale e CI verde continuam sem prova.
+
+## Rodada pos-auditoria 0.2.1 (27/12/2026)
+
+Auditoria nova, ampla/integral/profunda (3 auditores) sobre a
+0.2.0, com o repositorio ja publico. Correcoes aplicadas em lote,
+sem apagar o historico acima. Numeros no fim da secao.
+
+### Alta
+
+1. **Servidor nao derruba o processo.** `atender()` inteiro em
+   try/catch (IOException/SocketTimeout engolidos), JSON com teto
+   de profundidade antes do parse (aninhado demais = 400, sem
+   estourar pilha), JSON invalido = 400, erro de comando generico
+   sem `e.message`. Faixa conferida ja no accept (remoto e local,
+   IPv4 100.64.0.0/10 e IPv6 fd7a:115c:a1e0::/48), antes de vaga
+   ou thread; recusas agregadas no registro (sem flood). Deadline
+   absoluto de leitura do pedido, watchdog por comando/lote que
+   fecha o socket, Content-Length duplicado recusado, sessao
+   rechecada em toda rota (status incluido), lote devolve
+   `completos`/`total` e erro por item invalido.
+2. **Clique sensivel vinculado ao elemento real.** Duas fases:
+   transfere do modo 2 antes, resolve o alvo na tela visivel, le
+   rotulo/href/tipo reais, confirma sobre o rotulo real e clica no
+   mesmo elemento revalidando o rotulo. Texto casa exato
+   normalizado (nunca substring); id+texto incoerente recusa; id
+   fora do mapa nao clica sem leitura fresca; texto ambiguo pede
+   id. Denylist expandida EN/PT (buy/pay/purchase/place
+   order/delete/remove/send/confirm/subscribe/withdraw/checkout/
+   submit/allow/accept/authorize/login/sign in; confirmar/aceitar/
+   autorizar/concordo/resgatar/obter/instalar/remover/cancelar/
+   publicar/sacar/entrar) com fronteira de palavra (`pix` nao casa
+   em Pixel). Rotulo de innerText/aria-label/title/alt aparados;
+   value so de botao submit/button.
+3. **Leitura nunca devolve valor de campo.** `ler`/`ler_rapido` e
+   o seletor CSS nao devolvem `value` de input/textarea
+   (senha/OTP/token); seletor exclui oculto e filtra href/src por
+   esquema http/https com teto.
+4. **SSRF em formas nao-canonicas.** Host numerico
+   decimal/hex/octal/curto (2130706433, 0x7f000001, 0177.0.0.1,
+   127.1), ponto final (localhost., roteador.local.) e IPv6
+   expandido/mapeado/compativel ([0:0:0:0:0:0:0:1],
+   [::ffff:7f00:1], [::127.0.0.1]) recusados no Kotlin e no Rust,
+   com testes dessas formas.
+5. **DNS rebinding nos modos 2/3.** `shouldInterceptRequest`
+   resolve o host (cache de 60 s) e bloqueia se resolver para IP
+   privado/local/tailnet; abrir/ler_rapido/transferencia validam
+   tambem. Limite: WebSocket nao passa pela interceptacao e nao e
+   bloqueado; TOCTOU de DNS continua existindo.
+6. **Intent SEND exportado** passa pela mesma `urlPermitida` do
+   VIEW antes de carregar.
+7. **Sessao com geracao (epoch).** Conferida antes de cada efeito
+   e depois da confirmacao; encerrar/expirar cancela dialogo
+   pendente e invalida lote antigo (nao continua em sessao nova);
+   comandos que tocam WebView/mapa serializados (status le cache);
+   dialogo dispensado no timeout; fila de confirmacoes com teto.
+8. **`webView.url/title` fora da UI thread** eliminados: cache
+   `@Volatile` atualizado nos callbacks; ferramentas trabalham
+   sobre foto consistente (HTML+titulo+URL do mesmo instante).
+9. **APK nao-depuravel.** `isDebuggable = false` em debug e
+   release; release com a chave fixa; `lint.checkReleaseBuilds`
+   ligado. O CI continua `assembleDebug` (workflow fora desta
+   rodada); o certo a medio prazo e `assembleRelease` (trecho no
+   relatorio da rodada).
+
+### Media
+
+10. `digitar` confirma em campo password/one-time-code/cc-*,
+    exige campo visivel e busca estrita (exato, ambiguo recusa);
+    `enviar` mostra metodo + destino (host+caminho sem query) do
+    form visivel/do campo digitado, nao o primeiro oculto.
+11. Modo 2 para e esvazia a pagina ao terminar a leitura.
+    Download mostra o host de origem; cookie so https (redirect
+    https -> http do DownloadManager nao e interceptavel).
+12. Rust: userinfo/fragmento fora da URL devolvida e dos links,
+    downgrade https -> http barrado, tetos no ramo de reserva e
+    em links/vistos/href, `ip_privado` barra 0.0.0.0/8,
+    2001:db8::/32, NAT64 com IPv4 privado e ::127.0.0.1,
+    `catch_unwind` em `nativeIpTailscale`, timeout no DNS de
+    checagem. Reserva Kotlin idem (userinfo/downgrade).
+13. Registro so com host (sem caminho com token), teto ~120,
+    sem quebra de linha, copia sob trava para exibir. Sessao
+    thread-safe, dialogo nao ressuscita sessao vencida, tempo em
+    Long sem overflow, corrida iniciar/parar do servidor fechada.
+14. Ferramentas: executor unico com trava "ja rodando", toast em
+    falha, foto consistente; MediaStore confere o update de
+    IS_PENDING e rele o DISPLAY_NAME real; CSV conta parciais;
+    truncamentos sinalizados (toast, JSON com total real e flag,
+    `limites_atingidos`); fonte/URL sem query/fragmento nos
+    arquivos; clipboard com EXTRA_IS_SENSITIVE (API 33+); Markdown
+    escapa cerca de crases e HTML ativo; seletor limita nos e
+    texto na origem. Regex sobre HTML hostil com teto de entrada
+    (2 MB) e prazo pratico, sem reescrever o parser.
+15. Manifesto com `dataExtractionRules` excluindo tudo e
+    `fullBackupContent` para API < 31. JS alert/confirm/prompt
+    tratados sem travar a UI (alert curto, confirm/prompt
+    negados). `onRenderProcessGone` recria o WebView sem derrubar
+    o app. Camera/microfone/geo negados direto com registro (sem
+    permissao Android seria ineficaz; decisao pendente). Defaults
+    do WebView explicitados (file access de file URL desligado).
+16. Menu/acessibilidade: altura minima em vez de 64dp fixo,
+    subtitulo ate 2 linhas, cabecalho de secao acessivel, alvos
+    de 48dp, papel de botao sem filhos focaveis duplicados,
+    rotulos persistentes nos campos de tempo/seletor, ripple.
+17. README conferido contra o real: nomes CSV (-tabela-1),
+    limites de imagens/links, HTML truncado/sem shadow DOM, JSON
+    com author/keywords, erro de seletor em portugues, aviso da
+    chave publica e impacto, APK nao-depuravel, decisoes
+    pendentes (rede local, cookies de terceiros no modo 3,
+    token/ACL, chave de producao/rotacao, seguir links do mesmo
+    site, http puro, camera/microfone).
+
+### Chave de assinatura publica
+
+O repositorio virou publico e a chave fixa esta nele: qualquer
+pessoa pode assinar um APK que o Android aceita como atualizacao
+deste app. Decisao do Sandro: nao rotacionar por agora. Impacto e
+cuidado documentados no README ("Build"). Nenhuma rotacao foi
+feita nesta rodada.
+
+### Provas desta rodada
+
+- Kotlin: 39/39 (JUnit standalone; 27 antigos + 12 novos).
+- Rust: 11/11 (`cargo test --locked`; 7 antigos + 4 novos) e
+  nucleo recompilado para arm64 com cargo-ndk/NDK local.
+- Harness de integracao do servidor: 13/13 (status, cabecalho,
+  JSON invalido/aninhado, acento em bytes, lote com
+  completos/total e parada na troca de geracao, Content-Length
+  duplicado, erro generico, rota, sessao fechada, recusa fora da
+  faixa agregada).
+- App compilado contra android.jar API 36; APK 0.2.1 montado
+  localmente (aapt2+kotlinc+d8+zipalign+apksigner), nao-depuravel
+  conferido no manifesto do APK, mesma chave fixa.
+- Sem prova: instalacao/uso no S22, Tailscale de verdade, CI
+  verde (o #4 falhou no job Android; causa nao lida), lint do
+  Gradle (sem Gradle viavel neste ambiente) e comportamento real
+  do WebView (clique em duas fases, DNS no intercept, render
+  process gone) sem aparelho.

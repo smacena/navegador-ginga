@@ -42,7 +42,7 @@ class LogicTest {
     @Test
     fun registroNaoGuardaQueryDaUrl() {
         assertEquals(
-            "exemplo.com/login",
+            "exemplo.com", // so o host: token pode morar no caminho
             Logic.urlParaRegistro("https://exemplo.com/login?token=segredo#x"),
         )
     }

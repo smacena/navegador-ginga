@@ -11,8 +11,8 @@ android {
         applicationId = "br.dev.navegadorginga"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.2.0"
+        versionCode = 4
+        versionName = "0.2.1"
         // S22 Ultra e arm64; uma ABI so mantem o APK leve.
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -23,8 +23,12 @@ android {
         // Chave debug FIXA do projeto: todo APK (local e CI) sai com a
         // mesma assinatura, para atualizar por cima sem o Android
         // reclamar que e outro app. O keystore fica no repositorio
-        // (privado) em base64 (app/keystore/debug.keystore.b64); o CI
-        // decodifica antes de compilar. Nao e chave de producao.
+        // em base64 (app/keystore/debug.keystore.b64); o CI
+        // decodifica antes de compilar. ATENCAO: o repositorio e
+        // PUBLICO, entao a chave e publica: qualquer pessoa pode
+        // assinar um APK que o Android aceita como atualizacao
+        // deste app. Decisao do Sandro nao rotacionar por agora;
+        // impacto documentado no README. Nao e chave de producao.
         getByName("debug") {
             storeFile = file("keystore/debug.keystore")
             storePassword = "android"
@@ -37,6 +41,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            // APK entregue nao e depuravel e sai com a chave fixa.
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -44,6 +51,10 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // Mesmo o assembleDebug do CI nao gera APK depuravel:
+            // depuravel expoe dados do perfil via run-as/adb.
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
@@ -64,7 +75,7 @@ android {
 
     lint {
         abortOnError = true
-        checkReleaseBuilds = false
+        checkReleaseBuilds = true
     }
 }
 
