@@ -3,13 +3,24 @@ package br.dev.navegadorginga
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
+import android.print.PrintAttributes
+import android.print.PrintManager
+import android.provider.MediaStore
 import android.os.SystemClock
 import android.os.Looper
 import android.util.Base64
@@ -136,7 +147,7 @@ class MainActivity : Activity() {
         }
         barra.addView(barraEndereco)
         barra.addView(botao("↗") { compartilhar() })
-        barra.addView(botao("☰") { mostrarRegistro() })
+        barra.addView(botao("☰") { mostrarMenu() })
         raiz.addView(barra)
 
         val linhaSessao = LinearLayout(this).apply {
@@ -417,6 +428,281 @@ class MainActivity : Activity() {
             Locale.ROOT, "ligado — restam %02d:%02d (porta %d)",
             restante / 60, restante % 60, ControlServer.PORTA,
         )
+    }
+
+    // ------------------------------------- ferramentas do Sandro
+    //
+    // Menu manual dele: salvar a pagina em PDF (imprimir comum ou
+    // limpo de leitura), texto, HTML e links. So o toque fisico
+    // dele nestes itens dispara qualquer uma delas. O servidor de
+    // controle nao tem comando para isso, e o clique remoto so
+    // clica em elemento da pagina via JS, nunca na interface
+    // nativa (sem clique por coordenadas). Um elemento da pagina
+    // com texto parecido ainda cai na confirmacao de clique
+    // sensivel (Logic.cliqueSensivel).
+
+    private fun mostrarMenu() {
+        val opcoes = arrayOf(
+            "Salvar página em PDF",
+            "Salvar PDF limpo (leitura)",
+            "Salvar texto da página (.md)",
+            "Salvar HTML da página",
+            "Copiar links da página",
+            "Registro de ações do Ginga",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Menu")
+            .setItems(opcoes) { _, indice ->
+                when (indice) {
+                    0 -> salvarPdfImprimir()
+                    1 -> comHtmlDaPagina { html -> salvarPdfLimpo(html) }
+                    2 -> comHtmlDaPagina { html -> salvarTexto(html) }
+                    3 -> comHtmlDaPagina { html -> salvarHtml(html) }
+                    4 -> comHtmlDaPagina { html -> copiarLinks(html) }
+                    else -> mostrarRegistro()
+                }
+            }
+            .show()
+    }
+
+    /** PDF pelo imprimir do Android: ele escolhe "Salvar como PDF". */
+    private fun salvarPdfImprimir() {
+        val nome = Extracao.nomeArquivo(webView.title, "pdf")
+        try {
+            val impressora = getSystemService(PRINT_SERVICE) as PrintManager
+            val atributos = PrintAttributes.Builder()
+                .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                .build()
+            impressora.print(nome, webView.createPrintDocumentAdapter(nome), atributos)
+            registrar("Sandro abriu salvar em PDF (imprimir): $nome")
+        } catch (e: Exception) {
+            avisar("Nao consegui abrir a impressao: ${e.message}")
+        }
+    }
+
+    /** HTML ja carregado no WebView (com o que o JavaScript montou). */
+    private fun comHtmlDaPagina(acao: (String) -> Unit) {
+        val script = "JSON.stringify('<!DOCTYPE html>\\n' + " +
+            "document.documentElement.outerHTML.slice(0, 2000000))"
+        webView.evaluateJavascript(script) { valor ->
+            val html = desembrulharJs(valor)
+            if (html.isBlank()) {
+                avisar("Nao consegui ler o HTML desta pagina")
+            } else {
+                Thread { acao(html) }.start()
+            }
+        }
+    }
+
+    private fun salvarPdfLimpo(html: String) {
+        val blocos = Extracao.blocosDeLeitura(html)
+        if (blocos.isEmpty()) {
+            avisar("Modo leitura nao achou conteudo nesta pagina")
+            return
+        }
+        val nome = Extracao.nomeArquivo(webView.title, "pdf")
+        try {
+            val documento = gerarPdfLeitura(blocos, webView.url.orEmpty())
+            val destino = salvarEmDownloads(nome, "application/pdf") { saida ->
+                documento.writeTo(saida)
+            }
+            documento.close()
+            registrar("Sandro salvou PDF limpo: $nome (${blocos.size} blocos)")
+            avisar("PDF limpo salvo em Downloads: $nome")
+            if (destino == null) avisar("Salvo na pasta do app: $nome")
+        } catch (e: Exception) {
+            avisar("Falha ao gerar o PDF limpo: ${e.message}")
+        }
+    }
+
+    private fun salvarTexto(html: String) {
+        val blocos = Extracao.blocosDeLeitura(html)
+        if (blocos.isEmpty()) {
+            avisar("Nao achei texto de leitura nesta pagina")
+            return
+        }
+        val nome = Extracao.nomeArquivo(webView.title, "md")
+        val texto = Extracao.blocosParaMarkdown(blocos, webView.url.orEmpty())
+        salvarTextoEmDownloads(nome, "text/markdown", texto)
+        registrar("Sandro salvou o texto da pagina: $nome")
+    }
+
+    private fun salvarHtml(html: String) {
+        val nome = Extracao.nomeArquivo(webView.title, "html")
+        salvarTextoEmDownloads(nome, "text/html", html)
+        registrar("Sandro salvou o HTML da pagina: $nome")
+    }
+
+    private fun copiarLinks(html: String) {
+        val links = Extracao.linksDaPagina(html, webView.url.orEmpty())
+        if (links.isEmpty()) {
+            avisar("Nenhum link http/https nesta pagina")
+            return
+        }
+        val texto = links.joinToString("\n") { (rotulo, endereco) ->
+            if (rotulo == endereco) endereco else "$rotulo\n$endereco"
+        }
+        runOnUiThread {
+            val area = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            area.setPrimaryClip(ClipData.newPlainText("Links da pagina", texto))
+            avisar("${links.size} links copiados")
+        }
+        registrar("Sandro copiou ${links.size} links da pagina")
+    }
+
+    private fun salvarTextoEmDownloads(nome: String, tipo: String, texto: String) {
+        try {
+            val destino = salvarEmDownloads(nome, tipo) { saida ->
+                saida.write(texto.toByteArray(Charsets.UTF_8))
+            }
+            avisar(
+                if (destino != null) "Salvo em Downloads: $nome"
+                else "Salvo na pasta do app: $nome"
+            )
+        } catch (e: Exception) {
+            avisar("Falha ao salvar $nome: ${e.message}")
+        }
+    }
+
+    /**
+     * Salva em Downloads via MediaStore (sem permissao nova). Em
+     * Android antigo, cai para a pasta externa do proprio app.
+     * Devolve o Uri em Downloads, ou null no caminho reserva.
+     */
+    private fun salvarEmDownloads(
+        nome: String,
+        tipo: String,
+        escrever: (java.io.OutputStream) -> Unit,
+    ): Uri? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val valores = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, nome)
+                put(MediaStore.Downloads.MIME_TYPE, tipo)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = contentResolver.insert(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, valores
+            ) ?: throw IllegalStateException("MediaStore recusou o arquivo")
+            contentResolver.openOutputStream(uri)?.use(escrever)
+                ?: throw IllegalStateException("nao abriu o arquivo para escrever")
+            return uri
+        }
+        val pasta = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: filesDir
+        java.io.FileOutputStream(File(pasta, nome)).use(escrever)
+        return null
+    }
+
+    /**
+     * PDF A4 de leitura: titulo, titulos, paragrafos, listas,
+     * tabelas e codigo em fonte mono, paginado, sem menu/anuncio.
+     */
+    private fun gerarPdfLeitura(
+        blocos: List<Extracao.Bloco>,
+        url: String,
+    ): PdfDocument {
+        val documento = PdfDocument()
+        val largura = 595 // A4 em pontos
+        val altura = 842
+        val margem = 48f
+        val larguraTexto = largura - 2 * margem
+        var numeroPagina = 0
+        var pagina: PdfDocument.Page? = null
+        var y = margem
+
+        fun novaPagina() {
+            pagina?.let { documento.finishPage(it) }
+            numeroPagina++
+            pagina = documento.startPage(
+                PdfDocument.PageInfo.Builder(largura, altura, numeroPagina).create()
+            )
+            y = margem
+        }
+        novaPagina()
+
+        fun desenhar(texto: String, tamanho: Float, negrito: Boolean, mono: Boolean) {
+            val tinta = Paint().apply {
+                color = Color.BLACK
+                textSize = tamanho
+                typeface = when {
+                    mono -> Typeface.MONOSPACE
+                    negrito -> Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    else -> Typeface.DEFAULT
+                }
+            }
+            val alturaLinha = tamanho * 1.35f
+            for (linha in quebrarLinhas(texto, tinta, larguraTexto, mono)) {
+                if (y + alturaLinha > altura - margem) novaPagina()
+                pagina!!.canvas.drawText(linha, margem, y + tamanho, tinta)
+                y += alturaLinha
+            }
+        }
+
+        for (bloco in blocos) {
+            when (bloco.tipo) {
+                "titulo" -> { desenhar(bloco.texto, 20f, true, false); y += 10f }
+                "h1" -> { y += 8f; desenhar(bloco.texto, 16f, true, false); y += 6f }
+                "h2" -> { y += 8f; desenhar(bloco.texto, 14f, true, false); y += 5f }
+                "h3", "h4", "h5", "h6" -> {
+                    y += 6f; desenhar(bloco.texto, 12f, true, false); y += 4f
+                }
+                "item" -> desenhar("•  " + bloco.texto, 11f, false, false)
+                "codigo" -> { desenhar(bloco.texto, 9.5f, false, true); y += 6f }
+                "citacao" -> { desenhar(bloco.texto, 11f, false, false); y += 6f }
+                "tabela" -> desenhar(bloco.texto, 10f, false, false)
+                else -> { desenhar(bloco.texto, 11f, false, false); y += 6f }
+            }
+        }
+        if (url.isNotBlank()) {
+            y += 12f
+            desenhar("Fonte: $url", 9f, false, false)
+        }
+        pagina?.let { documento.finishPage(it) }
+        return documento
+    }
+
+    private fun quebrarLinhas(
+        texto: String,
+        tinta: Paint,
+        larguraMax: Float,
+        mono: Boolean,
+    ): List<String> {
+        val linhas = mutableListOf<String>()
+        for (paragrafo in texto.split("\n")) {
+            if (paragrafo.isBlank()) {
+                linhas.add("")
+                continue
+            }
+            if (mono) {
+                // Codigo: quebra por caractere, sem juntar palavras.
+                var resto = paragrafo
+                while (resto.isNotEmpty()) {
+                    val cabem = tinta.breakText(resto, true, larguraMax, null)
+                        .coerceAtLeast(1)
+                    linhas.add(resto.substring(0, cabem))
+                    resto = resto.substring(cabem)
+                }
+                continue
+            }
+            var linha = ""
+            for (palavra in paragrafo.split(Regex("\\s+"))) {
+                val candidata = if (linha.isEmpty()) palavra else "$linha $palavra"
+                if (tinta.measureText(candidata) <= larguraMax || linha.isEmpty()) {
+                    linha = candidata
+                } else {
+                    linhas.add(linha)
+                    linha = palavra
+                }
+            }
+            if (linha.isNotEmpty()) linhas.add(linha)
+        }
+        return linhas
+    }
+
+    private fun avisar(mensagem: String) {
+        runOnUiThread {
+            Toast.makeText(this, mensagem, Toast.LENGTH_LONG).show()
+        }
     }
 
     // ------------------------------------------------------ registro

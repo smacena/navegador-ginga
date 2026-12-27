@@ -136,11 +136,18 @@ object Logic {
 
     /** Texto de botao que exige confirmacao antes do clique. */
     fun cliqueSensivel(texto: String): Boolean {
-        val t = texto.lowercase()
+        // Sem acento: "Salvar página" e "salvar pagina" sao o mesmo.
+        val t = java.text.Normalizer.normalize(
+            texto.lowercase(), java.text.Normalizer.Form.NFD
+        ).replace(Regex("\\p{Mn}+"), "")
         return listOf(
             "comprar", "pagar", "finalizar", "confirmar compra", "checkout",
             "enviar", "submit", "excluir", "apagar", "deletar", "remover conta",
             "assinar", "contratar", "transferir", "pix",
+            // Ferramentas manuais do Sandro (menu): um elemento da
+            // pagina com esse texto nao e acionado sem ele confirmar.
+            "salvar pagina em pdf", "salvar pdf", "pdf limpo",
+            "salvar texto", "salvar html", "copiar links", "imprimir",
         ).any { t.contains(it) }
     }
 

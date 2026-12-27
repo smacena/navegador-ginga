@@ -1,7 +1,7 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Prototipo (0.1.0).
+do Sandro. Prototipo (0.1.1).
 
 ## O que ele e
 
@@ -13,6 +13,29 @@ do Sandro. Prototipo (0.1.0).
   poucos MB, so arm64.
 - Perfil proprio e persistente: cookies e logins ficam nele,
   separados do Chrome. Nada sincroniza.
+
+## Ferramentas manuais do Sandro (menu ☰)
+
+So o toque fisico dele nestes itens dispara qualquer uma delas.
+O servidor de controle nao tem comando para isso, e o clique remoto
+so clica em elemento da pagina via JavaScript, nunca na interface
+nativa. Um elemento da pagina com texto parecido (ex.: "Salvar
+pagina em PDF") ainda cai na confirmacao de clique sensivel.
+
+- **Salvar página em PDF** — imprimir do Android; ele escolhe
+  "Salvar como PDF" e a pasta. Layout original da pagina.
+- **Salvar PDF limpo (leitura)** — modo leitura sobre a pagina
+  aberta: titulo, texto, titulos, listas, tabelas e codigo, sem
+  menu, anuncio, rodape nem banner. PDF A4 legivel em **Downloads**,
+  nome derivado do titulo da pagina. Pagina muito interativa pode
+  sair incompleta.
+- **Salvar texto da página (.md)** — o mesmo conteudo limpo em
+  Markdown, em Downloads.
+- **Salvar HTML da página** — HTML ja carregado (com o que o
+  JavaScript montou), em Downloads.
+- **Copiar links da página** — texto e endereco de cada link
+  http/https, sem repetir, para a area de transferencia.
+- **Registro de ações do Ginga** — o registro visivel de sempre.
 
 ## Controle pelo Ginga
 
