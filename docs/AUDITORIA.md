@@ -576,3 +576,53 @@ INTERNET), previa da barra com a ponta ampliada e em tamanho real
 inspecionada antes da entrega. Limite honesto: a ponta na tela do
 S22 so o aparelho prova; a previa e fiel a geometria do vetor, nao
 e screenshot.
+
+## Rodada 0.3.2 — ponta B aprovada em imagem (28/12/2026)
+
+Sandro reprovou tambem a ponta da 0.3.1 na previa: "Isso ainda
+nao ta alinhado. Faz a imagem e manda aqui antes para eu
+aprovar". Processo mudou: imagem primeiro, app depois. Das tres
+opcoes desenhadas (A ponta reta, B ponta na curva, C ponta para
+baixo) ele escolheu a B como "a menos torta" e apontou o
+criterio que as auditorias anteriores nao mediram: "A curva nao
+esta no meio da seta, precisa alinhar". A imagem B alinhada
+(curva entrando no meio da seta, com guia do centro) foi
+aprovada por ele antes de qualquer aplicacao.
+
+Geometria aplicada em ic_recarregar.xml, exata a da imagem
+aprovada (viewport 24): arco de traco centro (11.2,12), raio 7,
+espessura 2.1, de 40 graus (16.56,16.50) ate -55 graus
+(15.22,6.27), arco longo de 265 graus pela esquerda
+(large-arc=1, sweep=1); ponta triangular tip (17.75,8.04),
+b1 (16.11,4.03), b2 (13.42,7.88), eixo sobre a tangente ao
+arco em -55 graus.
+
+Auditoria integral, ampla e profunda da mudanca, com auditor
+independente somente-leitura medindo o vetor aplicado:
+- Alinhamento (criterio do Sandro): distancia a reta tangente
+  de 0.001 (tip) e 0.003 (ponto medio da base); eixo da ponta
+  a 0.07 grau da tangente; meio da base a raio 7.02 do centro
+  (raio do arco: 7) — a curva entra no meio da seta. Extremos
+  do arco a raio 7.000/6.999 do centro.
+- Previa da barra regenerada a partir do vetor real
+  (barra-preview.png), inspecionada e comparada com a imagem
+  aprovada: mesma forma (razao largura/altura da tinta 0.905
+  nas duas).
+- Achado medio registrado, sem redesenhar: a caixa de tinta
+  (x 3.15..17.75, y 3.95..20.05) tem centro (10.45,12), ou
+  seja -1.55 em x contra o centro do viewport; os vizinhos da
+  barra sao centrados. E a geometria aprovada na imagem, nao
+  divergencia da aplicacao; corrigir exigiria nova imagem
+  aprovada por ele. Fica para ele julgar na barra real.
+- Achados baixos pre-existentes, fora do escopo: User-Agent
+  NavegadorGinga/0.2.5 (Core.kt e Rust) e Cargo.toml 0.2.5,
+  assim desde a 0.3.0; frase do README sobre abas fora do
+  escopo defasada desde a 0.3.0. Nao mexidos nesta rodada.
+- Escopo da rodada: ic_recarregar.xml, versao 0.3.2
+  (versionCode 11), README e esta secao. Nada mais.
+Provas locais: Kotlin 63/63, Rust 15/15 (cargo test --locked),
+compilacao contra android.jar API 36 (aapt2 + kotlinc + d8;
+Gradle local nao sobrevive neste ambiente), unica permissao
+INTERNET, mesma chave fixa, zipalign conferido. Limite honesto:
+a ponta no botao real do S22 so o aparelho prova; a previa e
+fiel a geometria do vetor, nao e screenshot.

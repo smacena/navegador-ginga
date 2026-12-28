@@ -1,27 +1,29 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
     android:viewportWidth="24" android:viewportHeight="24">
-    <!-- Refresh classico, medido (auditoria refeita 0.3.1): arco de
-         traco raio 7, espessura 2.1, centro (12.8,12) deslocado
-         +0.8 para a caixa de tinta ficar centrada em x=12
-         (4.75..19.21), de 40 graus (18.16,16.50) ate -50 graus
-         (17.30,6.64), abertura a direita. A ponta e um triangulo
-         de base 4.6 perpendicular ao raio em -50 graus, com a
-         ponta (19.21,8.24) sobre a tangente ao arco nesse ponto,
-         avancando 2.5 da extremidade do arco.
-         Antes (0.3.0): triangulo reto 13,11-20,11-20,4 (catetos 7,
-         area 24.5), vertice a 11.31 do centro, +3.31 alem do arco
-         externo de raio 8: lia como simbolo masculino e o Sandro
-         reprovou na previa. A auditoria da 0.3.0 conferiu caixa e
-         centro (perfeitos) e nao mediu a protrusao radial da
-         ponta; esta refeita mede. -->
+    <!-- Ponta B aprovada pelo Sandro em imagem antes de aplicar
+         (0.3.2). Historico: a ponta da 0.3.0 foi reprovada por ele
+         na previa ("ainda esta desalinhado"); a 0.3.1 refez com
+         medicao e ele reprovou de novo ("Isso ainda nao ta
+         alinhado. Faz a imagem e manda aqui antes para eu
+         aprovar"). Das opcoes A/B/C ele escolheu a B como "a menos
+         torta" e apontou o criterio: "A curva nao esta no meio da
+         seta, precisa alinhar". A imagem B alinhada foi aprovada
+         por ele antes desta aplicacao; geometria exata dela:
+         arco de traco centro (11.2,12), raio 7, espessura 2.1,
+         de 40 graus (16.56,16.50) ate -55 graus (15.22,6.27),
+         arco longo pela esquerda (large-arc=1, sweep=1);
+         ponta triangular tip (17.75,8.04), b1 (16.11,4.03),
+         b2 (13.42,7.88), com o eixo sobre a tangente ao arco em
+         -55 graus — o centro do arco entra no meio da seta e sai
+         na pontinha. Nao redesenhar sem nova imagem aprovada. -->
     <path
         android:strokeColor="#FF000000"
         android:strokeWidth="2.1"
         android:strokeLineCap="butt"
         android:fillColor="#00000000"
-        android:pathData="M18.16,16.50 A7,7 0 1,1 17.30,6.64"/>
+        android:pathData="M16.56,16.50 A7,7 0 1,1 15.22,6.27"/>
     <path
         android:fillColor="#FF000000"
-        android:pathData="M19.21,8.24 L18.55,4.68 L15.59,8.21 Z"/>
+        android:pathData="M17.75,8.04 L16.11,4.03 L13.42,7.88 Z"/>
 </vector>
