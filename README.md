@@ -1,8 +1,8 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.2.3** (icone novo: G orbital com ponto luminoso
-nas cores do menu; ver docs/AUDITORIA.md).
+do Sandro. Versao **0.2.4** (icone: G orbital com ponto luminoso alinhado
+exatamente na ponta superior do anel; ver docs/AUDITORIA.md).
 
 ## O que ele e
 

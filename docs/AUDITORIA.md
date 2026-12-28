@@ -320,3 +320,18 @@ no manifesto entrou, icone monocromatico/tematico em
 badging aponta o icone v33, unica permissao segue INTERNET.
 Limite honesto: aparencia final na gaveta do S22 (mascara do
 launcher Samsung e tema) so o aparelho prova.
+
+## Icone 0.2.4 (27/12/2026)
+
+Sandro olhou a previa da 0.2.3 e perguntou se o ponto amarelo era
+para ficar torto mesmo. Era: o centro do ponto estava no canto
+externo da ponta do anel (75.28,37.38), pendurado para fora.
+Correcao: centro movido para o ponto medio da face da ponta
+(71.54,40.31), raio 6 mantido, nas variantes foreground e
+monocromatica (round usa as mesmas). Auditoria integral da
+mudanca: geometria conferida por calculo (anel centro 54,54,
+raios 27/17.5; ponta superior entre 75.28,37.38 e 67.79,43.23),
+previa regenerada e inspecionada grande e pequena (48/36/24dp),
+ponto dentro da zona segura (x 65.5..77.5, y 34.3..46.3 de 108),
+sem arquivo novo, manifesto intocado. Limite honesto: aparencia
+final na gaveta do S22 so o aparelho prova.

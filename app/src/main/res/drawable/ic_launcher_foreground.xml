@@ -12,8 +12,11 @@
     <path
         android:fillColor="#F2FBF7"
         android:pathData="M53,49.5 L76.5,49.5 A4.5,4.5 0 0,1 81,54 A4.5,4.5 0 0,1 76.5,58.5 L53,58.5 Z" />
-    <!-- Ponto luminoso (fadinha) na ponta superior da orbita. -->
+    <!-- Ponto luminoso (fadinha): centro (71.54,40.31) = ponto
+         medio da face da ponta superior do anel (entre o canto
+         externo 75.28,37.38 e o interno 67.79,43.23), pousado
+         exatamente na ponta, sem pendurar para fora. -->
     <path
         android:fillColor="#FFC857"
-        android:pathData="M75.28,31.38 a6,6 0 1,0 0.1,0 Z" />
+        android:pathData="M71.54,34.31 a6,6 0 1,0 0.1,0 Z" />
 </vector>
