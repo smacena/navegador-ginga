@@ -34,22 +34,66 @@ import kotlin.concurrent.thread
  * recheca antes de executar (todas as rotas, status incluido) e a
  * cada item do lote: lote da geracao antiga nao continua numa
  * sessao nova. Leitura do pedido tem deadline absoluto; comando e
- * lote tem watchdog que fecha o socket no teto.
+ * lote tem watchdog que fecha o socket no teto e deadline passado
+ * a quem executa (esperou na fila alem do teto, e recusado).
+ *
+ * Conexao que nasce no proprio aparelho nao e a tailnet: remoto
+ * igual ao local, ou igual a qualquer endereco proprio do
+ * aparelho, e recusado no accept — app local ou pagina aberta no
+ * celular nao se passa pelo Ginga conectando no 100.x do proprio
+ * celular. Das 4 vagas, no maximo 2 por IP remoto.
  */
 class ControlServer(
     private val porta: Int = PORTA,
     private val sessaoAtiva: () -> Boolean,
     private val geracaoSessao: () -> Long = { 0L },
     private val sessaoValida: (Long) -> Boolean = { sessaoAtiva() },
-    private val executar: (JSONObject, Long) -> JSONObject,
+    // (pedido, geracao, deadlineMs em relogio de parede)
+    private val executar: (JSONObject, Long, Long) -> JSONObject,
     private val registrar: (String) -> Unit,
     // Injecao so para o harness de integracao (loopback nao e faixa
     // Tailscale); em producao vale a faixa de verdade nos dois lados.
     private val ipNaFaixa: (String) -> Boolean = { Core.ipTailscale(it) },
+    // Idem: harness em loopback tem remoto == local por natureza.
+    private val recusarEnderecoProprio: Boolean = true,
+    // Servidor morreu sozinho (accept falhou de vez): a UI avisa e
+    // fecha a sessao em vez de pintar ligado com a porta fechada.
+    private val aoPararInesperado: () -> Unit = {},
 ) {
     // Teto de conexoes simultaneas: sem isso, um processo na tailnet
     // abre threads sem limite e derruba o app (DoS local).
     private val vagas = Semaphore(4)
+    private val vagasPorIp = Logic.LimitadorPorIp(tetoPorIp = 2)
+
+    // Enderecos proprios do aparelho, com cache curto: enumerar
+    // NetworkInterface a cada accept seria custo num scan.
+    @Volatile private var propriosCache: Set<String> = emptySet()
+    @Volatile private var propriosCacheEm: Long = 0
+
+    private fun enderecosProprios(): Set<String> {
+        val agora = System.currentTimeMillis()
+        if (agora - propriosCacheEm < 10_000 && propriosCacheEm != 0L) {
+            return propriosCache
+        }
+        val enderecos = mutableSetOf<String>()
+        try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val rede = interfaces.nextElement()
+                val lista = rede.inetAddresses
+                while (lista.hasMoreElements()) {
+                    lista.nextElement().hostAddress?.let {
+                        enderecos.add(it.lowercase().substringBefore('%'))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            // Sem enumeracao, a igualdade remoto==local ainda vale.
+        }
+        propriosCache = enderecos
+        propriosCacheEm = agora
+        return enderecos
+    }
 
     @Volatile
     private var rodando = false
@@ -75,23 +119,45 @@ class ControlServer(
             socketServidor = servidor
             rodando = true
             thread(name = "ginga-controle", isDaemon = true) {
+                var falhasAccept = 0
                 try {
                     while (rodando) {
                         val cliente = try {
                             servidor.accept()
                         } catch (e: Exception) {
-                            break
+                            // Fechamento intencional (parar) ou morte
+                            // do socket: sai. Erro transitorio: retry
+                            // com backoff, sem girar em loop quente.
+                            if (!rodando || servidor.isClosed) break
+                            if (++falhasAccept > 5) break
+                            try {
+                                Thread.sleep(minOf(100L shl falhasAccept, 2_000L))
+                            } catch (interrompido: InterruptedException) {
+                                break
+                            }
+                            continue
                         }
-                        // Faixa conferida ja no accept, antes de
-                        // gastar vaga ou thread com quem esta fora.
+                        falhasAccept = 0
+                        // Faixa e origem conferidas ja no accept,
+                        // antes de gastar vaga ou thread.
                         val ipRemoto = cliente.inetAddress?.hostAddress.orEmpty()
                         val ipLocal = cliente.localAddress?.hostAddress.orEmpty()
-                        if (!ipNaFaixa(ipRemoto) || !ipNaFaixa(ipLocal)) {
+                        val proprio = recusarEnderecoProprio &&
+                            (cliente.inetAddress == cliente.localAddress ||
+                                Logic.enderecoProprioRecusado(
+                                    ipRemoto, ipLocal, enderecosProprios(),
+                                ))
+                        if (proprio || !ipNaFaixa(ipRemoto) || !ipNaFaixa(ipLocal)) {
                             registrarRecusaAgregada()
                             try { cliente.close() } catch (e: Exception) { }
                             continue
                         }
+                        if (!vagasPorIp.adquirir(ipRemoto)) {
+                            try { cliente.close() } catch (e: Exception) { }
+                            continue
+                        }
                         if (!vagas.tryAcquire()) {
+                            vagasPorIp.liberar(ipRemoto)
                             try { cliente.close() } catch (e: Exception) { }
                             continue
                         }
@@ -104,16 +170,28 @@ class ControlServer(
                             } finally {
                                 clientes.remove(cliente)
                                 vagas.release()
+                                vagasPorIp.liberar(ipRemoto)
                                 try { cliente.close() } catch (e: Exception) { }
                             }
                         }
                     }
                 } finally {
-                    synchronized(travaServidor) {
+                    try { servidor.close() } catch (e: Exception) { }
+                    val inesperado = synchronized(travaServidor) {
                         if (socketServidor === servidor) {
+                            // rodando ainda true aqui = morreu sozinho;
+                            // parar() desliga a flag antes de fechar.
+                            val morreu = rodando
                             rodando = false
                             socketServidor = null
+                            morreu
+                        } else {
+                            false
                         }
+                    }
+                    if (inesperado) {
+                        registrar("Servidor de controle parou inesperadamente")
+                        try { aoPararInesperado() } catch (e: Throwable) { }
                     }
                 }
             }
@@ -141,7 +219,7 @@ class ControlServer(
         paraFechar.forEach { try { it.close() } catch (e: Exception) { } }
     }
 
-    fun estaRodando(): Boolean = rodando
+    fun estaRodando(): Boolean = rodando && socketServidor?.isClosed == false
 
     private fun registrarRecusaAgregada() {
         val total = recusasForaDaFaixa.incrementAndGet()
@@ -289,6 +367,7 @@ class ControlServer(
                 // O comando em si confere a geracao antes de cada
                 // efeito; fechar o socket libera a vaga e o cliente.
                 val tetoExecucaoMs = if (caminho == "/lote") 300_000L else 180_000L
+                val deadlineExecucao = System.currentTimeMillis() + tetoExecucaoMs
                 val terminou = AtomicBoolean(false)
                 val watchdog = thread(isDaemon = true, name = "ginga-watchdog") {
                     try {
@@ -309,7 +388,10 @@ class ControlServer(
                             }
                             responder(
                                 200,
-                                executar(JSONObject().put("cmd", "status"), geracao).toString(),
+                                executar(
+                                    JSONObject().put("cmd", "status"),
+                                    geracao, deadlineExecucao,
+                                ).toString(),
                             )
                         }
                         metodo == "POST" && caminho == "/cmd" -> {
@@ -321,7 +403,10 @@ class ControlServer(
                                 responder(400, """{"ok":false,"erro":"JSON invalido"}""")
                                 return
                             }
-                            responder(200, executar(pedido, geracao).toString())
+                            responder(
+                                200,
+                                executar(pedido, geracao, deadlineExecucao).toString(),
+                            )
                         }
                         metodo == "POST" && caminho == "/lote" -> {
                             val objeto = lerJsonObjeto(corpo) ?: run {
@@ -335,11 +420,17 @@ class ControlServer(
                             }
                             val resultados = JSONArray()
                             var completos = 0
+                            var algumOk = false
                             for (i in 0 until pedidos.length()) {
-                                // Sessao vencida/fechada/trocada no meio
-                                // do lote para o resto: nao continua
-                                // numa sessao nova.
-                                if (!sessaoValida(geracao)) break
+                                // Sessao vencida/fechada/trocada, socket
+                                // fechado (watchdog/cliente sumiu) ou
+                                // deadline do lote no meio: para o
+                                // resto, nao continua as cegas.
+                                if (!sessaoValida(geracao) || socket.isClosed ||
+                                    Logic.prazoEstourado(
+                                        deadlineExecucao, System.currentTimeMillis(),
+                                    )
+                                ) break
                                 val um = pedidos.optJSONObject(i)
                                 if (um == null) {
                                     resultados.put(
@@ -349,13 +440,20 @@ class ControlServer(
                                     completos++
                                     continue
                                 }
-                                resultados.put(executar(um, geracao))
+                                val resultado = executar(um, geracao, deadlineExecucao)
+                                if (resultado.optBoolean("ok")) algumOk = true
+                                resultados.put(resultado)
                                 completos++
                             }
                             responder(
                                 200,
                                 JSONObject()
-                                    .put("ok", completos == pedidos.length())
+                                    // Lote em que tudo errou nao e ok.
+                                    .put(
+                                        "ok",
+                                        pedidos.length() > 0 &&
+                                            completos == pedidos.length() && algumOk,
+                                    )
                                     .put("completos", completos)
                                     .put("total", pedidos.length())
                                     .put("resultados", resultados)

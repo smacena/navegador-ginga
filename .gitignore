@@ -9,3 +9,6 @@ local.properties
 
 # keystore binario e gerado do .b64 (CI e local)
 app/keystore/debug.keystore
+dist/
+*.apk
+.kotlin/

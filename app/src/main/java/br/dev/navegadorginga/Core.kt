@@ -82,35 +82,66 @@ object Core {
         return Logic.ipNaFaixaTailscale(ip)
     }
 
+    // DNS: executor limitado (pagina com mil hosts nao cria mil
+    // threads), dedup/single-flight por host (quem chega durante a
+    // resolucao espera o mesmo resultado) e cache curto de 60 s.
+    private val executorDns = java.util.concurrent.ThreadPoolExecutor(
+        4, 4, 30, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.ArrayBlockingQueue(64),
+        { fio -> Thread(fio, "ginga-dns").apply { isDaemon = true } },
+    )
+    private val dnsEmVoo =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Boolean>>()
+    private val cacheDnsCore =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
     /**
      * DNS nao pode apontar para rede interna (mesma regra do Rust).
-     * getAllByName nao tem timeout proprio: roda em thread com teto
-     * de espera, para um DNS travado nao segurar o comando.
+     * getAllByName nao tem timeout proprio: roda no executor com
+     * teto de espera, para um DNS travado nao segurar o comando.
      */
     fun dnsPublico(url: String): Boolean {
         val host = try {
-            java.net.URI(url).host ?: return false
+            java.net.URI(url).host?.lowercase()?.trimEnd('.') ?: return false
         } catch (e: Exception) {
             return false
         }
         if (Logic.hostPrivadoOuLocal(host)) return false
-        val resultado = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
-        val fio = Thread {
-            resultado.set(
-                try {
-                    val enderecos = java.net.InetAddress.getAllByName(host)
-                    enderecos.isNotEmpty() && enderecos.none {
-                        Logic.ipPrivadoOuLocal(it.hostAddress.orEmpty())
-                    }
-                } catch (e: Exception) {
-                    false
-                }
-            )
+        // IP literal publico ja passou na checagem acima.
+        if (host.all { it.isDigit() || it == '.' } || host.contains(':')) return true
+        val agora = System.nanoTime()
+        cacheDnsCore[host]?.let { (vence, publico) ->
+            if (vence > agora) return publico
         }
-        fio.isDaemon = true
-        fio.start()
-        fio.join(5_000)
-        return resultado.get() == true
+        val futuro = try {
+            dnsEmVoo.computeIfAbsent(host) {
+                java.util.concurrent.CompletableFuture.supplyAsync({
+                    try {
+                        val enderecos = java.net.InetAddress.getAllByName(host)
+                        enderecos.isNotEmpty() && enderecos.none {
+                            Logic.ipPrivadoOuLocal(it.hostAddress.orEmpty())
+                        }
+                    } catch (e: Exception) {
+                        false
+                    }
+                }, executorDns)
+            }
+        } catch (e: Exception) {
+            // Fila do executor cheia: recusa em vez de enfileirar sem teto.
+            return false
+        }
+        val publico = try {
+            futuro.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            false
+        }
+        if (futuro.isDone) {
+            dnsEmVoo.remove(host, futuro)
+            if (cacheDnsCore.size > 256) cacheDnsCore.clear()
+            cacheDnsCore[host] =
+                (System.nanoTime() + 60_000_000_000L) to publico
+        }
+        return publico
     }
 
     /** Reserva em Kotlin: baixa e tira tags na marra. So emergencia. */
@@ -127,7 +158,7 @@ object Core {
                 conexao.connectTimeout = 15_000
                 conexao.readTimeout = 15_000
                 conexao.instanceFollowRedirects = false
-                conexao.setRequestProperty("User-Agent", "NavegadorGinga/0.2.1")
+                conexao.setRequestProperty("User-Agent", "NavegadorGinga/0.2.5")
                 val status = conexao.responseCode
                 if (status in 300..399) {
                     val destino = conexao.getHeaderField("Location")
@@ -170,15 +201,31 @@ object Core {
                     saida.toByteArray()
                 }
                 val html = String(bytes, Charsets.UTF_8)
-                val titulo = Regex("(?is)<title>(.*?)</title>")
-                    .find(html)?.groupValues?.get(1)?.trim().orEmpty().take(300)
-                val texto = html
-                    .replace(Regex("(?is)<script.*?</script>"), " ")
-                    .replace(Regex("(?is)<style.*?</style>"), " ")
-                    .replace(Regex("(?s)<[^>]+>"), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                    .take(maxChars)
+                // Script/style sem fechamento repetido nao vira
+                // regex quadratica: prazo de verdade no CharSequence,
+                // igual a Extracao. Estourou, sobe para o modo 2.
+                val deadline = Extracao.prazoDaquiA(Extracao.PRAZO_EXTRACAO_MS)
+                val titulo: String
+                val texto: String
+                try {
+                    titulo = Regex("(?is)<title>(.*?)</title>")
+                        .find(Extracao.comPrazo(html, deadline))
+                        ?.groupValues?.get(1)?.trim().orEmpty().take(300)
+                    texto = Extracao.comPrazo(html, deadline)
+                        .replace(Regex("(?is)<script.*?</script>"), " ")
+                        .let { Extracao.comPrazo(it, deadline)
+                            .replace(Regex("(?is)<style.*?</style>"), " ") }
+                        .let { Extracao.comPrazo(it, deadline)
+                            .replace(Regex("(?s)<[^>]+>"), " ") }
+                        .let { Extracao.comPrazo(it, deadline)
+                            .replace(Regex("\\s+"), " ") }
+                        .trim()
+                        .take(maxChars)
+                } catch (e: Extracao.PrazoEsgotado) {
+                    conexao.disconnect()
+                    return JSONObject().put("ok", false).put("modo", 1)
+                        .put("erro", "pagina complexa demais para o modo 1; subir para o modo 2")
+                }
                 return JSONObject()
                     .put("ok", texto.length >= 120)
                     .put("modo", 1)

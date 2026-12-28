@@ -55,7 +55,7 @@ class ScrapingTest {
         assertTrue(csv.endsWith("\r\n"))
         // Quebra de linha dentro da celula fica citada.
         val comQuebra = Extracao.tabelaParaCsv(listOf(listOf("a\nb", "c")))
-        assertEquals("\"a\nb\",c\r\n", comQuebra)
+        assertEquals("\uFEFF\"a\nb\",c\r\n", comQuebra)
     }
 
     @Test

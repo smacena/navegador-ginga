@@ -11,8 +11,8 @@ android {
         applicationId = "br.dev.navegadorginga"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.2.4"
+        versionCode = 8
+        versionName = "0.2.5"
         // S22 Ultra e arm64; uma ABI so mantem o APK leve.
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -66,12 +66,6 @@ android {
         jvmTarget = "17"
     }
 
-    packaging {
-        jniLibs {
-            // Biblioteca Rust enxuta, sem empacotar simbolos extras.
-            keepDebugSymbols += listOf("**/libginga_core.so")
-        }
-    }
 
     lint {
         abortOnError = true

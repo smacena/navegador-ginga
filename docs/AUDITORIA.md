@@ -335,3 +335,148 @@ previa regenerada e inspecionada grande e pequena (48/36/24dp),
 ponto dentro da zona segura (x 65.5..77.5, y 34.3..46.3 de 108),
 sem arquivo novo, manifesto intocado. Limite honesto: aparencia
 final na gaveta do S22 so o aparelho prova.
+
+## Rodada auditoria nova 0.2.5 (28/12/2026)
+
+Auditoria nova sobre a 0.2.4 (versionCode 8). Decisoes do Sandro
+mantidas, sem aplicar: rede local continua bloqueada, cookies de
+terceiros do modo 3 ligados, sem token (faixa + sessao + cabecalho
++ ACL), chave publica sem rotacao, sem seguir links do mesmo site,
+http puro como esta por modo, camera/microfone/localizacao negados.
+
+### Alta
+
+1. **Servidor recusava faixa, nao origem.** App local ou pagina no
+   celular conectando no `100.x` do proprio aparelho passava como
+   tailnet. Agora remoto igual ao local, ou igual a qualquer
+   endereco proprio do aparelho (NetworkInterface, cache de 10 s),
+   e recusado no accept; das 4 vagas, no maximo 2 por IP remoto.
+2. **Redirect/DNS nos modos 2/3.** `shouldOverrideUrlLoading` so
+   conferia host literal. Frame principal fora do cache DNS
+   positivo e segurado, DNS validado fora da UI thread e so carrega
+   se aprovar (reprovado bloqueia, registra e avisa); endereco
+   digitado e intent VIEW/SEND passam pelo mesmo caminho. Limite da
+   API: redirect de subrecurso nao e interceptavel; a barreira e a
+   interceptacao do pedido inicial + o item 1.
+3. **Submit confirmava o form, nao o botao.** `enviar` e clicar em
+   submit resolvem o botao que sera clicado, leem
+   formAction/formMethod efetivos, confirmam sobre eles mostrando
+   divergencia do form e revalidam na segunda fase.
+4. **CPU quadratica em HTML hostil.** Prazo de verdade no motor de
+   regex (CharSequence que lanca apos o deadline, lido via charAt),
+   regex de atributo pre-compilada, consumidos monotonico, teto de
+   aninhamento (200) e de varredura antes das passadas caras;
+   reserva Kotlin idem. Rust: teto de nos/profundidade antes do
+   parse e dos seletores, prazo pratico pos-parse, erro claro
+   (`erro_tipo: "limite"`, escala ao modo 2). Testes hostis com
+   tempo medido: atributo de ~1 MB sem class/id, blockquote
+   aninhado 30 mil sem fechar, 100 mil tr/td vazios, 50 mil img/meta,
+   script sem fechar repetido, li aninhado 30 mil no Rust.
+
+### Media
+
+5. Clique sensivel confirma rotulo vazio e genericos
+   (continuar/ok/sim/prosseguir/avancar e EN), testa todos os
+   candidatos (innerText, aria-label, title, alt, value de botao),
+   id/name/class e acao do form. README registra o limite: pagina
+   hostil pode adulterar o que a confirmacao mostra.
+6. `campoSensivel` recebe rotulo/placeholder/aria-label/label e
+   ganhou codigo/code/token/pin/cpf/nascimento/chave (fronteira de
+   palavra, camelCase separado).
+7. Download exige DNS publico antes de confirmar/enfileirar;
+   confirmacao diz que redirect do DownloadManager nao e conferido.
+8. Deadline por comando conferido antes de executar; trava de
+   comandos e de confirmacao com tryLock com teto; lote aborta
+   entre itens se o socket fechou ou o deadline estourou.
+9. Dialogo de tempo com sessao vencida: aplicar vira abertura nova
+   completa (servidor + tique + interruptor), sem extensao fantasma.
+10. Thread de accept fecha o ServerSocket no finally, retry com
+    backoff em erro transitorio; morte inesperada reflete em
+    `estaRodando`, avisa na UI e encerra a sessao.
+11. Eventos de pagina agregados por tipo+host (1/min com contador),
+    teto de toasts, anel de registro separado: nao expulsam as
+    acoes do Ginga.
+12. ID transferido do modo 2: rotulo real comparado ao guardado da
+    leitura; divergiu, recusa clique e digitacao.
+13. Redirect bloqueado no Rust devolve `erro_tipo: "bloqueio"`
+    (downgrade, IP privado, esquema) e nao escala ao modo 2; teste
+    da decisao de redirect.
+14. `urlSemUserinfoFragmento` fail-closed (host nulo, ex. underscore,
+    devolve vazio), rawPath/rawQuery preservam %2F/%26; testes
+    underscore/%2F/%26/IPv6.
+15. Conteudo oculto fora da extracao (template, [hidden],
+    aria-hidden, display:none/visibility:hidden inline) no Kotlin
+    e no Rust; limite de classe externa documentado.
+16. Clipboard com teto total de 100 mil caracteres e truncamento
+    avisado, rotulo `take(200)`, try/catch no `setPrimaryClip`.
+17. DNS com executor limitado (4), dedup/single-flight por host e
+    cache de 60 s no Kotlin; cache curto por host no Rust.
+18. Window insets (targetSdk 36): statusBars no topo,
+    navigationBars+ime embaixo na raiz, menu e dialogos.
+19. `configChanges` completo no manifesto e
+    `onConfigurationChanged` reconstruindo cores da barra sem matar
+    sessao/pagina; dialogo ja aberto mantem cores ate reabrir e
+    fonte/densidade de view criada fica como esta.
+20. Dialogos com mais de 2 botoes empilham na vertical.
+21. Voltar durante confirmacao sensivel = "Nao" (cancelavel,
+    aoCancelar responde false), sem navegar atras do dialogo.
+22. Testes puros novos: destinoParaConfirmacao,
+    urlSemUserinfoFragmento, cliqueSensivel vazio/generico,
+    campoSensivel novo, CSV, entidade surrogate, normalizarEndereco
+    maiusculo, endereco proprio/limitador por IP, transferencia.
+    Harness do servidor nao virou teste unitario versionado: o
+    ControlServer depende de org.json, que no classpath de teste
+    unitario Android e stub (lanca em runtime) e nao ha jar real na
+    toolchain local; a logica pura dele (endereco proprio, limite
+    por IP, prazo) foi extraida para Logic e testada. O harness de
+    integracao continua sendo prova manual do coordenador.
+
+### Baixa
+
+23. Dialogo orfao (flag encerrada antes de show), ler com JS falho
+    propaga erro e limpa o mapa, SELECT sem vazar opcoes (rotulo so
+    aria/title; seletor exclui select/option/textarea do texto),
+    `saveFormData=false`, normalizarEndereco case-insensitive e sem
+    truque de userinfo, lote `ok:false` se tudo errou, entidade
+    surrogate excluida, CSV cita `;`/tab com BOM UTF-8, Markdown
+    escapa `[`/`![`, `limites_atingidos` so quando truncou de
+    verdade (titulos/metadados/tabela incluidos), seletor varre
+    alem dos 200 primeiros filtrando oculto na origem, JNI com
+    get_string/new_string dentro do catch_unwind, faixas IP em
+    paridade Rust/Kotlin (192.0.0.0/24, NAT64 local-use inteiro,
+    Teredo, ORCHIDv2, SRv6, 192.88.99.0/24), PDF limpo fecha em
+    finally com teto de 200 paginas/500 mil caracteres, UA do modo 1
+    em 0.2.5, SEND so abre com URL http/https no texto, contagem
+    h:mm:ss acima de 1 h, barra de endereco URI sem autocorrecao e
+    selecionar ao focar, toast curto em bloqueio manual, README
+    atualizado (0.2.5, DuckDuckGo e Safe Browsing nomeados, http por
+    modo, confirm/prompt negados, limites novos). Higiene: cor morta
+    de values removida, `android.useAndroidX` removido (nada usa),
+    .gitignore com dist/*.apk/.kotlin, comentario "30 minutos"
+    corrigido, keepDebugSymbols removido.
+24. `scraper` com `default-features = false` (compila e testa);
+    versao maior de scraper/jni nao subiu nesta rodada (risco),
+    fica pendente. Cargo.toml em 0.2.5, coerente com o app.
+
+### Provas desta rodada
+
+- Rust: 15/15 (`cargo test --locked`; 11 antigos + 4 novos:
+  redirect-bloqueio, faixas IP, HTML hostil aninhado, oculto).
+- Kotlin: 57/57 (JUnit standalone nas 4 classes; baseline 39 +
+  18 novos, incluindo hostis com tempo medido; suite em ~9 s).
+- App inteiro compilado contra android.jar API 36 (aapt2 +
+  kotlinc, COMPILE_OK; unico warning e o onBackPressed legado
+  intencional de API 26-32).
+- Nao provado: instalacao/uso no S22, Tailscale de verdade,
+  comportamento real do WebView (navegacao segurada por DNS,
+  insets, voltar preditivo sobre dialogo) e CI da 0.2.5 — o push
+  e o APK final sao do coordenador.
+
+### Pendencias de workflow (coordenador, nao mexidas aqui)
+
+- `latest` so a partir de main.
+- cargo-ndk pinado e `--locked` no cargo ndk.
+- Verificacao do APK no CI.
+- Wrapper do Gradle conferido/versionado.
+- `cargo audit` no CI.
+- Subir versao maior de scraper/jni quando houver rodada propria.

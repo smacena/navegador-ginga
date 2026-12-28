@@ -208,4 +208,262 @@ class AuditoriaTest {
         assertTrue(texto.contains("1 de 350"))
         assertTrue(texto.contains("truncado"))
     }
+    @Test
+    fun destinoParaConfirmacaoSemQueryNemUserinfo() {
+        assertEquals(
+            "exemplo.com/pagar",
+            Logic.destinoParaConfirmacao(
+                "https://usuario:senha@exemplo.com/pagar?token=segredo#frag"
+            ),
+        )
+        // %2F preservado, nao vira separador de caminho falso.
+        assertEquals(
+            "exemplo.com/a%2Fb",
+            Logic.destinoParaConfirmacao("https://exemplo.com/a%2Fb?x=1"),
+        )
+        assertEquals(
+            "(destino desconhecido)",
+            Logic.destinoParaConfirmacao("https://meu_host.com/pagar"),
+        )
+        assertEquals("(destino desconhecido)", Logic.destinoParaConfirmacao(null))
+        assertEquals("(destino desconhecido)", Logic.destinoParaConfirmacao(""))
+    }
+
+    @Test
+    fun urlSemUserinfoFragmentoFailClosed() {
+        // Host com underscore: vazio, nunca a URL crua com segredo.
+        assertEquals(
+            "",
+            Logic.urlSemUserinfoFragmento("https://u:p@meu_host.com/p?x=1#frag"),
+        )
+        assertEquals("", Logic.urlSemUserinfoFragmento("sem-esquema.com/p#frag"))
+        assertEquals("", Logic.urlSemUserinfoFragmento("javascript:alert(1)"))
+        // %2F e %26 preservados no caminho e na query.
+        assertEquals(
+            "https://exemplo.com/a%2Fb?x=1%26y=2",
+            Logic.urlSemUserinfoFragmento("https://u:p@exemplo.com/a%2Fb?x=1%26y=2#frag"),
+        )
+        // IPv6 volta com colchetes.
+        assertEquals(
+            "https://[2606:4700:4700::1111]/p?x=1",
+            Logic.urlSemUserinfoFragmento("https://u:p@[2606:4700:4700::1111]/p?x=1#frag"),
+        )
+        assertEquals("about:blank", Logic.urlSemUserinfoFragmento("about:blank"))
+    }
+
+    @Test
+    fun cliqueSensivelVazioEGenerico() {
+        assertTrue(Logic.cliqueSensivel(""))
+        assertTrue(Logic.cliqueSensivel("   "))
+        for (texto in listOf(
+            "Continuar", "OK", "Sim", "Prosseguir", "Avançar",
+            "Continue", "Yes", "Proceed", "Next", "Seguinte",
+        )) {
+            assertTrue(texto, Logic.cliqueSensivel(texto))
+        }
+        // Generico como parte de palavra maior nao casa.
+        assertFalse(Logic.cliqueSensivel("Simples assim"))
+        assertFalse(Logic.cliqueSensivel("Ler mais"))
+    }
+
+    @Test
+    fun campoSensivelRotuloPlaceholderEAria() {
+        // Nome inocente, rotulo/placeholder/aria denunciam.
+        assertTrue(Logic.campoSensivel("text", "", "campo1", "Codigo de verificacao"))
+        assertTrue(Logic.campoSensivel("tel", "", "campo2", "Digite seu CPF"))
+        assertTrue(Logic.campoSensivel("text", "", "campo3", "Data de nascimento"))
+        assertTrue(Logic.campoSensivel("text", "", "campo4", "Chave Pix"))
+        assertTrue(Logic.campoSensivel("number", "", "pin"))
+        assertTrue(Logic.campoSensivel("text", "", "tokenAcesso"))
+        assertTrue(Logic.campoSensivel("text", "", "codigoVerificacao"))
+        assertTrue(Logic.campoSensivel("text", "bday", "campo5"))
+        // Fronteira de palavra.
+        assertFalse(Logic.campoSensivel("text", "", "pinterest", "Busca no Pinterest"))
+        assertFalse(Logic.campoSensivel("text", "", "codec", "Codec de video"))
+        assertFalse(Logic.campoSensivel("email", "email", "email", "Seu e-mail"))
+    }
+
+    @Test
+    fun csvCitaPontoEVirgulaTabEBom() {
+        val csv = Extracao.tabelaParaCsv(
+            listOf(listOf("a;b", "c\td", "normal"))
+        )
+        assertTrue(csv.startsWith("\uFEFF"))
+        assertTrue(csv.contains("\"a;b\""))
+        assertTrue(csv.contains("\"c\td\""))
+        assertTrue(csv.contains(",normal"))
+    }
+
+    @Test
+    fun entidadeSurrogateExcluida() {
+        assertEquals("a b", Extracao.decodificarEntidades("a&#55296;b"))
+        assertEquals("a b", Extracao.decodificarEntidades("a&#xD800;b"))
+        assertEquals("a b", Extracao.decodificarEntidades("a&#xDFFF;b"))
+        // Caractere valido fora do BMP continua entrando.
+        assertTrue(Extracao.decodificarEntidades("&#128512;").isNotBlank())
+    }
+
+    @Test
+    fun normalizarEnderecoMaiusculoESemTruqueUserinfo() {
+        assertEquals(
+            "https://exemplo.com/pagina",
+            Logic.normalizarEndereco("HTTPS://exemplo.com/pagina"),
+        )
+        assertEquals(
+            "https://exemplo.com/pagina",
+            Logic.normalizarEndereco("HtTpS://exemplo.com/pagina"),
+        )
+        // Userinfo sai; sobra o host de verdade.
+        assertEquals(
+            "https://evil.com/",
+            Logic.normalizarEndereco("https://banco.com@evil.com/"),
+        )
+        // Sem esquema, autoridade com @ vira busca, nao abre escondido.
+        assertTrue(
+            Logic.normalizarEndereco("banco.com@evil.com")
+                .startsWith("https://duckduckgo.com/?q=")
+        )
+    }
+
+    @Test
+    fun extrairUrlDoTextoCompartilhado() {
+        assertEquals(
+            "https://exemplo.com/pagina",
+            Logic.extrairUrlHttpDoTexto("olha isso https://exemplo.com/pagina, muito bom"),
+        )
+        assertEquals(null, Logic.extrairUrlHttpDoTexto("so um texto comum"))
+        assertEquals(null, Logic.extrairUrlHttpDoTexto("http://192.168.0.1/admin"))
+        assertEquals(null, Logic.extrairUrlHttpDoTexto(null))
+    }
+
+    @Test
+    fun enderecoProprioELimitadorPorIp() {
+        val proprios = setOf("100.100.1.2", "192.168.0.10", "fd7a:115c:a1e0::1")
+        // App local conectando no 100.x do proprio celular.
+        assertTrue(Logic.enderecoProprioRecusado("100.100.1.2", "100.100.1.2", proprios))
+        assertTrue(Logic.enderecoProprioRecusado("192.168.0.10", "100.100.1.2", proprios))
+        assertFalse(Logic.enderecoProprioRecusado("100.100.9.9", "100.100.1.2", proprios))
+        val limitador = Logic.LimitadorPorIp(tetoPorIp = 2)
+        assertTrue(limitador.adquirir("100.100.9.9"))
+        assertTrue(limitador.adquirir("100.100.9.9"))
+        assertFalse(limitador.adquirir("100.100.9.9"))
+        assertTrue(limitador.adquirir("100.100.9.10"))
+        limitador.liberar("100.100.9.9")
+        assertTrue(limitador.adquirir("100.100.9.9"))
+        assertTrue(Logic.prazoEstourado(1_000, 1_000))
+        assertFalse(Logic.prazoEstourado(1_000, 999))
+    }
+
+    @Test
+    fun transferenciaRotuloDivergenteRecusa() {
+        assertTrue(Logic.rotulosCompativeisTransferencia("Comprar", "comprar"))
+        assertTrue(
+            Logic.rotulosCompativeisTransferencia(
+                "a".repeat(80), "a".repeat(80) + " resto",
+            )
+        )
+        assertFalse(Logic.rotulosCompativeisTransferencia("Comprar", "Excluir conta"))
+        assertFalse(Logic.rotulosCompativeisTransferencia("", "Comprar"))
+        assertTrue(Logic.rotulosCompativeisTransferencia("", ""))
+    }
+
+    @Test
+    fun conteudoOcultoForaDaLeitura() {
+        val html = """
+            <html><head><title>Titulo</title></head><body><main>
+            <p>Paragrafo visivel com conteudo de verdade para ler.</p>
+            <p hidden>segredo hidden</p>
+            <div style="display:none"><p>segredo display</p></div>
+            <div aria-hidden="true"><p>segredo aria</p></div>
+            <template><p>segredo template</p></template>
+            <p style="visibility:hidden">segredo visibility</p>
+            </main></body></html>
+        """.trimIndent()
+        val tudo = Extracao.blocosDeLeitura(html).joinToString("\n") { it.texto }
+        assertTrue(tudo.contains("visivel com conteudo"))
+        assertFalse(tudo.contains("segredo"))
+    }
+
+    @Test
+    fun markdownEscapaColcheteEImagem() {
+        val md = Extracao.blocosParaMarkdown(
+            listOf(Extracao.Bloco("paragrafo", "veja [clique](https://evil.com) e ![img](x)")),
+            "https://exemplo.com/",
+        )
+        assertTrue(md.contains("\\[clique]"))
+        assertTrue(md.contains("!\\[img]"))
+    }
+
+    @Test
+    fun limitesAtingidosSoQuandoTruncaDeVerdade() {
+        // Exatamente no teto de links nao e truncamento; um a mais e.
+        fun paginaComLinks(n: Int): String {
+            val sb = StringBuilder("<html><head><title>T</title></head><body>")
+            for (i in 1..n) sb.append("<a href=\"/p$i\">link $i</a>")
+            sb.append("</body></html>")
+            return sb.toString()
+        }
+        val noTeto = Extracao.dadosDaPaginaJson(paginaComLinks(500), "https://exemplo.com/")
+        assertFalse(noTeto.contains("\"limites_atingidos\": [\"links\"]"))
+        val passou = Extracao.dadosDaPaginaJson(paginaComLinks(501), "https://exemplo.com/")
+        assertTrue(passou.contains("\"limites_atingidos\": [\"links\"]"))
+    }
+
+    // ---- HTML hostil: tempo medido, sem travar (auditoria 28/12)
+
+    private fun medirMs(acao: () -> Unit): Long {
+        val inicio = System.nanoTime()
+        acao()
+        return (System.nanoTime() - inicio) / 1_000_000
+    }
+
+    @Test
+    fun hostilAtributoGiganteSemClassId() {
+        val html = "<html><body><div " + "a".repeat(1_000_000) +
+            "><p>Texto de verdade depois do atributo gigante aqui.</p></div></body></html>"
+        var blocos: List<Extracao.Bloco> = emptyList()
+        val ms = medirMs { blocos = Extracao.blocosDeLeitura(html) }
+        assertTrue("demorou ${ms}ms", ms < 8_000)
+        assertTrue(blocos.any { it.texto.contains("atributo gigante") })
+    }
+
+    @Test
+    fun hostilBlockquoteAninhadoSemFechar() {
+        val html = "<html><body>" + "<blockquote>".repeat(30_000) +
+            "texto no fundo do aninhamento hostil</body></html>"
+        val ms = medirMs { Extracao.blocosDeLeitura(html) }
+        assertTrue("demorou ${ms}ms", ms < 8_000)
+    }
+
+    @Test
+    fun hostilCemMilLinhasVazias() {
+        val html = "<html><body><table>" +
+            "<tr><td></td></tr>".repeat(100_000) +
+            "</table></body></html>"
+        val msBlocos = medirMs { Extracao.blocosDeLeitura(html) }
+        assertTrue("blocos demorou ${msBlocos}ms", msBlocos < 8_000)
+        val msTabelas = medirMs { Extracao.tabelasDaPagina(html) }
+        assertTrue("tabelas demorou ${msTabelas}ms", msTabelas < 8_000)
+    }
+
+    @Test
+    fun hostilMuitosImgEMeta() {
+        val html = "<html><head>" +
+            "<meta name=\"x\" content=\"y\">".repeat(50_000) +
+            "</head><body>" +
+            "<img src=\"data:image/png;base64,AAAA\" alt=\"x\">".repeat(50_000) +
+            "</body></html>"
+        val msImg = medirMs { Extracao.imagensDaPagina(html, "https://exemplo.com/") }
+        assertTrue("imagens demorou ${msImg}ms", msImg < 8_000)
+        val msMeta = medirMs { Extracao.metadadosDaPagina(html) }
+        assertTrue("metadados demorou ${msMeta}ms", msMeta < 8_000)
+    }
+
+    @Test
+    fun hostilScriptSemFecharRepetido() {
+        val html = "<html><body>" + "<script>".repeat(20_000) +
+            "var x = 1;</body></html>"
+        val ms = medirMs { Extracao.blocosDeLeitura(html) }
+        assertTrue("demorou ${ms}ms", ms < 8_000)
+    }
 }

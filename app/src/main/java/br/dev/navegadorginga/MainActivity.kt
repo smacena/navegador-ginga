@@ -80,7 +80,7 @@ import java.util.concurrent.locks.ReentrantLock
 /**
  * Navegador do Ginga: navegador leve do Sandro (uma aba, WebView do
  * sistema, perfil proprio) com um servidor de controle que so existe
- * durante a sessao de 30 minutos que ele abre no interruptor.
+ * durante a sessao de tempo livre que ele abre no interruptor.
  *
  * Tres modos de leitura para o Ginga, do mais leve ao mais completo:
  * 1) extracao em Rust sem navegador; 2) WebView enxuto sem imagens,
@@ -104,6 +104,26 @@ class MainActivity : Activity() {
     private var callbackVoltarRegistrado = false
     private lateinit var recipienteWebView: FrameLayout
     private val sessao = Logic.Sessao()
+
+    // Activity encerrada: dialogo nenhum abre depois (orfao).
+    @Volatile private var encerrada = false
+    // Dialogos abertos: voltar fecha o dialogo, nao navega atras dele.
+    private val dialogosAbertos =
+        java.util.Collections.synchronizedSet(mutableSetOf<Dialog>())
+    // Referencias para reconstruir cores em onConfigurationChanged
+    // sem matar sessao nem pagina.
+    private var raizView: LinearLayout? = null
+    private var barraSuperior: LinearLayout? = null
+    private var linhaSessaoView: LinearLayout? = null
+    private var botaoTempo: Button? = null
+    private val botoesIcone = mutableListOf<ImageButton>()
+    // Navegacao segurada esperando DNS (frame principal): so a
+    // ultima pedida carrega quando a validacao aprova.
+    private val geracaoNavegacaoSegurada = AtomicInteger(0)
+    private val geracaoNavegacaoRapida = AtomicInteger(0)
+    private val executorNavegacao = Executors.newFixedThreadPool(2) { fio ->
+        Thread(fio, "ginga-navegacao").apply { isDaemon = true }
+    }
 
     // Cache da pagina visivel, atualizado so nos callbacks (UI
     // thread): comando e ferramenta nunca leem webView.url/title
@@ -147,8 +167,16 @@ class MainActivity : Activity() {
         sessaoValida = { geracao ->
             sessao.valida(geracao, SystemClock.elapsedRealtime())
         },
-        executar = { pedido, geracao -> executarComando(pedido, geracao) },
+        executar = { pedido, geracao, deadline ->
+            executarComando(pedido, geracao, deadline)
+        },
         registrar = { mensagem -> registrar(mensagem) },
+        aoPararInesperado = {
+            runOnUiThread {
+                avisar("Servidor de controle parou; sessao encerrada")
+                fecharSessao("servidor de controle parou inesperadamente")
+            }
+        },
     )
 
     private fun sessaoOk(geracao: Long): Boolean =
@@ -219,6 +247,7 @@ class MainActivity : Activity() {
 
     private fun botaoIcone(icone: Int, descricao: String, acao: () -> Unit): ImageButton =
         ImageButton(this).apply {
+            botoesIcone.add(this)
             setImageResource(icone)
             setColorFilter(corTexto)
             contentDescription = descricao
@@ -268,9 +297,16 @@ class MainActivity : Activity() {
                 ).apply { topMargin = dp(16) }
             })
         }
+        // Mais de 2 botoes empilham na vertical: 4 botoes lado a
+        // lado nao cabem no celular (tempo da sessao, seletor).
+        val empilhar = botoes.size > 2
         val linhaBotoes = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            orientation = if (empilhar) {
+                LinearLayout.VERTICAL
+            } else {
+                LinearLayout.HORIZONTAL
+            }
+            gravity = if (empilhar) Gravity.CENTER else Gravity.END or Gravity.CENTER_VERTICAL
             setPadding(0, dp(20), 0, 0)
         }
         for ((rotulo, principal, acao) in botoes) {
@@ -287,10 +323,15 @@ class MainActivity : Activity() {
                     background = fundoArredondado(corSuperficie, 24, corBorda)
                     setTextColor(corTexto)
                 }
-                val margem = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)
-                ).apply { leftMargin = dp(10) }
-                layoutParams = margem
+                layoutParams = if (empilhar) {
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+                    ).apply { topMargin = dp(10) }
+                } else {
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)
+                    ).apply { leftMargin = dp(10) }
+                }
                 setOnClickListener { dialogo.dismiss(); acao() }
             })
         }
@@ -304,7 +345,97 @@ class MainActivity : Activity() {
             )
         }
         if (aoCancelar != null) dialogo.setOnCancelListener { aoCancelar() }
+        dialogo.setOnDismissListener {
+            dialogosAbertos.remove(dialogo)
+            relogio.post { atualizarCallbackVoltar() }
+        }
+        // Barra de navegacao/teclado nao cobre os botoes do dialogo.
+        aplicarInsetsInferiores(caixa, dp(16))
         return dialogo
+    }
+
+    /** So mostra dialogo com a Activity viva (sem dialogo orfao). */
+    private fun mostrarDialogo(dialogo: Dialog) {
+        if (encerrada || isFinishing || isDestroyed) return
+        dialogosAbertos.add(dialogo)
+        dialogo.show()
+        atualizarCallbackVoltar()
+    }
+
+    /**
+     * Insets (targetSdk 36 desenha atras das barras): topo =
+     * statusBars, embaixo = navigationBars + ime, o maior dos dois.
+     */
+    private fun aplicarInsets(raiz: View) {
+        raiz.setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val tipos = android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.navigationBars() or
+                    android.view.WindowInsets.Type.ime()
+                val barras = insets.getInsets(tipos)
+                view.setPadding(barras.left, barras.top, barras.right, barras.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                view.setPadding(
+                    insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom,
+                )
+            }
+            insets
+        }
+    }
+
+    /** Padding inferior extra = base + navigationBars/ime. */
+    private fun aplicarInsetsInferiores(view: View, base: Int) {
+        val esquerda = view.paddingLeft
+        val topo = view.paddingTop
+        val direita = view.paddingRight
+        view.setOnApplyWindowInsetsListener { v, insets ->
+            val inferior = if (Build.VERSION.SDK_INT >= 30) {
+                val tipos = android.view.WindowInsets.Type.navigationBars() or
+                    android.view.WindowInsets.Type.ime()
+                insets.getInsets(tipos).bottom
+            } else {
+                @Suppress("DEPRECATION")
+                insets.systemWindowInsetBottom
+            }
+            v.setPadding(esquerda, topo, direita, base + inferior)
+            insets
+        }
+    }
+
+    /**
+     * Tema/fonte/densidade mudou com configChanges no manifesto:
+     * cores da barra/menu sao reconstruidas sem matar sessao nem
+     * pagina. Dialogo ja aberto mantem as cores ate reabrir (menu e
+     * dialogos novos ja nascem com as cores novas); tamanho de
+     * fonte/densidade de view ja criada fica como esta.
+     */
+    override fun onConfigurationChanged(novaConfig: Configuration) {
+        super.onConfigurationChanged(novaConfig)
+        raizView?.setBackgroundColor(corFundo)
+        barraSuperior?.setBackgroundColor(corSuperficie)
+        linhaSessaoView?.setBackgroundColor(corSuperficie)
+        if (::barraEndereco.isInitialized) {
+            barraEndereco.setTextColor(corTexto)
+            barraEndereco.setHintTextColor(corSuave)
+            barraEndereco.background = fundoArredondado(corFundo, 24, corBorda)
+        }
+        if (::interruptor.isInitialized) interruptor.setTextColor(corTexto)
+        if (::textoSessao.isInitialized) textoSessao.setTextColor(corSuave)
+        botaoTempo?.apply {
+            background = fundoArredondado(corSuperficie, 20, corBorda)
+            setTextColor(corDestaque)
+        }
+        if (::progresso.isInitialized) {
+            progresso.progressTintList =
+                android.content.res.ColorStateList.valueOf(corDestaque)
+            progresso.progressBackgroundTintList =
+                android.content.res.ColorStateList.valueOf(corBorda)
+        }
+        botoesIcone.forEach { it.setColorFilter(corTexto) }
+        atualizarTextoSessao()
+        atualizarCallbackVoltar()
     }
 
     private fun montarInterface() {
@@ -312,9 +443,12 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(corFundo)
         }
+        raizView = raiz
+        aplicarInsets(raiz)
 
         // Barra superior: navegacao, endereco arredondado, acoes.
         val barra = LinearLayout(this).apply {
+            barraSuperior = this
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(corSuperficie)
@@ -339,6 +473,12 @@ class MainActivity : Activity() {
             background = fundoArredondado(corFundo, 24, corBorda)
             setPadding(dp(16), dp(10), dp(16), dp(10))
             imeOptions = EditorInfo.IME_ACTION_GO
+            // Endereco nao e texto comum: sem autocorrecao/sugestao,
+            // e tocar seleciona tudo para digitar por cima.
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setSelectAllOnFocus(true)
             layoutParams = LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
             ).apply { leftMargin = dp(4); rightMargin = dp(4) }
@@ -363,6 +503,7 @@ class MainActivity : Activity() {
 
         // Linha do controle: interruptor, estado e tempo.
         val linhaSessao = LinearLayout(this).apply {
+            linhaSessaoView = this
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(corSuperficie)
@@ -391,6 +532,7 @@ class MainActivity : Activity() {
         }
         linhaSessao.addView(textoSessao)
         linhaSessao.addView(Button(this).apply {
+            botaoTempo = this
             text = "Tempo"
             isAllCaps = false
             textSize = 14f
@@ -457,6 +599,8 @@ class MainActivity : Activity() {
         ajustes.allowFileAccessFromFileURLs = false
         @Suppress("DEPRECATION")
         ajustes.allowUniversalAccessFromFileURLs = false
+        @Suppress("DEPRECATION")
+        ajustes.saveFormData = false
         ajustes.javaScriptCanOpenWindowsAutomatically = false
         ajustes.setSupportMultipleWindows(false)
         // Sem permissao Android de camera/microfone/localizacao no
@@ -497,6 +641,90 @@ class MainActivity : Activity() {
         return publico
     }
 
+    /** Host ja aprovado no cache DNS positivo (ou IP literal publico). */
+    private fun hostEmCachePositivo(url: String): Boolean {
+        val host = try {
+            java.net.URI(url).host?.lowercase()?.trimEnd('.')
+        } catch (e: Exception) {
+            null
+        } ?: return false
+        if (Logic.hostPrivadoOuLocal(host)) return false
+        if (host.all { it.isDigit() || it == '.' } || host.contains(':')) return true
+        val (vence, publico) = cacheDns[host] ?: return false
+        return publico && vence > SystemClock.elapsedRealtime()
+    }
+
+    private fun bloquearNavegacao(url: String, rapido: Boolean) {
+        registrarPagina("Navegacao bloqueada", url)
+        if (rapido) {
+            carregandoRapido = false
+        } else {
+            avisarCurto("Link bloqueado: so http/https publico")
+        }
+    }
+
+    /**
+     * Carrega so depois de validar o DNS do host (fora da UI
+     * thread), quando ele ainda nao esta no cache positivo. O
+     * loadUrl programatico nao passa por shouldOverrideUrlLoading
+     * e, se passasse, o host ja estaria no cache: sem loop.
+     * Navegacao mais nova cancela a segurada anterior.
+     */
+    private fun carregarComDnsValidado(url: String, rapido: Boolean) {
+        if (url == "about:blank") {
+            runOnUiThread {
+                if (rapido) webViewRapido?.loadUrl(url) else webView.loadUrl(url)
+            }
+            return
+        }
+        if (!Logic.urlPermitida(url)) {
+            bloquearNavegacao(url, rapido)
+            return
+        }
+        if (hostEmCachePositivo(url)) {
+            runOnUiThread {
+                if (rapido) webViewRapido?.loadUrl(url) else webView.loadUrl(url)
+            }
+            return
+        }
+        val contador = if (rapido) geracaoNavegacaoRapida else geracaoNavegacaoSegurada
+        val geracao = contador.incrementAndGet()
+        executorNavegacao.execute {
+            val aprovado = dnsPublicoComCache(url)
+            runOnUiThread {
+                if (encerrada || geracao != contador.get()) {
+                    return@runOnUiThread
+                }
+                if (aprovado) {
+                    if (rapido) webViewRapido?.loadUrl(url) else webView.loadUrl(url)
+                } else {
+                    bloquearNavegacao(url, rapido)
+                }
+            }
+        }
+    }
+
+    /**
+     * Frame principal (link, redirect de documento): host literal
+     * nao basta. Fora do cache DNS positivo, a navegacao e segurada
+     * (retorna true), o DNS e validado fora da UI thread e so
+     * carrega se aprovar; reprovado bloqueia, registra e avisa.
+     * Limite da API: redirect de subrecurso nao passa por aqui nem
+     * e interceptavel; a barreira e a interceptacao do pedido
+     * inicial (shouldInterceptRequest) e o servidor de controle
+     * recusar conexao do proprio aparelho.
+     */
+    private fun decidirNavegacaoPrincipal(url: String, rapido: Boolean): Boolean {
+        if (url == "about:blank") return false
+        if (!Logic.urlPermitida(url)) {
+            bloquearNavegacao(url, rapido)
+            return true
+        }
+        if (hostEmCachePositivo(url)) return false
+        carregarComDnsValidado(url, rapido)
+        return true
+    }
+
     private fun respostaBloqueada(): WebResourceResponse =
         WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
@@ -512,10 +740,9 @@ class MainActivity : Activity() {
             ): Boolean {
                 val url = pedido?.url?.toString().orEmpty()
                 // So http/https publico navega; file:, content:,
-                // javascript:, intent: e rede interna ficam fora.
-                if (url == "about:blank" || Logic.urlPermitida(url)) return false
-                registrar("Navegacao bloqueada: ${Logic.urlParaRegistro(url)}")
-                return true
+                // javascript:, intent:, tel:, mailto: e rede interna
+                // ficam fora, com DNS validado antes de carregar.
+                return decidirNavegacaoPrincipal(url, rapido = false)
             }
 
             override fun onReceivedSslError(
@@ -525,7 +752,8 @@ class MainActivity : Activity() {
             ) {
                 // Erro de certificado nunca e ignorado.
                 handler?.cancel()
-                registrar("Erro de certificado; pagina bloqueada")
+                registrarPagina("Erro de certificado; pagina bloqueada", urlAtual)
+                avisarCurto("Erro de certificado; pagina bloqueada")
             }
 
             override fun shouldInterceptRequest(
@@ -588,17 +816,33 @@ class MainActivity : Activity() {
         webView.webChromeClient = clienteChrome()
         webView.setDownloadListener { url, agente, disposicao, tipo, _ ->
             if (!Logic.urlPermitida(url)) {
-                registrar("Download bloqueado: ${Logic.urlParaRegistro(url)}")
+                registrarPagina("Download bloqueado", url)
+                avisarCurto("Download bloqueado: so http/https publico")
                 return@setDownloadListener
             }
             val nome = URLUtil.guessFileName(url, disposicao, tipo)
                 .replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
             val origem = Logic.urlParaRegistro(url)
-            threadConfirmacao(
-                "Baixar o arquivo \"$nome\"\n\nOrigem: $origem\n\nBaixar?"
-            ) { aprovado ->
-                if (aprovado) baixar(url, nome, agente)
-                registrar("Download de $origem " + if (aprovado) "aprovado" else "negado")
+            // DNS conferido antes de confirmar/enfileirar, fora da
+            // UI thread. Redirect que o DownloadManager seguir
+            // depois nao e conferido (dito na confirmacao).
+            executorNavegacao.execute {
+                if (!dnsPublicoComCache(url)) {
+                    registrarPagina("Download bloqueado (DNS interno)", url)
+                    avisarCurto("Download bloqueado: destino interno")
+                    return@execute
+                }
+                threadConfirmacao(
+                    "Baixar o arquivo \"$nome\"\n\nOrigem: $origem\n\n" +
+                        "O Android baixa pelo DownloadManager; se ele " +
+                        "seguir um redirect, esse salto nao e conferido." +
+                        "\n\nBaixar?"
+                ) { aprovado ->
+                    if (aprovado) baixar(url, nome, agente)
+                    registrar(
+                        "Download de $origem " + if (aprovado) "aprovado" else "negado"
+                    )
+                }
             }
         }
     }
@@ -639,9 +883,7 @@ class MainActivity : Activity() {
             // Sem permissao Android correspondente, conceder nao
             // funcionaria: nega direto e registra (decisao pendente).
             pedido.deny()
-            registrar(
-                "Permissao de site negada: ${Logic.urlParaRegistro(pedido.origin.toString())}"
-            )
+            registrarPagina("Permissao de site negada", pedido.origin.toString())
         }
 
         override fun onGeolocationPermissionsShowPrompt(
@@ -649,7 +891,7 @@ class MainActivity : Activity() {
             callback: GeolocationPermissions.Callback,
         ) {
             callback.invoke(origem, false, false)
-            registrar("Localizacao negada: ${Logic.urlParaRegistro(origem)}")
+            registrarPagina("Localizacao negada", origem)
         }
 
         override fun onJsAlert(
@@ -658,9 +900,10 @@ class MainActivity : Activity() {
             mensagem: String?,
             resultado: JsResult?,
         ): Boolean {
-            // Alert nao trava a UI: mostra curto e confirma.
-            avisar(mensagem.orEmpty().take(200))
-            registrar("Alerta da pagina: ${Logic.urlParaRegistro(url)}")
+            // Alert nao trava a UI: mostra curto (com teto de
+            // toasts) e confirma.
+            avisarPagina(mensagem.orEmpty().take(200))
+            registrarPagina("Alerta da pagina", url)
             resultado?.confirm()
             return true
         }
@@ -673,7 +916,7 @@ class MainActivity : Activity() {
         ): Boolean {
             // Confirm da pagina e negado sem dialogo: quem confirma
             // acao sensivel e o Sandro, no dialogo do app.
-            registrar("Confirmacao da pagina negada: ${Logic.urlParaRegistro(url)}")
+            registrarPagina("Confirmacao da pagina negada", url)
             resultado?.cancel()
             return true
         }
@@ -685,7 +928,7 @@ class MainActivity : Activity() {
             padrao: String?,
             resultado: JsPromptResult?,
         ): Boolean {
-            registrar("Prompt da pagina negado: ${Logic.urlParaRegistro(url)}")
+            registrarPagina("Prompt da pagina negado", url)
             resultado?.cancel()
             return true
         }
@@ -731,11 +974,11 @@ class MainActivity : Activity() {
     private fun abrirEndereco(entrada: String) {
         val url = Logic.normalizarEndereco(entrada)
         if (url != "about:blank" && !Logic.urlPermitida(url)) {
-            avisar("Endereco bloqueado: so http/https publico")
-            registrar("Endereco bloqueado: ${Logic.urlParaRegistro(url)}")
+            avisarCurto("Endereco bloqueado: so http/https publico")
+            registrarPagina("Endereco bloqueado", url)
             return
         }
-        webView.loadUrl(url)
+        carregarComDnsValidado(url, rapido = false)
         barraEndereco.clearFocus()
     }
 
@@ -758,19 +1001,21 @@ class MainActivity : Activity() {
         when (intent.action) {
             Intent.ACTION_VIEW -> intent.dataString?.let { url ->
                 if (Logic.urlPermitida(url)) {
-                    webView.loadUrl(url)
+                    carregarComDnsValidado(url, rapido = false)
                 } else {
-                    registrar("Link externo bloqueado: ${Logic.urlParaRegistro(url)}")
+                    registrarPagina("Link externo bloqueado", url)
+                    avisarCurto("Link bloqueado: so http/https publico")
                 }
             }
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.let { texto ->
-                // Mesma checagem do VIEW: texto compartilhado nao
-                // vira ponte para rede interna nem esquema estranho.
-                val url = Logic.normalizarEndereco(texto)
-                if (Logic.urlPermitida(url)) {
-                    webView.loadUrl(url)
+                // So abre se houver URL http/https no texto; texto
+                // comum compartilhado nao vira busca nem navegacao.
+                val url = Logic.extrairUrlHttpDoTexto(texto)
+                if (url != null) {
+                    carregarComDnsValidado(url, rapido = false)
                 } else {
-                    registrar("Texto compartilhado bloqueado: ${Logic.urlParaRegistro(url)}")
+                    avisar("Texto compartilhado sem link http/https; nada aberto")
+                    registrarPagina("Texto compartilhado sem link", null)
                 }
             }
         }
@@ -789,10 +1034,19 @@ class MainActivity : Activity() {
      */
     private fun atualizarCallbackVoltar() {
         if (Build.VERSION.SDK_INT < 33) return
-        val podeVoltar = ::webView.isInitialized && webView.canGoBack()
+        // Com dialogo aberto, voltar fecha o dialogo (confirmacao
+        // sensivel vira "Nao"), nunca navega atras dele.
+        val podeVoltar = dialogosAbertos.any { it.isShowing } ||
+            (::webView.isInitialized && webView.canGoBack())
         if (podeVoltar && !callbackVoltarRegistrado) {
             val callback = OnBackInvokedCallback {
-                if (::webView.isInitialized && webView.canGoBack()) {
+                val dialogo = synchronized(dialogosAbertos) {
+                    dialogosAbertos.lastOrNull { it.isShowing }
+                }
+                if (dialogo != null) {
+                    dialogo.cancel()
+                    relogio.post { atualizarCallbackVoltar() }
+                } else if (::webView.isInitialized && webView.canGoBack()) {
                     webView.goBack()
                     // Historico muda de forma assincrona; confere de
                     // novo para desregistrar se chegou ao inicio.
@@ -821,14 +1075,25 @@ class MainActivity : Activity() {
     @SuppressLint("GestureBackNavigation")
     @Deprecated("So API 26-32; de 33+ vale o OnBackInvokedCallback")
     override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+        val dialogo = synchronized(dialogosAbertos) {
+            dialogosAbertos.lastOrNull { it.isShowing }
+        }
+        if (dialogo != null) {
+            dialogo.cancel()
+        } else if (webView.canGoBack()) {
+            webView.goBack()
+        } else {
+            super.onBackPressed()
+        }
     }
 
     override fun onDestroy() {
+        encerrada = true
         cancelarConfirmacaoPendente()
         servidor.parar()
         sessao.fechar()
         executorFerramentas.shutdownNow()
+        executorNavegacao.shutdownNow()
         webViewRapido?.destroy()
         webView.destroy()
         super.onDestroy()
@@ -945,8 +1210,20 @@ class MainActivity : Activity() {
                 return
             }
             salvarPreferenciaDuracao(minutos)
+            // Sessao venceu com o dialogo aberto: aplicar e abertura
+            // nova completa (servidor + tique + interruptor), nunca
+            // "extensao" fantasma com a porta fechada.
+            val sessaoViva = sessao.ativa(SystemClock.elapsedRealtime())
             when {
-                abrir -> abrirSessao(minutos)
+                abrir || !sessaoViva -> {
+                    if (!abrir) {
+                        registrar("Sessao tinha vencido; abrindo sessao nova")
+                        ignorarInterruptor = true
+                        interruptor.isChecked = true
+                        ignorarInterruptor = false
+                    }
+                    abrirSessao(minutos)
+                }
                 estender && minutos != Logic.SESSAO_SEM_PRAZO -> {
                     sessao.estender(minutos, SystemClock.elapsedRealtime())
                     registrar(
@@ -995,7 +1272,7 @@ class MainActivity : Activity() {
                     textoSessao.text = "desligado"
                 }
             },
-        ).show()
+        ).also { mostrarDialogo(it) }
     }
 
     private fun abrirSessao(minutos: Int) {
@@ -1042,6 +1319,11 @@ class MainActivity : Activity() {
                 fecharSessao("prazo da sessao vencido")
                 return
             }
+            if (!servidor.estaRodando()) {
+                avisar("Servidor de controle parou; sessao encerrada")
+                fecharSessao("servidor de controle parou")
+                return
+            }
             atualizarTextoSessao()
             relogio.postDelayed(this, 1000)
         }
@@ -1061,15 +1343,24 @@ class MainActivity : Activity() {
         }
     }
 
+    /** mm:ss abaixo de 1 h; h:mm:ss acima (sem "90:00"). */
+    private fun formatarRestante(segundos: Long): String =
+        if (segundos >= 3600) {
+            String.format(
+                Locale.ROOT, "%d:%02d:%02d",
+                segundos / 3600, (segundos % 3600) / 60, segundos % 60,
+            )
+        } else {
+            String.format(Locale.ROOT, "%02d:%02d", segundos / 60, segundos % 60)
+        }
+
     private fun atualizarTextoSessao() {
+        if (!::textoSessao.isInitialized) return
         textoSessao.text = if (sessao.semPrazo) {
             "ligado — sem prazo, ate desligar (porta ${ControlServer.PORTA})"
         } else {
             val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
-            String.format(
-                Locale.ROOT, "ligado — restam %02d:%02d (porta %d)",
-                restante / 60, restante % 60, ControlServer.PORTA,
-            )
+            "ligado — restam ${formatarRestante(restante)} (porta ${ControlServer.PORTA})"
         }
     }
 
@@ -1098,6 +1389,7 @@ class MainActivity : Activity() {
                 )
             }
             setPadding(dp(20), dp(12), dp(20), dp(28))
+            aplicarInsetsInferiores(this, dp(28))
         }
         // Alca da folha.
         folha.addView(View(this).apply {
@@ -1147,10 +1439,7 @@ class MainActivity : Activity() {
             sessao.semPrazo -> "Controle ligado — ate voce desligar"
             else -> {
                 val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
-                String.format(
-                    Locale.ROOT, "Controle ligado — restam %02d:%02d",
-                    restante / 60, restante % 60,
-                )
+                "Controle ligado — restam ${formatarRestante(restante)}"
             }
         }
         folha.addView(LinearLayout(this).apply {
@@ -1330,7 +1619,11 @@ class MainActivity : Activity() {
             )
             setGravity(Gravity.BOTTOM)
         }
-        dialogo.show()
+        dialogo.setOnDismissListener {
+            dialogosAbertos.remove(dialogo)
+            relogio.post { atualizarCallbackVoltar() }
+        }
+        mostrarDialogo(dialogo)
     }
 
     /** Foto consistente da pagina: HTML + titulo + URL do mesmo instante. */
@@ -1430,7 +1723,12 @@ class MainActivity : Activity() {
             return
         }
         val nome = Extracao.nomeArquivo(foto.titulo, "pdf")
-        val documento = gerarPdfLeitura(blocos, Logic.urlParaFonte(foto.url))
+        val documento = try {
+            gerarPdfLeitura(blocos, Logic.urlParaFonte(foto.url))
+        } catch (e: Exception) {
+            avisar("Falha ao gerar o PDF limpo")
+            return
+        }
         try {
             val destino = salvarEmDownloads(nome, "application/pdf") { saida ->
                 documento.writeTo(saida)
@@ -1463,18 +1761,31 @@ class MainActivity : Activity() {
         registrar("Sandro salvou o HTML da pagina")
     }
 
-    private fun copiarParaArea(rotulo: String, texto: String) {
+    /**
+     * Copia com teto total conservador (Binder nao aguenta MBs):
+     * truncou, avisa quem chamou pelo retorno. Rotulo curto e
+     * setPrimaryClip protegido.
+     */
+    private fun copiarParaArea(rotulo: String, texto: String): Boolean {
+        val teto = 100_000
+        val truncou = texto.length > teto
+        val textoFinal = if (truncou) texto.take(teto) + "\n[truncado]" else texto
         runOnUiThread {
-            val area = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText(rotulo, texto)
-            if (Build.VERSION.SDK_INT >= 33) {
-                // Nao mostrar o conteudo na previa da area de transferencia.
-                clip.description.extras = android.os.PersistableBundle().apply {
-                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+            try {
+                val area = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = ClipData.newPlainText(rotulo.take(200), textoFinal)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    // Nao mostrar o conteudo na previa da area de transferencia.
+                    clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    }
                 }
+                area.setPrimaryClip(clip)
+            } catch (e: Exception) {
+                avisar("Nao consegui copiar para a area de transferencia")
             }
-            area.setPrimaryClip(clip)
         }
+        return truncou
     }
 
     private fun copiarLinks(foto: Instantaneo) {
@@ -1486,10 +1797,11 @@ class MainActivity : Activity() {
         val texto = links.joinToString("\n") { (rotulo, endereco) ->
             if (rotulo == endereco) endereco else "$rotulo\n$endereco"
         }
-        copiarParaArea("Links da pagina", texto)
+        val truncou = copiarParaArea("Links da pagina", texto)
         avisar(
-            if (links.size >= 500) "500 links copiados (limite; pode haver mais)"
-            else "${links.size} links copiados"
+            (if (links.size >= 500) "500 links copiados (limite; pode haver mais)"
+            else "${links.size} links copiados") +
+                if (truncou) " (texto truncado no limite da area de transferencia)" else ""
         )
         registrar("Sandro copiou ${links.size} links da pagina")
     }
@@ -1553,13 +1865,13 @@ class MainActivity : Activity() {
         val texto = imagens.joinToString("\n") { (alt, url) ->
             if (alt.isBlank()) url else "$alt\n$url"
         }
-        copiarParaArea("Imagens da pagina", texto)
+        val truncou = copiarParaArea("Imagens da pagina", texto)
         avisar(
-            if (imagens.size >= Extracao.MAX_IMAGENS) {
+            (if (imagens.size >= Extracao.MAX_IMAGENS) {
                 "${imagens.size} imagens copiadas (limite; pode haver mais, sem baixar nenhuma)"
             } else {
                 "${imagens.size} imagens copiadas (sem baixar nenhuma)"
-            }
+            }) + if (truncou) " (texto truncado no limite da area de transferencia)" else ""
         )
         registrar("Sandro listou ${imagens.size} imagens da pagina")
     }
@@ -1598,7 +1910,7 @@ class MainActivity : Activity() {
                     executarSeletorCss(entrada.text.toString().trim(), json = false)
                 },
             ),
-        ).show()
+        ).also { mostrarDialogo(it) }
     }
 
     /**
@@ -1626,18 +1938,26 @@ class MainActivity : Activity() {
               try { lista = document.querySelectorAll(${JSONObject.quote(seletor)}); }
               catch (e) { return JSON.stringify({erro:'invalido'}); }
               var resultados = [];
-              var teto = Math.min(lista.length, ${Extracao.MAX_RESULTADOS_SELETOR});
-              for (var i=0;i<teto;i++){
+              // Varre alem dos 200 primeiros filtrando oculto na
+              // origem, ate juntar 200 visiveis (teto de varredura
+              // de 10000 para DOM hostil nao travar).
+              for (var i=0;i<lista.length && i<10000 &&
+                   resultados.length<${Extracao.MAX_RESULTADOS_SELETOR};i++){
                 var el = lista[i];
                 var estilo = window.getComputedStyle(el);
                 if (estilo.display === 'none' || estilo.visibility === 'hidden') continue;
+                if (el.closest && el.closest('[aria-hidden="true"],[hidden],template')) continue;
                 if (el.type === 'hidden') continue;
                 var r = el.getBoundingClientRect();
                 if (r.width===0 && r.height===0) continue;
-                var item = {
-                  tag: el.tagName.toLowerCase(),
-                  texto: (el.innerText||'').replace(/\s+/g,' ').trim().slice(0,2000)
-                };
+                // select/option/textarea: texto seria opcoes/valor
+                // digitado; so aria-label/title.
+                var tag = el.tagName.toLowerCase();
+                var textoEl = (tag==='select'||tag==='option'||tag==='textarea')
+                  ? ((el.getAttribute('aria-label')||el.title||'')
+                      .replace(/\s+/g,' ').trim().slice(0,2000))
+                  : (el.innerText||'').replace(/\s+/g,' ').trim().slice(0,2000);
+                var item = { tag: tag, texto: textoEl };
                 if (el.href && /^https?:\/\//i.test(el.href)) item.href = el.href.slice(0,2048);
                 if (el.src && /^https?:\/\//i.test(el.src)) item.src = el.src.slice(0,2048);
                 resultados.push(item);
@@ -1782,6 +2102,27 @@ class MainActivity : Activity() {
         url: String,
     ): PdfDocument {
         val documento = PdfDocument()
+        try {
+            return gerarPdfLeituraInterno(documento, blocos, url)
+        } catch (e: Exception) {
+            // Documento nao vaza aberto se a geracao falhar no meio.
+            try { documento.close() } catch (_: Exception) { }
+            throw e
+        }
+    }
+
+    private fun gerarPdfLeituraInterno(
+        documento: PdfDocument,
+        blocosBrutos: List<Extracao.Bloco>,
+        url: String,
+    ): PdfDocument {
+        // Tetos de paginas/caracteres: pagina hostil nao vira PDF
+        // de milhares de paginas.
+        var caracteres = 0
+        val blocos = blocosBrutos.takeWhile { bloco ->
+            caracteres += bloco.texto.length
+            caracteres <= 500_000
+        }
         val largura = 595 // A4 em pontos
         val altura = 842
         val margem = 48f
@@ -1792,6 +2133,10 @@ class MainActivity : Activity() {
 
         fun novaPagina() {
             pagina?.let { documento.finishPage(it) }
+            if (numeroPagina >= 200) {
+                pagina = null
+                return
+            }
             numeroPagina++
             pagina = documento.startPage(
                 PdfDocument.PageInfo.Builder(largura, altura, numeroPagina).create()
@@ -1812,8 +2157,10 @@ class MainActivity : Activity() {
             }
             val alturaLinha = tamanho * 1.35f
             for (linha in quebrarLinhas(texto, tinta, larguraTexto, mono)) {
+                if (pagina == null) return
                 if (y + alturaLinha > altura - margem) novaPagina()
-                pagina!!.canvas.drawText(linha, margem, y + tamanho, tinta)
+                val atual = pagina ?: return
+                atual.canvas.drawText(linha, margem, y + tamanho, tinta)
                 y += alturaLinha
             }
         }
@@ -1894,7 +2241,79 @@ class MainActivity : Activity() {
         }
     }
 
+    // Teto de toasts vindos da pagina: alert/bloqueio em loop nao
+    // vira metralhadora de toast na tela do Sandro.
+    @Volatile private var ultimoToastPagina = 0L
+
+    private fun avisarCurto(mensagem: String) {
+        val agora = SystemClock.elapsedRealtime()
+        if (agora - ultimoToastPagina < 2_000) return
+        ultimoToastPagina = agora
+        runOnUiThread {
+            Toast.makeText(this, mensagem, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun avisarPagina(mensagem: String) {
+        val agora = SystemClock.elapsedRealtime()
+        if (agora - ultimoToastPagina < 4_000) return
+        ultimoToastPagina = agora
+        runOnUiThread {
+            Toast.makeText(this, mensagem, Toast.LENGTH_LONG).show()
+        }
+    }
+
     // ------------------------------------------------------ registro
+
+    // Eventos da pagina (alert, permissao negada, bloqueio) tem
+    // anel proprio e sao agregados por tipo+host (1/min com
+    // contador): pagina hostil nao expulsa as acoes do Ginga do
+    // registro nem enche o arquivo.
+    private val registroPagina = ArrayDeque<String>()
+    private val eventosPaginaPendentes = mutableMapOf<String, Int>()
+    private val eventosPaginaUltimaEmissao = mutableMapOf<String, Long>()
+
+    @Synchronized
+    private fun registrarPagina(tipo: String, url: String?) {
+        val host = Logic.urlParaRegistro(url).ifBlank { "(sem host)" }
+        val chave = "$tipo|$host"
+        val agora = SystemClock.elapsedRealtime()
+        val ultima = eventosPaginaUltimaEmissao[chave] ?: 0L
+        val pendentes = (eventosPaginaPendentes[chave] ?: 0) + 1
+        if (agora - ultima >= 60_000 || ultima == 0L) {
+            eventosPaginaUltimaEmissao[chave] = agora
+            eventosPaginaPendentes.remove(chave)
+            val hora = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date())
+            val linha = "$hora  " + Logic.limparMensagemRegistro(
+                if (pendentes > 1) "$tipo: $host (x$pendentes)" else "$tipo: $host"
+            )
+            registroPagina.addLast(linha)
+            while (registroPagina.size > 50) registroPagina.removeFirst()
+        } else {
+            if (eventosPaginaPendentes.size > 256) eventosPaginaPendentes.clear()
+            eventosPaginaPendentes[chave] = pendentes
+            if (pendentes > 2) return
+            // Descarrega o contador depois da janela, mesmo sem
+            // evento novo (um agendamento por chave/janela).
+            relogio.postDelayed({
+                synchronized(this) {
+                    val total = eventosPaginaPendentes.remove(chave) ?: 0
+                    if (total > 0) {
+                        eventosPaginaUltimaEmissao[chave] =
+                            SystemClock.elapsedRealtime()
+                        val hora = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
+                            .format(Date())
+                        registroPagina.addLast(
+                            "$hora  " + Logic.limparMensagemRegistro(
+                                "$tipo: $host (x$total)"
+                            )
+                        )
+                        while (registroPagina.size > 50) registroPagina.removeFirst()
+                    }
+                }
+            }, 61_000)
+        }
+    }
 
     @Synchronized
     private fun registrar(mensagem: String) {
@@ -1931,11 +2350,19 @@ class MainActivity : Activity() {
 
     private fun mostrarRegistro() {
         // Copia sob a mesma trava de registrar().
-        val copia = synchronized(this) { registro.toList() }
-        val texto = if (copia.isEmpty()) {
-            "Nenhuma acao registrada ainda."
-        } else {
-            copia.joinToString("\n")
+        val (copia, copiaPagina) = synchronized(this) {
+            registro.toList() to registroPagina.toList()
+        }
+        val texto = buildString {
+            append("Acoes do Ginga:\n")
+            append(
+                if (copia.isEmpty()) "Nenhuma acao registrada ainda."
+                else copia.joinToString("\n")
+            )
+            if (copiaPagina.isNotEmpty()) {
+                append("\n\nEventos da pagina (agregados):\n")
+                append(copiaPagina.joinToString("\n"))
+            }
         }
         val rolagem = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1953,7 +2380,7 @@ class MainActivity : Activity() {
             mensagem = "Guardado no aparelho, sem senhas nem valores digitados.",
             conteudo = rolagem,
             botoes = listOf(Triple("Fechar", true) { }),
-        ).show()
+        ).also { mostrarDialogo(it) }
     }
 
     // ---------------------------------------------- confirmacao tela
@@ -1996,20 +2423,39 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun confirmarNaTela(pergunta: String, geracao: Long? = null): Boolean {
+    private fun confirmarNaTela(
+        pergunta: String,
+        geracao: Long? = null,
+        deadlineMs: Long = System.currentTimeMillis() + 70_000,
+    ): Boolean {
         if (geracao != null && !sessaoOk(geracao)) return false
         if (confirmacoesNaFila.incrementAndGet() > 3) {
             confirmacoesNaFila.decrementAndGet()
             registrar("Confirmacao recusada: fila cheia")
             return false
         }
-        travaConfirmacao.lock()
+        // Espera na fila com teto: passou do deadline do comando,
+        // recusa em vez de perguntar tarde demais.
+        val esperaMs = deadlineMs - System.currentTimeMillis()
+        val travou = try {
+            esperaMs > 0 && travaConfirmacao.tryLock(esperaMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            false
+        }
+        if (!travou) {
+            confirmacoesNaFila.decrementAndGet()
+            registrar("Confirmacao recusada: prazo do comando esgotado na fila")
+            return false
+        }
         try {
+            if (Logic.prazoEstourado(deadlineMs, System.currentTimeMillis())) {
+                return false
+            }
             if (geracao != null && !sessaoOk(geracao)) return false
             val pendente = ConfirmacaoPendente()
             confirmacaoAtual = pendente
             runOnUiThread {
-                if (geracao != null && !sessaoOk(geracao)) {
+                if (encerrada || (geracao != null && !sessaoOk(geracao))) {
                     pendente.responder(false)
                     return@runOnUiThread
                 }
@@ -2020,13 +2466,22 @@ class MainActivity : Activity() {
                         Triple("Nao", false) { pendente.responder(false) },
                         Triple("Sim", true) { pendente.responder(true) },
                     ),
+                    // Voltar durante a confirmacao = "Nao", sem
+                    // navegar atras do dialogo.
+                    aoCancelar = { pendente.responder(false) },
                 )
-                dialogo.setCancelable(false)
+                dialogo.setCancelable(true)
+                dialogo.setCanceledOnTouchOutside(false)
                 pendente.dialogo = dialogo
-                dialogo.show()
+                mostrarDialogo(dialogo)
             }
-            // Sem resposta em 60s = nao, e o dialogo sai da tela.
-            val respondeu = pendente.trava.await(60, TimeUnit.SECONDS)
+            // Sem resposta em 60s (ou no deadline) = nao, e o
+            // dialogo sai da tela.
+            val esperaRespostaMs = minOf(
+                60_000L,
+                (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L),
+            )
+            val respondeu = pendente.trava.await(esperaRespostaMs, TimeUnit.MILLISECONDS)
             if (!respondeu) {
                 runOnUiThread {
                     try { pendente.dialogo?.dismiss() } catch (e: Exception) { }
@@ -2050,7 +2505,11 @@ class MainActivity : Activity() {
 
     // ----------------------------------------------------- comandos
 
-    private fun executarComando(pedido: JSONObject, geracao: Long): JSONObject {
+    private fun executarComando(
+        pedido: JSONObject,
+        geracao: Long,
+        deadlineMs: Long = System.currentTimeMillis() + 180_000,
+    ): JSONObject {
         val comando = pedido.optString("cmd")
         // Lista fechada: ferramenta manual do Sandro nao e comando.
         if (!Logic.comandoPermitido(comando)) {
@@ -2060,9 +2519,25 @@ class MainActivity : Activity() {
             // Status le o cache; nao espera na fila dos comandos.
             return if (sessaoOk(geracao)) status() else erroSessao()
         }
-        travaComandos.lock()
+        // Fila com teto: esperou alem do deadline do comando,
+        // recusa em vez de executar tarde (watchdog ja fechou o
+        // socket; executar assim mesmo seria efeito orfao).
+        val esperaMs = deadlineMs - System.currentTimeMillis()
+        val travou = try {
+            esperaMs > 0 && travaComandos.tryLock(esperaMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            false
+        }
+        if (!travou) {
+            return JSONObject().put("ok", false)
+                .put("erro", "prazo do comando esgotado esperando na fila")
+        }
         try {
             if (!sessaoOk(geracao)) return erroSessao()
+            if (Logic.prazoEstourado(deadlineMs, System.currentTimeMillis())) {
+                return JSONObject().put("ok", false)
+                    .put("erro", "prazo do comando esgotado esperando na fila")
+            }
             return when (comando) {
                 "abrir" -> abrir(pedido, geracao)
                 "voltar" -> navegar(geracao) { if (webView.canGoBack()) webView.goBack() }
@@ -2071,12 +2546,12 @@ class MainActivity : Activity() {
                 "ler" -> lerVisivel(Logic.limitarMax(pedido.optInt("max", 6000)), geracao)
                 "extrair" -> extrairComEscalada(pedido, geracao)
                 "ler_rapido" -> lerRapidoComEscalada(pedido, geracao)
-                "clicar" -> clicar(pedido, geracao)
-                "digitar" -> digitar(pedido, geracao)
+                "clicar" -> clicar(pedido, geracao, deadlineMs)
+                "digitar" -> digitar(pedido, geracao, deadlineMs)
                 "rolar" -> rolar(pedido, geracao)
                 "captura" -> captura(geracao)
                 "esperar" -> esperar(pedido, geracao)
-                "enviar" -> enviarFormulario(geracao)
+                "enviar" -> enviarFormulario(geracao, deadlineMs = deadlineMs)
                 else -> JSONObject().put("ok", false).put("erro", "comando desconhecido")
             }
         } catch (e: Exception) {
@@ -2210,6 +2685,11 @@ class MainActivity : Activity() {
             // Leitura terminou: para e esvazia a pagina do modo 2.
             limparWebViewRapido()
         }
+        if (pagina.has("erro") || !pagina.has("elementos")) {
+            limparMapa()
+            return JSONObject().put("ok", false).put("modo", 2)
+                .put("erro", pagina.optString("erro", "leitura da pagina falhou"))
+        }
         guardarMapa(pagina, 2, url)
         return JSONObject().put("ok", true).put("modo", 2)
             .put("url", Logic.urlSemUserinfoFragmento(url))
@@ -2233,7 +2713,7 @@ class MainActivity : Activity() {
                 pedido: WebResourceRequest?,
             ): Boolean {
                 val url = pedido?.url?.toString().orEmpty()
-                return !(url == "about:blank" || Logic.urlPermitida(url))
+                return decidirNavegacaoPrincipal(url, rapido = true)
             }
 
             override fun onReceivedSslError(
@@ -2321,18 +2801,36 @@ class MainActivity : Activity() {
         if (!sessaoOk(geracao)) return erroSessao()
         registrar("Ginga leu a pagina visivel ${Logic.urlParaRegistro(urlAtual)}")
         val pagina = avaliarJs(webView, JS_EXTRAIR(max))
+        if (pagina.has("erro") || !pagina.has("elementos")) {
+            limparMapa()
+            return JSONObject().put("ok", false).put("modo", 3)
+                .put("erro", pagina.optString("erro", "leitura da pagina falhou"))
+        }
         guardarMapa(pagina, 3, urlAtual)
         return JSONObject().put("ok", true).put("modo", 3)
             .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
             .put("pagina", sanitizarPagina(pagina))
     }
 
+    private fun limparMapa() {
+        mapaElementos = emptyMap()
+        origemMapa = 3
+        urlMapa = ""
+    }
+
     private fun guardarMapa(pagina: JSONObject, origem: Int, url: String) {
-        val elementos = pagina.optJSONArray("elementos") ?: return
+        val elementos = pagina.optJSONArray("elementos")
+        if (elementos == null) {
+            limparMapa()
+            return
+        }
         val mapa = mutableMapOf<String, String>()
         for (i in 0 until elementos.length()) {
             val item = elementos.optJSONObject(i) ?: continue
+            // Rotulo guardado: texto, ou a dica (placeholder) do
+            // campo — e contra ele que a transferencia confere.
             mapa[item.optString("id")] = item.optString("texto")
+                .ifBlank { item.optString("dica") }
         }
         mapaElementos = mapa
         origemMapa = origem
@@ -2345,57 +2843,114 @@ class MainActivity : Activity() {
      * IDs na mesma ordem ANTES de resolver/confirmar o alvo.
      * Devolve false se a sessao caiu ou o destino foi bloqueado.
      */
-    private fun prepararIdVisivel(id: String, geracao: Long): Boolean {
-        if (id.isBlank() || origemMapa != 2 || urlMapa.isBlank()) return true
-        if (!Logic.urlPermitida(urlMapa) || !dnsPublicoComCache(urlMapa)) return false
-        if (!sessaoOk(geracao)) return false
+    /**
+     * Resultado da transferencia: [ok] falso = sessao/bloqueio;
+     * [rotuloGuardado] nao-nulo = houve transferencia e o rotulo
+     * real tem de bater com o da leitura do modo 2.
+     */
+    private data class Transferencia(val ok: Boolean, val rotuloGuardado: String?)
+
+    private fun prepararIdVisivel(id: String, geracao: Long): Transferencia {
+        if (id.isBlank() || origemMapa != 2 || urlMapa.isBlank()) {
+            return Transferencia(true, null)
+        }
+        val guardado = mapaElementos[id].orEmpty()
+        if (!Logic.urlPermitida(urlMapa) || !dnsPublicoComCache(urlMapa)) {
+            return Transferencia(false, null)
+        }
+        if (!sessaoOk(geracao)) return Transferencia(false, null)
         if (urlAtual != urlMapa) {
             registrar("Transferindo acao do modo 2 para a tela visivel")
             runOnUiThread { webView.loadUrl(urlMapa) }
             esperarCarregar(20_000)
         }
-        if (!sessaoOk(geracao)) return false
-        lerVisivel(Logic.limitarMax(6000), geracao)
-        return sessaoOk(geracao)
+        if (!sessaoOk(geracao)) return Transferencia(false, null)
+        val leitura = lerVisivel(Logic.limitarMax(6000), geracao)
+        if (!leitura.optBoolean("ok")) return Transferencia(false, null)
+        return Transferencia(sessaoOk(geracao), guardado)
     }
 
     /**
      * Clique em duas fases, vinculado ao elemento real:
      * 1) resolve o alvo na pagina visivel (transferindo do modo 2
-     *    antes) e le rotulo/href/tipo reais;
-     * 2) se sensivel, confirma sobre o rotulo real;
-     * 3) clica no mesmo elemento revalidando o rotulo.
-     * Texto casa exato normalizado, nunca substring. Id fora do
-     * mapa nao clica sem leitura fresca; id+texto incoerente recusa.
+     *    antes, conferindo o rotulo guardado) e le TODOS os
+     *    candidatos de rotulo, id/name/class e o destino efetivo
+     *    do form se for submit;
+     * 2) se sensivel (inclui rotulo vazio e genericos), confirma
+     *    sobre o elemento real, mostrando divergencia de formAction;
+     * 3) clica no mesmo elemento revalidando rotulo e destino.
+     * Limite honesto: pagina hostil pode adulterar o que a
+     * confirmacao mostra (o JS le o DOM que ela controla).
      */
-    private fun clicar(pedido: JSONObject, geracao: Long): JSONObject {
+    private fun clicar(
+        pedido: JSONObject,
+        geracao: Long,
+        deadlineMs: Long = System.currentTimeMillis() + 180_000,
+    ): JSONObject {
         val id = pedido.optString("id").take(20)
         val texto = pedido.optString("texto").take(200)
         if (id.isBlank() && texto.isBlank()) {
             return JSONObject().put("ok", false).put("erro", "informe id ou texto do clique")
         }
-        if (!prepararIdVisivel(id, geracao)) return erroSessao()
+        val transferencia = prepararIdVisivel(id, geracao)
+        if (!transferencia.ok) return erroSessao()
         val alvo = avaliarJs(webView, JS_RESOLVER_CLIQUE(id, texto))
         if (!alvo.optBoolean("ok")) {
             return JSONObject().put("ok", false)
                 .put("erro", alvo.optString("erro", "elemento nao encontrado"))
         }
         val rotuloReal = alvo.optString("rotulo").take(120)
+        // ID transferido do modo 2: rotulo real divergiu do
+        // guardado, recusa em vez de clicar em outro elemento.
+        if (transferencia.rotuloGuardado != null &&
+            !Logic.rotulosCompativeisTransferencia(
+                transferencia.rotuloGuardado, rotuloReal,
+            )
+        ) {
+            registrar("Clique recusado: elemento mudou desde a leitura rapida")
+            return JSONObject().put("ok", false)
+                .put("erro", "elemento mudou desde a leitura rapida; releia a pagina")
+        }
         val hrefReal = alvo.optString("href")
         val tipoReal = alvo.optString("tipo")
-        val sensivel = Logic.cliqueSensivel(rotuloReal) ||
+        val candidatos = mutableListOf<String>()
+        alvo.optJSONArray("rotulos")?.let { lista ->
+            for (i in 0 until lista.length()) candidatos.add(lista.optString(i))
+        }
+        if (candidatos.isEmpty()) candidatos.add(rotuloReal)
+        val acaoEfetiva = alvo.optString("form_acao_efetiva")
+        val metodoEfetivo = alvo.optString("form_metodo_efetivo")
+        val acaoForm = alvo.optString("form_acao")
+        val sensivel = candidatos.any { Logic.cliqueSensivel(it) } ||
+            (alvo.optString("identidade").isNotBlank() &&
+                Logic.cliqueSensivel(alvo.optString("identidade"))) ||
             Logic.cliqueSensivel(Logic.destinoParaConfirmacao(hrefReal)) ||
+            Logic.cliqueSensivel(Logic.destinoParaConfirmacao(acaoEfetiva)) ||
             tipoReal == "submit"
         if (sensivel) {
-            val destino = if (hrefReal.isNotBlank()) {
-                "\nDestino: ${Logic.destinoParaConfirmacao(hrefReal)}"
-            } else {
-                ""
+            val destino = when {
+                acaoEfetiva.isNotBlank() -> {
+                    val divergencia = if (acaoForm.isNotBlank() &&
+                        Logic.destinoParaConfirmacao(acaoForm) !=
+                        Logic.destinoParaConfirmacao(acaoEfetiva)
+                    ) {
+                        "\nAtencao: o botao envia para destino diferente " +
+                            "do formulario (${Logic.destinoParaConfirmacao(acaoForm)})."
+                    } else {
+                        ""
+                    }
+                    "\nEnvia o formulario (${metodoEfetivo.uppercase()} " +
+                        "${Logic.destinoParaConfirmacao(acaoEfetiva)}).$divergencia"
+                }
+                hrefReal.isNotBlank() ->
+                    "\nDestino: ${Logic.destinoParaConfirmacao(hrefReal)}"
+                else -> ""
             }
             val aprovado = confirmarNaTela(
-                "O Ginga quer clicar em \"$rotuloReal\" na pagina " +
+                "O Ginga quer clicar em " +
+                    "\"${rotuloReal.ifBlank { "(sem rotulo)" }}\" na pagina " +
                     "\"${tituloAtual.take(120)}\".$destino\n\nClicar?",
-                geracao,
+                geracao, deadlineMs,
             )
             registrar("Clique sensivel " + if (aprovado) "aprovado" else "negado")
             if (!aprovado) {
@@ -2404,7 +2959,8 @@ class MainActivity : Activity() {
         }
         if (!sessaoOk(geracao)) return erroSessao()
         val resultado = avaliarJs(
-            webView, JS_CLICAR_CONFIRMADO(id, texto, rotuloReal)
+            webView,
+            JS_CLICAR_CONFIRMADO(id, texto, rotuloReal, acaoEfetiva, metodoEfetivo),
         )
         registrar("Ginga clicou num elemento da pagina")
         esperarCarregar(8_000)
@@ -2415,10 +2971,15 @@ class MainActivity : Activity() {
 
     /**
      * Digitacao em duas fases: resolve o campo real (visivel, busca
-     * estrita), confirma se for senha/OTP/cartao (sem mostrar o
-     * valor), e digita revalidando o mesmo campo.
+     * estrita, rotulo conferido na transferencia do modo 2),
+     * confirma se for senha/OTP/cartao/codigo/documento (sem
+     * mostrar o valor), e digita revalidando o mesmo campo.
      */
-    private fun digitar(pedido: JSONObject, geracao: Long): JSONObject {
+    private fun digitar(
+        pedido: JSONObject,
+        geracao: Long,
+        deadlineMs: Long = System.currentTimeMillis() + 180_000,
+    ): JSONObject {
         val id = pedido.optString("id").take(20)
         val rotulo = pedido.optString("campo").take(200)
         val valor = pedido.optString("valor")
@@ -2428,7 +2989,8 @@ class MainActivity : Activity() {
         if (valor.length > 10_000) {
             return JSONObject().put("ok", false).put("erro", "valor longo demais")
         }
-        if (!prepararIdVisivel(id, geracao)) return erroSessao()
+        val transferencia = prepararIdVisivel(id, geracao)
+        if (!transferencia.ok) return erroSessao()
         val campo = avaliarJs(webView, JS_RESOLVER_CAMPO(id, rotulo))
         if (!campo.optBoolean("ok")) {
             return JSONObject().put("ok", false)
@@ -2439,12 +3001,28 @@ class MainActivity : Activity() {
         val nomeCampo = campo.optString("nome")
         val rotuloCampo = campo.optString("rotulo").take(80)
             .ifBlank { nomeCampo.take(80) }.ifBlank { tipo }
-        if (Logic.campoSensivel(tipo, autocomplete, nomeCampo)) {
+        if (transferencia.rotuloGuardado != null &&
+            !Logic.rotulosCompativeisTransferencia(
+                transferencia.rotuloGuardado, rotuloCampo,
+            ) &&
+            !Logic.rotulosCompativeisTransferencia(
+                transferencia.rotuloGuardado, nomeCampo,
+            )
+        ) {
+            registrar("Digitacao recusada: campo mudou desde a leitura rapida")
+            return JSONObject().put("ok", false)
+                .put("erro", "campo mudou desde a leitura rapida; releia a pagina")
+        }
+        val dicaCampo = listOf(
+            campo.optString("rotulo"), campo.optString("placeholder"),
+            campo.optString("aria"), campo.optString("label"),
+        ).joinToString(" ")
+        if (Logic.campoSensivel(tipo, autocomplete, nomeCampo, dicaCampo)) {
             val aprovado = confirmarNaTela(
                 "O Ginga quer digitar no campo sensivel \"$rotuloCampo\" " +
                     "(${tipo.ifBlank { "campo" }}) da pagina " +
                     "\"${tituloAtual.take(120)}\".\n\nDigitar?",
-                geracao,
+                geracao, deadlineMs,
             )
             registrar("Digitacao sensivel " + if (aprovado) "aprovada" else "negada")
             if (!aprovado) {
@@ -2459,34 +3037,47 @@ class MainActivity : Activity() {
         // Registro sem o valor digitado: senha nunca entra no log.
         registrar("Ginga digitou num campo da pagina")
         if (pedido.optBoolean("enviar", false) && resultado.optBoolean("ok")) {
-            return enviarFormulario(geracao, idCampo = id, rotuloCampo = rotulo)
-                .put("digitado", true)
+            return enviarFormulario(
+                geracao, idCampo = id, rotuloCampo = rotulo, deadlineMs = deadlineMs,
+            ).put("digitado", true)
         }
         return resultado
     }
 
     /**
-     * Enviar formulario e acao sensivel: resolve o form real
-     * (visivel, ou o do campo digitado), mostra metodo + destino
-     * (host+caminho, sem query), confirma e envia revalidando.
+     * Enviar formulario e acao sensivel: resolve o botao submit que
+     * sera clicado, le formAction/formMethod EFETIVOS dele (podem
+     * divergir do form), confirma sobre eles mostrando a
+     * divergencia, e clica revalidando botao e destino.
      */
     private fun enviarFormulario(
         geracao: Long,
         idCampo: String = "",
         rotuloCampo: String = "",
+        deadlineMs: Long = System.currentTimeMillis() + 180_000,
     ): JSONObject {
         val form = avaliarJs(webView, JS_RESOLVER_FORM(idCampo, rotuloCampo))
         if (!form.optBoolean("ok")) {
             return JSONObject().put("ok", false)
                 .put("erro", form.optString("erro", "nenhum formulario visivel na pagina"))
         }
-        val metodo = form.optString("metodo", "get").uppercase()
-        val destino = Logic.destinoParaConfirmacao(form.optString("acao"))
+        val metodo = form.optString("metodo_efetivo", "get").uppercase()
+        val destino = Logic.destinoParaConfirmacao(form.optString("acao_efetiva"))
+        val metodoForm = form.optString("metodo", "get").uppercase()
+        val destinoForm = Logic.destinoParaConfirmacao(form.optString("acao"))
+        val rotuloBotao = form.optString("botao_rotulo").take(80)
+        val divergencia = if (destino != destinoForm || metodo != metodoForm) {
+            "\nAtencao: o botao envia diferente do formulario " +
+                "($metodoForm $destinoForm)."
+        } else {
+            ""
+        }
         val aprovado = confirmarNaTela(
             "O Ginga quer enviar o formulario da pagina " +
-                "\"${tituloAtual.take(120)}\".\n\n" +
-                "Metodo: $metodo\nDestino: $destino\n\nEnviar?",
-            geracao,
+                "\"${tituloAtual.take(120)}\"." +
+                (if (rotuloBotao.isNotBlank()) "\nBotao: \"$rotuloBotao\"" else "") +
+                "\n\nMetodo: $metodo\nDestino: $destino$divergencia\n\nEnviar?",
+            geracao, deadlineMs,
         )
         registrar("Envio de formulario " + if (aprovado) "aprovado" else "negado")
         if (!aprovado) {
@@ -2495,7 +3086,11 @@ class MainActivity : Activity() {
         if (!sessaoOk(geracao)) return erroSessao()
         val resultado = avaliarJs(
             webView,
-            JS_ENVIAR_CONFIRMADO(idCampo, rotuloCampo, metodo.lowercase(), form.optString("acao")),
+            JS_ENVIAR_CONFIRMADO(
+                idCampo, rotuloCampo,
+                metodo.lowercase(), form.optString("acao_efetiva"),
+                rotuloBotao,
+            ),
         )
         esperarCarregar(12_000)
         resultado.put("url", Logic.urlSemUserinfoFragmento(urlAtual))
@@ -2630,25 +3225,68 @@ class MainActivity : Activity() {
         private const val JS_COMUM = """
               function norm(t){return (t||'').toLowerCase().normalize('NFD')
                 .replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,' ').trim();}
-              function rotulo(el){
-                var cands=[el.innerText,
-                  el.getAttribute ? el.getAttribute('aria-label') : '',
-                  el.title, el.alt];
-                if(el.tagName==='INPUT' &&
-                   ['submit','button','reset','image'].indexOf((el.type||'').toLowerCase())>=0){
-                  cands.push(el.value);
+              function rotulos(el){
+                // TODOS os candidatos, nao so o primeiro: botao com
+                // innerText "Ver" e aria-label "Comprar" e sensivel.
+                // select/option/textarea: so aria-label/title, sem
+                // vazar opcoes nem valor digitado.
+                var tag=el.tagName;
+                var cands;
+                if(tag==='SELECT'||tag==='OPTION'||tag==='TEXTAREA'){
+                  cands=[el.getAttribute ? el.getAttribute('aria-label') : '',
+                    el.title];
+                } else {
+                  cands=[el.innerText,
+                    el.getAttribute ? el.getAttribute('aria-label') : '',
+                    el.title, el.alt];
+                  if(tag==='INPUT' &&
+                     ['submit','button','reset','image'].indexOf((el.type||'').toLowerCase())>=0){
+                    cands.push(el.value);
+                  }
                 }
+                var saida=[];
                 for(var i=0;i<cands.length;i++){
-                  var v=(cands[i]||'').replace(/\s+/g,' ').trim();
-                  if(v) return v.slice(0,120);
+                  var v=(cands[i]||'').replace(/\s+/g,' ').trim().slice(0,120);
+                  if(v && saida.indexOf(v)<0) saida.push(v);
                 }
-                return '';
+                return saida;
+              }
+              function rotulo(el){
+                var lista=rotulos(el);
+                return lista.length ? lista[0] : '';
               }
               function visivel(el){
                 var e=window.getComputedStyle(el);
                 if(e.display==='none'||e.visibility==='hidden') return false;
+                if(el.closest && el.closest('[aria-hidden="true"],[hidden],template')){
+                  return false;
+                }
                 var r=el.getBoundingClientRect();
                 return r.width>0 && r.height>0;
+              }
+              function destinoEfetivo(botao, form){
+                // formAction/formMethod do botao vencem os do form.
+                var acaoAttr=botao && botao.getAttribute
+                  ? botao.getAttribute('formaction') : null;
+                var metodoAttr=botao && botao.getAttribute
+                  ? botao.getAttribute('formmethod') : null;
+                var acao=form.action||location.href;
+                if(acaoAttr){
+                  try { acao=new URL(acaoAttr, location.href).href; }
+                  catch(e) { acao=acaoAttr; }
+                }
+                return {
+                  acao: acao.slice(0,2048),
+                  metodo: (metodoAttr||form.method||'get').toLowerCase()
+                };
+              }
+              function botaoSubmit(form){
+                var botoes=form.querySelectorAll(
+                  'button[type=submit],input[type=submit],button:not([type])');
+                for(var i=0;i<botoes.length;i++){
+                  if(visivel(botoes[i])) return botoes[i];
+                }
+                return null;
               }
               function hrefOk(el){
                 var h=el.href||'';
@@ -2731,8 +3369,7 @@ class MainActivity : Activity() {
                 var primeiroVisivel=null;
                 for(var i=0;i<forms.length && i<200;i++){
                   var f=forms[i];
-                  var botao=f.querySelector('button[type=submit],input[type=submit]');
-                  if(botao && visivel(botao)) return {form:f};
+                  if(botaoSubmit(f)) return {form:f};
                   if(!primeiroVisivel && visivel(f)) primeiroVisivel=f;
                 }
                 if(primeiroVisivel) return {form:primeiroVisivel};
@@ -2745,19 +3382,48 @@ class MainActivity : Activity() {
               $JS_COMUM
               var r=resolverClique(${JSONObject.quote(id)}, ${JSONObject.quote(texto)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
-              return JSON.stringify({ok:true, rotulo:rotulo(r.el),
-                href:hrefOk(r.el), tipo:(r.el.type||'').toLowerCase(),
-                tag:r.el.tagName.toLowerCase()});
+              var el=r.el;
+              var saida={ok:true, rotulo:rotulo(el), rotulos:rotulos(el),
+                href:hrefOk(el), tipo:(el.type||'').toLowerCase(),
+                tag:el.tagName.toLowerCase(),
+                identidade:(((el.id||'')+' '+(el.name||'')+' '+
+                  (typeof el.className==='string'?el.className:''))
+                  .replace(/\s+/g,' ').trim()).slice(0,200)};
+              // Submit: destino efetivo do botao, nao so o do form.
+              if(el.form && ((el.type||'').toLowerCase()==='submit' ||
+                 (el.tagName==='BUTTON' && !(el.type||'')))){
+                var efetivo=destinoEfetivo(el, el.form);
+                saida.form_acao_efetiva=efetivo.acao;
+                saida.form_metodo_efetivo=efetivo.metodo;
+                saida.form_acao=(el.form.action||location.href).slice(0,2048);
+                saida.form_metodo=(el.form.method||'get').toLowerCase();
+              }
+              return JSON.stringify(saida);
             })()
         """.trimIndent()
 
-        fun JS_CLICAR_CONFIRMADO(id: String, texto: String, rotuloEsperado: String): String = """
+        fun JS_CLICAR_CONFIRMADO(
+            id: String,
+            texto: String,
+            rotuloEsperado: String,
+            acaoEsperada: String = "",
+            metodoEsperado: String = "",
+        ): String = """
             (function(){
               $JS_COMUM
               var r=resolverClique(${JSONObject.quote(id)}, ${JSONObject.quote(texto)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
               if(norm(rotulo(r.el))!==norm(${JSONObject.quote(rotuloEsperado)})){
                 return JSON.stringify({ok:false,erro:'elemento mudou desde a confirmacao; releia a pagina'});
+              }
+              // Submit revalidado: destino efetivo nao pode ter
+              // mudado entre a confirmacao e o clique.
+              if(${JSONObject.quote(acaoEsperada)} && r.el.form){
+                var efetivo=destinoEfetivo(r.el, r.el.form);
+                if(efetivo.acao!==${JSONObject.quote(acaoEsperada)} ||
+                   efetivo.metodo!==${JSONObject.quote(metodoEsperado)}){
+                  return JSON.stringify({ok:false,erro:'destino do envio mudou desde a confirmacao'});
+                }
               }
               r.el.scrollIntoView({block:'center'});
               r.el.click();
@@ -2771,12 +3437,25 @@ class MainActivity : Activity() {
               var r=resolverCampo(${JSONObject.quote(id)}, ${JSONObject.quote(texto)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
               var el=r.el;
+              var rotuloLabel='';
+              if(el.id){
+                var lab=document.querySelector(
+                  'label[for="'+CSS.escape(el.id)+'"]');
+                if(lab) rotuloLabel=(lab.innerText||'').replace(/\s+/g,' ').trim();
+              }
+              if(!rotuloLabel && el.closest){
+                var lab2=el.closest('label');
+                if(lab2) rotuloLabel=(lab2.innerText||'').replace(/\s+/g,' ').trim();
+              }
               return JSON.stringify({ok:true,
                 tipo:(el.type||el.tagName).toLowerCase(),
                 autocomplete:(el.getAttribute('autocomplete')||'').slice(0,60),
                 nome:((el.name||'')+' '+(el.id||'')).trim().slice(0,80),
-                rotulo:((el.getAttribute('aria-label')||el.placeholder||'')
-                  .replace(/\s+/g,' ').trim()).slice(0,80)});
+                placeholder:(el.placeholder||'').slice(0,80),
+                aria:(el.getAttribute('aria-label')||'').slice(0,80),
+                label:rotuloLabel.slice(0,80),
+                rotulo:((el.getAttribute('aria-label')||el.placeholder||
+                  rotuloLabel||'').replace(/\s+/g,' ').trim()).slice(0,80)});
             })()
         """.trimIndent()
 
@@ -2812,9 +3491,14 @@ class MainActivity : Activity() {
               $JS_COMUM
               var r=resolverForm(${JSONObject.quote(idCampo)}, ${JSONObject.quote(textoCampo)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
+              var botao=botaoSubmit(r.form);
+              var efetivo=destinoEfetivo(botao, r.form);
               return JSON.stringify({ok:true,
                 metodo:(r.form.method||'get').toLowerCase(),
-                acao:(r.form.action||location.href).slice(0,2048)});
+                acao:(r.form.action||location.href).slice(0,2048),
+                metodo_efetivo:efetivo.metodo,
+                acao_efetiva:efetivo.acao,
+                botao_rotulo:botao ? rotulo(botao).slice(0,80) : ''});
             })()
         """.trimIndent()
 
@@ -2823,22 +3507,26 @@ class MainActivity : Activity() {
             textoCampo: String,
             metodoEsperado: String,
             acaoEsperada: String,
+            rotuloBotaoEsperado: String = "",
         ): String = """
             (function(){
               $JS_COMUM
               var r=resolverForm(${JSONObject.quote(idCampo)}, ${JSONObject.quote(textoCampo)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
               var form=r.form;
-              if((form.method||'get').toLowerCase()!==${JSONObject.quote(metodoEsperado)} ||
-                 (form.action||location.href)!==${JSONObject.quote(acaoEsperada)}){
+              var botao=botaoSubmit(form);
+              var efetivo=destinoEfetivo(botao, form);
+              // Revalida o botao que sera clicado e o destino
+              // efetivo confirmado; divergiu, nao envia.
+              if(efetivo.metodo!==${JSONObject.quote(metodoEsperado)} ||
+                 efetivo.acao!==${JSONObject.quote(acaoEsperada)} ||
+                 (botao ? rotulo(botao).slice(0,80) : '')!==
+                   ${JSONObject.quote(rotuloBotaoEsperado)}){
                 return JSON.stringify({ok:false,erro:'formulario mudou desde a confirmacao'});
               }
-              var botoes=form.querySelectorAll('button[type=submit],input[type=submit]');
-              for(var i=0;i<botoes.length;i++){
-                if(visivel(botoes[i])){
-                  botoes[i].click();
-                  return JSON.stringify({ok:true,via:'botao'});
-                }
+              if(botao){
+                botao.click();
+                return JSON.stringify({ok:true,via:'botao'});
               }
               if(form.requestSubmit) form.requestSubmit(); else form.submit();
               return JSON.stringify({ok:true,via:'form'});

@@ -1,14 +1,21 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.2.4** (icone: G orbital com ponto luminoso alinhado
-exatamente na ponta superior do anel; ver docs/AUDITORIA.md).
+do Sandro. Versao **0.2.5** (auditoria nova de 28/12/2026 aplicada:
+servidor recusa conexao do proprio aparelho, DNS validado antes de
+carregar nos modos 2/3, confirmacao sobre o destino efetivo do
+submit, HTML hostil com prazo de verdade; ver docs/AUDITORIA.md).
 
 ## O que ele e
 
 - Navegador de uma aba, utilizavel normalmente: barra de endereco com
-  busca, voltar, avancar, recarregar, compartilhar. Pode ser o
-  navegador padrao do Android (abre links http/https de outros apps).
+  busca no **DuckDuckGo** (o que nao parece dominio vira busca la),
+  voltar, avancar, recarregar, compartilhar. Pode ser o navegador
+  padrao do Android (abre links http/https de outros apps; texto
+  compartilhado so abre se tiver link http/https dentro).
+- **Safe Browsing** do WebView ligado; erro de certificado cancela a
+  pagina, nunca e ignorado. `alert` da pagina mostra aviso curto;
+  `confirm`/`prompt` da pagina sao negados sem dialogo.
 - WebView do sistema, interface programatica com visual proprio
   (claro/escuro seguindo o sistema, icones vetoriais), sem
   AndroidX/Compose, sem telemetria, sem servico permanente em segundo
@@ -104,17 +111,29 @@ multiplas, sincronizacao, extensoes e upload de arquivo.
   **fd7a:115c:a1e0::/48**), conferida no endereco remoto e no local,
   com o cabecalho `X-Ginga-Controle`. Nao ha token: a fronteira e
   sessao aberta por voce + faixa de rede + cabecalho + confirmacoes
-  + registro.
+  + registro. Conexao que nasce no proprio aparelho (app local ou
+  pagina aberta no celular conectando no `100.x` dele mesmo) e
+  recusada, e das 4 vagas simultaneas no maximo 2 sao por IP.
 - Acoes sensiveis pedem confirmacao na tela antes de executar, sobre
-  o elemento real resolvido na pagina (rotulo/href/tipo de verdade,
-  revalidados no clique): enviar formulario (mostra metodo e
-  destino), clicar em comprar/pagar/confirmar/buy/pay e semelhantes
-  em portugues e ingles, digitar em campo de senha/codigo/cartao,
-  baixar arquivo (mostra a origem). Camera/microfone/localizacao de
-  site sao negados direto, com registro: sem a permissao Android
-  correspondente, conceder nao funcionaria (decisao pendente abaixo).
-  Leitura e navegacao comum nao pedem. Sem resposta em 60 s, a
-  resposta e nao e o dialogo sai da tela.
+  o elemento real resolvido na pagina (todos os rotulos —
+  texto/aria-label/title/alt/value de botao —, id/name/class e
+  destino de verdade, revalidados no clique): enviar formulario
+  (mostra metodo e destino **efetivos do botao**, com aviso se o
+  `formAction` divergir do formulario), clicar em
+  comprar/pagar/confirmar/buy/pay e semelhantes em portugues e
+  ingles — incluindo rotulo vazio e genericos como
+  continuar/OK/sim/prosseguir —, digitar em campo de
+  senha/codigo/cartao/documento (rotulo, placeholder e aria-label
+  contam), baixar arquivo (mostra a origem; DNS conferido antes).
+  Voltar durante a confirmacao e "Nao". Camera/microfone/
+  localizacao de site sao negados direto, com registro: sem a
+  permissao Android correspondente, conceder nao funcionaria
+  (decisao pendente abaixo). Leitura e navegacao comum nao pedem.
+  Sem resposta em 60 s, a resposta e nao e o dialogo sai da tela.
+  Limite honesto: pagina hostil controla o DOM que a confirmacao le,
+  entao pode tentar adulterar o que ela mostra; a confirmacao e uma
+  barreira forte contra clique acidental/automatico, nao prova
+  absoluta do que a pagina fara.
 - Encerrar ou vencer a sessao cancela dialogo pendente e invalida
   comando/lote em andamento: nada continua numa sessao nova.
 - Leitura (`ler`, `ler_rapido`, seletor) nunca devolve valor de
@@ -150,7 +169,11 @@ multiplas, sincronizacao, extensoes e upload de arquivo.
 
 Se o modo mais leve falhar (ex.: conteudo que nasce via JavaScript),
 o comando sobe automaticamente para o proximo. Bloqueio de seguranca
-(rede interna) nunca escala.
+(rede interna, downgrade https para http, esquema estranho) nunca
+escala — inclusive quando o bloqueio acontece num redirect do modo 1.
+Nos modos 2/3, navegacao de frame principal (link, redirect de
+documento) com host fora do cache DNS aprovado e segurada, o DNS e
+validado fora da tela e so carrega se resolver para IP publico.
 
 ## Protocolo de controle
 
@@ -174,16 +197,12 @@ testes do Rust, nucleo compilado para arm64 com cargo-ndk, testes
 unitarios e lint do app, `assembleDebug`, publicacao na release
 `latest` com `SHA256SUMS.txt`. O APK **nao e depuravel** nos dois
 tipos de build (`isDebuggable = false` em debug e release; release
-tambem sai com a chave fixa). **Estado em 27/12/2026:** o
-repositorio virou publico por decisao do Sandro. Os CI #4/#5
-falharam no job Android: o log do #5 mostrou testes e
-`assembleDebug` passando e o lint derrubando com 1 erro
-(`GestureBackNavigation`: no Android 16/API 36 o `onBackPressed`
-nao e mais chamado). A 0.2.2 migra o voltar para o
-`OnBackInvokedCallback` nativo (API 33+, registrado so enquanto ha
-historico no WebView; API 26-32 segue no caminho antigo) e o APK
-local e compilado e assinado com a mesma chave (aapt2 + kotlinc +
-d8 + zipalign + apksigner).
+tambem sai com a chave fixa). **Estado em 28/12/2026:** CI verde
+(0.2.4 publicada na release `latest`); a 0.2.5 e a rodada da
+auditoria nova de 28/12/2026, aplicada localmente e provada com
+testes Rust/Kotlin e compilacao contra a API 36 (detalhes e limites
+em docs/AUDITORIA.md). O repositorio e publico por decisao do
+Sandro.
 
 Assinatura: chave debug **fixa** do projeto
 (`app/keystore/debug.keystore.b64`, alias `androiddebugkey`), para
@@ -215,11 +234,24 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
   nao passa pela interceptacao de requisicoes HTTP/HTTPS: a
   barreira cobre alvo interno conhecido, nao um DNS hostil dedicado
   nem socket aberto pela pagina.
+- Redirect de **subrecurso** (imagem, fetch, script) nao e
+  interceptavel pela API do WebView: o pedido inicial e conferido
+  (host + DNS), o salto seguinte nao. Para o servidor de controle,
+  a barreira complementar e ele recusar conexao do proprio aparelho.
 - Download: o cookie so vai em https, mas se o DownloadManager
-  seguir redirect https -> http, nao ha como interceptar esse salto.
+  seguir redirect https -> http (ou para outro destino), nao ha
+  como interceptar esse salto; a confirmacao avisa isso.
 - A limpeza de leitura/scraping usa regex sobre HTML com teto de
-  2 MB e prazo pratico; pagina hostil pode sair incompleta, nunca
-  travar a ferramenta. HTML salvo nao inclui shadow DOM.
+  2 MB e prazo de verdade no motor de regex; pagina hostil pode sair
+  incompleta, nunca travar a ferramenta. Conteudo oculto
+  (`hidden`, `aria-hidden`, `display:none` inline, `template`) fica
+  fora da extracao; oculto por **classe externa** (CSS da pagina)
+  nao da para saber sem renderizar e pode entrar. HTML salvo nao
+  inclui shadow DOM.
+- HTTP por modo, como esta: modo 1 (Rust/reserva) aceita http
+  publico e barra downgrade https -> http em redirect; modos 2/3
+  (WebView) tem `usesCleartextTraffic=false` no manifesto, entao
+  http puro tende a falhar na pratica, mesmo com host publico.
 - O modo leitura e heuristico: pagina muito interativa ou conteudo
   que so nasce com rolagem/clique pode sair incompleto; o PDF comum e
   o HTML salvo sao as saidas.
@@ -235,9 +267,9 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
 - Chave de assinatura de producao/loja e rotacao da chave atual
   (publica desde que o repositorio abriu; ver "Build").
 - Seguir links do mesmo site em lote no scraping manual.
-- HTTP puro: hoje permitido para site publico (o Android bloqueia
-  cleartext por padrao no manifesto, entao na pratica http pode
-  falhar); decidir se libera ou bloqueia de vez.
+- HTTP puro: continua como esta por modo (modo 1 aceita http
+  publico sem downgrade; WebView com cleartext bloqueado no
+  manifesto, entao http pode falhar na pratica).
 - Camera/microfone/localizacao para sites: hoje negados direto,
   sem permissao Android no manifesto; conceder exigiria pedir as
   permissoes do Android e decidir site a site.

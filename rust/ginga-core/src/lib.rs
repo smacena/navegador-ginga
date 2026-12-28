@@ -17,6 +17,13 @@ pub const MAX_TEXT_PADRAO: usize = 6_000;
 pub const MAX_LINKS: usize = 60;
 /// Teto de bytes baixados no modo 1 (protege memoria e dados moveis).
 pub const MAX_BYTES: usize = 2_000_000;
+/// Tetos de complexidade do HTML: pagina hostil com dezenas de
+/// milhares de nos aninhados nao vira CPU/memoria sem limite no
+/// parser nem nos seletores. Passou, erro claro (e o modo 2 tenta).
+pub const MAX_NOS_HTML: usize = 60_000;
+pub const MAX_PROFUNDIDADE_HTML: usize = 512;
+/// Prazo pratico da extracao depois do parse (seletores/texto).
+pub const PRAZO_EXTRACAO: Duration = Duration::from_secs(3);
 
 /// A faixa 100.64.0.0/10 e a faixa CGNAT que o Tailscale usa para os
 /// enderecos da tailnet. So conexoes dessa faixa podem comandar o app.
@@ -108,10 +115,116 @@ pub fn resolver_url(base: &str, href: &str) -> Option<String> {
     limpar_url(resolvida.as_str())
 }
 
+/// Estimativa barata de complexidade antes do parse: conta tags e
+/// profundidade de aninhamento numa varredura linear do HTML cru.
+/// O parser (html5ever) nao tem prazo interruptivel; o teto aqui e
+/// o que impede a entrada hostil de chegar nele.
+pub fn complexidade_excessiva(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let mut tags = 0usize;
+    let mut profundidade = 0usize;
+    let mut i = 0usize;
+    const VAZIAS: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr",
+    ];
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let Some(fim) = bytes[i..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let trecho = &html[i + 1..i + fim];
+        i += fim + 1;
+        let trecho = trecho.trim_start();
+        if trecho.starts_with('!') || trecho.starts_with('?') {
+            continue;
+        }
+        let fechamento = trecho.starts_with('/');
+        let nome: String = trecho
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if nome.is_empty() {
+            continue;
+        }
+        tags += 1;
+        if tags > MAX_NOS_HTML {
+            return true;
+        }
+        if fechamento {
+            profundidade = profundidade.saturating_sub(1);
+        } else if !trecho.ends_with('/') && !VAZIAS.contains(&nome.as_str()) {
+            profundidade += 1;
+            if profundidade > MAX_PROFUNDIDADE_HTML {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Elemento oculto nao entra na extracao: [hidden], aria-hidden,
+/// display:none/visibility:hidden inline, template, ou ancestral
+/// assim. Limite: oculto por classe externa nao da para saber sem
+/// renderizar.
+fn elemento_oculto(el: &scraper::ElementRef) -> bool {
+    fn oculto(valor: &scraper::node::Element) -> bool {
+        if valor.attr("hidden").is_some() {
+            return true;
+        }
+        if valor
+            .attr("aria-hidden")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Some(estilo) = valor.attr("style") {
+            let compacto: String = estilo
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if compacto.contains("display:none")
+                || compacto.contains("visibility:hidden")
+            {
+                return true;
+            }
+        }
+        false
+    }
+    if oculto(el.value()) {
+        return true;
+    }
+    el.ancestors().any(|no| match no.value() {
+        scraper::Node::Element(elemento) => {
+            elemento.name() == "template" || oculto(elemento)
+        }
+        _ => false,
+    })
+}
+
 /// Extrai titulo, texto visivel e links de um HTML ja baixado.
 /// Devolve JSON compacto: {ok, modo, titulo, texto, links:[{t,u}]}.
+/// HTML complexo demais devolve erro claro (erro_tipo "limite"),
+/// nunca trava: o chamador sobe para o modo 2.
 pub fn extrair_html(html: &str, url_base: &str, max_chars: usize) -> Value {
+    if complexidade_excessiva(html) {
+        return json!({"ok": false, "modo": 1, "erro_tipo": "limite",
+                      "erro": "pagina complexa demais para o modo 1; subir para o modo 2"});
+    }
+    let inicio = std::time::Instant::now();
     let documento = Html::parse_document(html);
+    // Teto de nos de verdade, antes dos seletores.
+    if documento.tree.nodes().count() > MAX_NOS_HTML {
+        return json!({"ok": false, "modo": 1, "erro_tipo": "limite",
+                      "erro": "pagina complexa demais para o modo 1; subir para o modo 2"});
+    }
 
     let titulo = Selector::parse("title")
         .ok()
@@ -125,9 +238,17 @@ pub fn extrair_html(html: &str, url_base: &str, max_chars: usize) -> Value {
     let seletor_blocos =
         Selector::parse("main p, main li, main h1, main h2, main h3, article p, article li, article h1, article h2, article h3")
             .expect("seletor fixo valido");
+    let mut varridos = 0usize;
     for el in documento.select(&seletor_blocos) {
-        if texto_bruto.len() > max_chars * 4 + 4_000 {
+        varridos += 1;
+        if varridos > 5_000
+            || texto_bruto.len() > max_chars * 4 + 4_000
+            || inicio.elapsed() > PRAZO_EXTRACAO
+        {
             break;
+        }
+        if elemento_oculto(&el) {
+            continue;
         }
         let trecho = el.text().collect::<String>();
         if trecho.trim().len() > 1 {
@@ -139,11 +260,19 @@ pub fn extrair_html(html: &str, url_base: &str, max_chars: usize) -> Value {
         texto_bruto.clear();
         let seletor_tudo = Selector::parse("body p, body li, body h1, body h2, body h3, body td")
             .expect("seletor fixo valido");
+        varridos = 0;
         for el in documento.select(&seletor_tudo) {
             // Mesmo teto do ramo principal: pagina hostil com
             // milhoes de blocos nao enche a memoria.
-            if texto_bruto.len() > max_chars * 4 + 4_000 {
+            varridos += 1;
+            if varridos > 5_000
+                || texto_bruto.len() > max_chars * 4 + 4_000
+                || inicio.elapsed() > PRAZO_EXTRACAO
+            {
                 break;
+            }
+            if elemento_oculto(&el) {
+                continue;
             }
             let trecho = el.text().collect::<String>();
             if trecho.trim().len() > 1 {
@@ -162,8 +291,15 @@ pub fn extrair_html(html: &str, url_base: &str, max_chars: usize) -> Value {
         for el in documento.select(&sel) {
             // Teto de varredura e de vistos, nao so de devolvidos.
             varridos += 1;
-            if links.len() >= MAX_LINKS || varridos > 2_000 || vistos.len() > 2_000 {
+            if links.len() >= MAX_LINKS
+                || varridos > 2_000
+                || vistos.len() > 2_000
+                || inicio.elapsed() > PRAZO_EXTRACAO
+            {
                 break;
+            }
+            if elemento_oculto(&el) {
+                continue;
             }
             let href = match el.value().attr("href") {
                 Some(h) => h,
@@ -211,6 +347,10 @@ pub fn ip_privado_ou_local(ip: &std::net::IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_documentation()
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
+                // 192.0.0.0/24 (IETF) e 192.0.2.0/24 (TEST-NET-1,
+                // ja coberto por is_documentation); paridade Kotlin.
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 198 && (18..=19).contains(&o[1]))
                 || o[0] >= 240
         }
@@ -229,8 +369,12 @@ pub fn ip_privado_ou_local(ip: &std::net::IpAddr) -> bool {
                 );
                 return ip_privado_ou_local(&std::net::IpAddr::V4(v4));
             }
-            // NAT64 64:ff9b::/96 e 64:ff9b:1::/48 com IPv4 privado
-            if seg[0] == 0x0064 && seg[1] == 0xff9b && (seg[2] == 0 || seg[2] == 1) {
+            // NAT64 local-use 64:ff9b:1::/48: inteiro fora.
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 1 {
+                return true;
+            }
+            // NAT64 bem-conhecido 64:ff9b::/96 com IPv4 privado
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 {
                 let v4 = std::net::Ipv4Addr::new(
                     (seg[6] >> 8) as u8,
                     (seg[6] & 0xff) as u8,
@@ -257,6 +401,9 @@ pub fn ip_privado_ou_local(ip: &std::net::IpAddr) -> bool {
                 || (seg[0] & 0xffc0) == 0xfec0 // site-local obsoleto
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentacao
                 || (seg[0] == 0x2001 && seg[1] == 0x0002) // benchmarking
+                || (seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo 2001::/32
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // ORCHIDv2
+                || seg[0] == 0x5f00 // SRv6 SIDs 5f00::/16
                 || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
                 || (seg[0] == 0xfd7a && seg[1] == 0x115c) // faixa IPv6 do Tailscale
         }
@@ -293,6 +440,16 @@ pub fn url_publica_permitida(url: &str) -> Result<(), String> {
         return Ok(());
     }
     let porta = parsed.port_or_known_default().unwrap_or(443);
+    // Cache curto por host: redirect em cadeia nao resolve o mesmo
+    // host varias vezes. (Dedup entre threads fica no Kotlin; aqui
+    // a cadeia de redirects e sequencial.)
+    if let Some(publico) = cache_dns_consultar(&host) {
+        return if publico {
+            Ok(())
+        } else {
+            Err("host resolve para IP privado/local".into())
+        };
+    }
     // to_socket_addrs nao tem timeout: thread com teto de espera.
     let (tx, rx) = std::sync::mpsc::channel();
     let host_dns = host.clone();
@@ -306,13 +463,71 @@ pub fn url_publica_permitida(url: &str) -> Result<(), String> {
             if enderecos.is_empty() {
                 return Err("host nao resolveu".into());
             }
-            if enderecos.iter().any(|e| ip_privado_ou_local(&e.ip())) {
+            let publico = !enderecos.iter().any(|e| ip_privado_ou_local(&e.ip()));
+            cache_dns_guardar(&host, publico);
+            if !publico {
                 return Err("host resolve para IP privado/local".into());
             }
             Ok(())
         }
         _ => Err("host nao resolveu".into()),
     }
+}
+
+fn cache_dns() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (std::time::Instant, bool)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cache_dns_consultar(host: &str) -> Option<bool> {
+    let cache = cache_dns().lock().ok()?;
+    let (quando, publico) = cache.get(host)?;
+    if quando.elapsed() < Duration::from_secs(60) {
+        Some(*publico)
+    } else {
+        None
+    }
+}
+
+fn cache_dns_guardar(host: &str, publico: bool) {
+    if let Ok(mut cache) = cache_dns().lock() {
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(host.to_string(), (std::time::Instant::now(), publico));
+    }
+}
+
+/// Decisao sobre um redirect do modo 1. Bloqueio de seguranca
+/// (downgrade, IP privado, esquema) devolve erro_tipo "bloqueio"
+/// para o chamador NAO escalar para o modo 2.
+#[derive(Debug, PartialEq)]
+pub enum DecisaoRedirect {
+    Seguir,
+    Bloqueio(&'static str),
+    Demais,
+}
+
+pub fn decisao_redirect(
+    esquema_anterior: Option<&str>,
+    url_destino: &str,
+    saltos_anteriores: usize,
+) -> DecisaoRedirect {
+    if saltos_anteriores >= 5 {
+        return DecisaoRedirect::Demais;
+    }
+    let esquema_destino = url_destino.split(':').next().unwrap_or("");
+    if esquema_anterior == Some("https") && esquema_destino == "http" {
+        return DecisaoRedirect::Bloqueio("redirect rebaixa https para http");
+    }
+    if url_publica_permitida(url_destino).is_err() {
+        return DecisaoRedirect::Bloqueio("redirect para alvo nao permitido");
+    }
+    DecisaoRedirect::Seguir
 }
 
 /// Modo 1 completo: baixa a URL (HTTPS com rustls, sem cookies — o
@@ -322,28 +537,32 @@ pub fn buscar_e_extrair(url: &str, max_chars: usize) -> Value {
         return json!({"ok": false, "modo": 1, "erro_tipo": "bloqueio",
                       "erro": format!("bloqueado: {motivo}")});
     }
+    // A politica de redirect marca se a recusa foi bloqueio de
+    // seguranca: o erro final carrega erro_tipo "bloqueio" e o
+    // chamador nao escala para o modo 2.
+    let bloqueio_redirect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marca_bloqueio = bloqueio_redirect.clone();
     let cliente = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::custom(|tentativa| {
-            // Downgrade https -> http nao e seguido.
-            let rebaixou = tentativa
+        .redirect(reqwest::redirect::Policy::custom(move |tentativa| {
+            let anterior = tentativa
                 .previous()
                 .last()
-                .map(|anterior| {
-                    anterior.scheme() == "https" && tentativa.url().scheme() == "http"
-                })
-                .unwrap_or(false);
-            if tentativa.previous().len() >= 5 {
-                tentativa.error("redirects demais")
-            } else if rebaixou {
-                tentativa.error("redirect rebaixa https para http")
-            } else if url_publica_permitida(tentativa.url().as_str()).is_err() {
-                tentativa.error("redirect para alvo nao permitido")
-            } else {
-                tentativa.follow()
+                .map(|u| u.scheme().to_string());
+            match decisao_redirect(
+                anterior.as_deref(),
+                tentativa.url().as_str(),
+                tentativa.previous().len(),
+            ) {
+                DecisaoRedirect::Seguir => tentativa.follow(),
+                DecisaoRedirect::Bloqueio(motivo) => {
+                    marca_bloqueio.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tentativa.error(motivo)
+                }
+                DecisaoRedirect::Demais => tentativa.error("redirects demais"),
             }
         }))
-        .user_agent("Mozilla/5.0 (Linux; Android 14; SM-S908E) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36 NavegadorGinga/0.2.1")
+        .user_agent("Mozilla/5.0 (Linux; Android 14; SM-S908E) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36 NavegadorGinga/0.2.5")
         .build()
     {
         Ok(c) => c,
@@ -353,8 +572,15 @@ pub fn buscar_e_extrair(url: &str, max_chars: usize) -> Value {
     let url_limpa = limpar_url(url).unwrap_or_else(|| url.to_string());
     let resposta = match cliente.get(&url_limpa).send() {
         Ok(r) => r,
-        // Generico: o erro do reqwest carrega a URL inteira.
-        Err(_) => return json!({"ok": false, "modo": 1, "erro": "falha de rede no modo 1"}),
+        Err(_) => {
+            // Generico: o erro do reqwest carrega a URL inteira.
+            // Bloqueio de redirect nao escala para o modo 2.
+            if bloqueio_redirect.load(std::sync::atomic::Ordering::SeqCst) {
+                return json!({"ok": false, "modo": 1, "erro_tipo": "bloqueio",
+                              "erro": "bloqueado: redirect para alvo nao permitido"});
+            }
+            return json!({"ok": false, "modo": 1, "erro": "falha de rede no modo 1"});
+        }
     };
     let status = resposta.status().as_u16();
     let url_final = limpar_url(resposta.url().as_str()).unwrap_or_default();
@@ -383,7 +609,7 @@ pub fn buscar_e_extrair(url: &str, max_chars: usize) -> Value {
     resultado["status"] = json!(status);
     // Texto vazio ou quase: provavelmente nasce via JavaScript.
     let texto_len = resultado["texto"].as_str().map(|t| t.len()).unwrap_or(0);
-    if texto_len < 120 {
+    if texto_len < 120 && resultado["erro_tipo"].as_str() != Some("limite") {
         resultado["ok"] = json!(false);
         resultado["erro"] = json!("pouco texto sem JavaScript; subir para o modo 2");
     }
@@ -413,24 +639,26 @@ mod jni_bridge {
     use jni::JNIEnv;
 
     /// Java_br_dev_navegadorginga_Core_nativeExtrair
+    /// get_string/new_string tambem dentro do catch_unwind: panic
+    /// em qualquer ponto da ponte nao atravessa o JNI.
     #[no_mangle]
     pub extern "system" fn Java_br_dev_navegadorginga_Core_nativeExtrair(
         mut env: JNIEnv,
         _classe: JClass,
         entrada: JString,
     ) -> jstring {
-        let pedido: String = env
-            .get_string(&entrada)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        let resposta = std::panic::catch_unwind(|| super::extrair_json(&pedido))
-            .unwrap_or_else(|_| {
-                "{\"ok\":false,\"modo\":1,\"erro\":\"falha interna do nucleo\"}".to_string()
-            });
-        match env.new_string(resposta) {
-            Ok(s) => s.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        }
+        let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let pedido: String = env
+                .get_string(&entrada)
+                .map(|s| s.into())
+                .unwrap_or_default();
+            let resposta = super::extrair_json(&pedido);
+            match env.new_string(resposta) {
+                Ok(s) => s.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            }
+        }));
+        resultado.unwrap_or(std::ptr::null_mut())
     }
 
     /// Java_br_dev_navegadorginga_Core_nativeIpTailscale
@@ -440,9 +668,12 @@ mod jni_bridge {
         _classe: JClass,
         ip: JString,
     ) -> bool {
-        let ip: String = env.get_string(&ip).map(|s| s.into()).unwrap_or_default();
         // Panic nao atravessa JNI: fora da faixa em caso de falha.
-        std::panic::catch_unwind(|| super::ip_na_faixa_tailscale(&ip)).unwrap_or(false)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ip: String = env.get_string(&ip).map(|s| s.into()).unwrap_or_default();
+            super::ip_na_faixa_tailscale(&ip)
+        }))
+        .unwrap_or(false)
     }
 }
 
@@ -617,5 +848,90 @@ mod tests {
     fn extrair_json_recusa_url_invalida_sem_rede() {
         let r: Value = serde_json::from_str(&extrair_json(r#"{"url":"ftp://x"}"#)).unwrap();
         assert_eq!(r["ok"], false);
+    }
+    #[test]
+    fn redirect_bloqueado_e_bloqueio_nao_escala() {
+        // Downgrade, IP privado e esquema estranho: bloqueio.
+        assert!(matches!(
+            decisao_redirect(Some("https"), "http://8.8.8.8/", 1),
+            DecisaoRedirect::Bloqueio(_)
+        ));
+        assert!(matches!(
+            decisao_redirect(Some("https"), "https://192.168.0.1/", 1),
+            DecisaoRedirect::Bloqueio(_)
+        ));
+        assert!(matches!(
+            decisao_redirect(Some("https"), "file:///etc/passwd", 1),
+            DecisaoRedirect::Bloqueio(_)
+        ));
+        assert_eq!(
+            decisao_redirect(Some("https"), "https://8.8.8.8/", 1),
+            DecisaoRedirect::Seguir
+        );
+        assert_eq!(
+            decisao_redirect(Some("https"), "https://8.8.8.8/", 5),
+            DecisaoRedirect::Demais
+        );
+    }
+
+    #[test]
+    fn faixas_ip_paridade_e_especiais() {
+        for url in [
+            "http://192.0.0.1/",
+            "http://192.0.2.1/",
+            "http://192.88.99.1/",
+            "http://[64:ff9b:1::808:808]/", // NAT64 local-use, IPv4 publico
+            "http://[2001::1]/",            // Teredo
+            "http://[2001:20::1]/",         // ORCHIDv2
+            "http://[5f00::1]/",            // SRv6
+        ] {
+            assert!(url_publica_permitida(url).is_err(), "{url}");
+        }
+        // 192.0.1.x e publico; NAT64 bem-conhecido com IPv4 publico idem.
+        assert!(url_publica_permitida("http://192.0.1.1/").is_ok());
+        assert!(url_publica_permitida("http://[64:ff9b::808:808]/").is_ok());
+    }
+
+    #[test]
+    fn html_hostil_aninhado_erro_claro_sem_travar() {
+        let inicio = std::time::Instant::now();
+        let html = format!(
+            "<html><body>{}texto{}</body></html>",
+            "<li>".repeat(30_000),
+            "</li>".repeat(30_000)
+        );
+        let r = extrair_html(&html, "https://exemplo.com/", 6_000);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["erro_tipo"], "limite");
+        assert!(inicio.elapsed() < Duration::from_secs(5), "{:?}", inicio.elapsed());
+        // Muitos nos rasos tambem batem no teto.
+        let raso = format!("<html><body>{}</body></html>", "<p>x</p>".repeat(70_000));
+        assert!(complexidade_excessiva(&raso));
+    }
+
+    #[test]
+    fn conteudo_oculto_fora_da_extracao() {
+        let html = r#"<html><head><title>T</title></head><body><main>
+            <p>Paragrafo visivel com conteudo de verdade para ler aqui.</p>
+            <p hidden>segredo hidden</p>
+            <div style="display:none"><p>segredo display</p></div>
+            <div aria-hidden="true"><p>segredo aria</p></div>
+            <template><p>segredo template</p></template>
+            <p style="visibility: hidden">segredo visibility</p>
+            <a href="/visivel">link visivel</a>
+            <a href="/oculto" style="display:none">link oculto</a>
+            </main></body></html>"#;
+        let r = extrair_html(html, "https://exemplo.com/", 6_000);
+        let texto = r["texto"].as_str().unwrap();
+        assert!(texto.contains("visivel com conteudo"), "{texto}");
+        assert!(!texto.contains("segredo"), "{texto}");
+        let urls: Vec<&str> = r["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l["u"].as_str())
+            .collect();
+        assert!(urls.contains(&"https://exemplo.com/visivel"));
+        assert!(!urls.contains(&"https://exemplo.com/oculto"));
     }
 }

@@ -112,18 +112,42 @@ object Logic {
     fun normalizarEndereco(entrada: String): String {
         val texto = entrada.trim()
         if (texto.isEmpty()) return "about:blank"
-        if (texto.startsWith("http://") || texto.startsWith("https://") ||
-            texto.startsWith("about:")
-        ) {
-            return texto
+        val minusculo = texto.lowercase()
+        // Esquema nao diferencia maiusculas: "HTTPS://..." e URL, nao busca.
+        if (minusculo.startsWith("http://") || minusculo.startsWith("https://")) {
+            val esquema = minusculo.substringBefore("://")
+            val resto = texto.substring(esquema.length + 3)
+            // Sem truque de userinfo: "https://banco.com@evil.com"
+            // nao pode parecer banco.com e abrir evil.com; o
+            // userinfo sai e sobra o host de verdade.
+            // Host irreconhecivel (underscore etc.): vazio, e quem
+            // chama bloqueia. Nunca devolve a forma crua.
+            return urlSemUserinfoFragmento("$esquema://$resto")
         }
-        val pareceDominio = !texto.contains(' ') &&
-            (texto.contains('.') || texto.startsWith("localhost"))
+        if (minusculo.startsWith("about:")) return minusculo
+        // Autoridade com "@" sem esquema ("banco.com@evil.com") e
+        // truque visual: vira busca, nunca abre o host escondido.
+        val autoridade = texto.substringBefore('/').substringBefore('?')
+            .substringBefore('#')
+        val pareceDominio = !texto.contains(' ') && !autoridade.contains('@') &&
+            (texto.contains('.') || minusculo.startsWith("localhost"))
         return if (pareceDominio) {
             "https://$texto"
         } else {
             "https://duckduckgo.com/?q=" + java.net.URLEncoder.encode(texto, "UTF-8")
         }
+    }
+
+    /**
+     * Primeira URL http/https dentro de um texto compartilhado, ou
+     * null. Texto sem link nao vira busca nem abre nada (SEND).
+     */
+    fun extrairUrlHttpDoTexto(texto: String?): String? {
+        if (texto.isNullOrBlank()) return null
+        val achado = Regex("(?i)https?://[^\\s<>\"']+").find(texto) ?: return null
+        // Pontuacao final da frase nao faz parte do endereco.
+        val url = achado.value.trimEnd('.', ',', ';', ':', ')', ']', '}', '!', '?')
+        return url.takeIf { urlPermitida(it) }
     }
 
     /**
@@ -146,23 +170,33 @@ object Logic {
         return try {
             val uri = URI(url)
             val host = uri.host ?: return "(destino desconhecido)"
-            limparMensagemRegistro(host + (uri.path ?: ""))
+            // rawPath: %2F continua %2F, nao vira separador falso.
+            limparMensagemRegistro(host + (uri.rawPath ?: ""))
         } catch (e: Exception) {
             "(destino desconhecido)"
         }
     }
 
-    /** URL sem userinfo e sem fragmento (query mantida). */
+    /**
+     * URL sem userinfo e sem fragmento (query mantida), fail-closed:
+     * host que o URI nao reconhece (underscore etc.) devolve vazio,
+     * nunca a URL crua com userinfo/fragmento. rawPath/rawQuery
+     * preservam %2F e %26 como vieram.
+     */
     fun urlSemUserinfoFragmento(url: String): String {
+        if (url == "about:blank") return url
         return try {
             val uri = URI(url)
-            if (uri.scheme == null || uri.host == null) return url.take(2_048)
-            URI(
-                uri.scheme, null, uri.host, uri.port,
-                uri.path, uri.query, null,
-            ).toString().take(2_048)
+            val esquema = uri.scheme?.lowercase() ?: return ""
+            if (esquema != "http" && esquema != "https") return ""
+            val host = uri.host ?: return ""
+            val hostTexto = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+            val porta = if (uri.port == -1) "" else ":${uri.port}"
+            val caminho = uri.rawPath.orEmpty()
+            val consulta = uri.rawQuery?.let { "?$it" }.orEmpty()
+            "$esquema://$hostTexto$porta$caminho$consulta".take(2_048)
         } catch (e: Exception) {
-            url.substringBefore('#').take(2_048)
+            ""
         }
     }
 
@@ -171,9 +205,12 @@ object Logic {
         if (url.isNullOrBlank()) return ""
         return try {
             val uri = URI(url)
-            if (uri.scheme == null || uri.host == null) return ""
-            URI(uri.scheme, null, uri.host, uri.port, uri.path, null, null)
-                .toString().take(2_048)
+            val esquema = uri.scheme?.lowercase() ?: return ""
+            if (esquema != "http" && esquema != "https") return ""
+            val host = uri.host ?: return ""
+            val hostTexto = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+            val porta = if (uri.port == -1) "" else ":${uri.port}"
+            "$esquema://$hostTexto$porta${uri.rawPath.orEmpty()}".take(2_048)
         } catch (e: Exception) {
             ""
         }
@@ -366,7 +403,10 @@ object Logic {
             (o[0] == 169 && o[1] == 254) ||
             (o[0] == 172 && o[1] in 16..31) ||
             (o[0] == 192 && o[1] == 168) ||
-            (o[0] == 192 && o[1] == 0) ||
+            // 192.0.0.0/24 (atribuicoes IETF) e 192.0.2.0/24
+            // (TEST-NET-1); 192.0.1.x e publico. Paridade com o Rust.
+            (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2)) ||
+            (o[0] == 192 && o[1] == 88 && o[2] == 99) || // 6to4 relay obsoleto
             (o[0] == 198 && o[1] in 18..19) ||
             (o[0] == 198 && o[1] == 51 && o[2] == 100) ||
             (o[0] == 203 && o[1] == 0 && o[2] == 113) ||
@@ -382,10 +422,11 @@ object Logic {
                 intArrayOf(g[6] shr 8, g[6] and 0xff, g[7] shr 8, g[7] and 0xff)
             )
         }
-        // NAT64 64:ff9b::/96 e 64:ff9b:1::/48 com IPv4 embutido
-        if ((g[0] == 0x64 && g[1] == 0xff9b && g[2] == 0) ||
-            (g[0] == 0x64 && g[1] == 0xff9b && g[2] == 1)
-        ) {
+        // NAT64 local-use 64:ff9b:1::/48: inteiro fora, mesmo com
+        // IPv4 publico embutido (nao e faixa global).
+        if (g[0] == 0x64 && g[1] == 0xff9b && g[2] == 1) return true
+        // NAT64 bem-conhecido 64:ff9b::/96 com IPv4 embutido
+        if (g[0] == 0x64 && g[1] == 0xff9b && g[2] == 0) {
             return ipv4PrivadoOuLocal(
                 intArrayOf(g[6] shr 8, g[6] and 0xff, g[7] shr 8, g[7] and 0xff)
             )
@@ -402,6 +443,9 @@ object Logic {
             (g[0] and 0xff00) == 0xff00 || // multicast
             (g[0] == 0x2001 && g[1] == 0x0db8) || // documentacao 2001:db8::/32
             (g[0] == 0x2001 && g[1] == 0x0002) || // benchmarking 2001:2::/48
+            (g[0] == 0x2001 && g[1] == 0x0000) || // Teredo 2001::/32
+            (g[0] == 0x2001 && (g[1] and 0xfff0) == 0x0020) || // ORCHIDv2 2001:20::/28
+            (g[0] == 0x5f00) || // SRv6 SIDs 5f00::/16
             (g[0] == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0) // descarte 100::/64
     }
 
@@ -443,7 +487,9 @@ object Logic {
      */
     fun cliqueSensivel(texto: String): Boolean {
         val t = normalizarRotulo(texto)
-        if (t.isEmpty()) return false
+        // Rotulo vazio confirma: botao sem texto nenhum e justamente
+        // o que nao da para julgar sem o Sandro olhar.
+        if (t.isEmpty()) return true
         val palavras = t.split(" ").toSet()
         val sensiveis = setOf(
             // Portugues
@@ -456,6 +502,10 @@ object Logic {
             "exclua", "apagar", "apague", "deletar", "delete", "assinar",
             "assine", "contratar", "contrate", "transferir", "transfira",
             "pix", "checkout", "imprimir", "baixar", "download",
+            // Genericos: "Continuar/OK/Sim" e onde o passo sensivel
+            // costuma se esconder atras de rotulo inocente.
+            "continuar", "continue", "ok", "sim", "prosseguir",
+            "avancar", "seguinte", "yes", "proceed", "next",
             // Ingles
             "buy", "pay", "payment", "purchase", "checkout", "delete",
             "remove", "send", "confirm", "subscribe", "withdraw",
@@ -474,20 +524,101 @@ object Logic {
         return frases.any { cercado.contains(" $it ") }
     }
 
-    /** Campo cuja digitacao pede confirmacao (senha, OTP, cartao). */
-    fun campoSensivel(tipo: String?, autocomplete: String?, nomeOuId: String?): Boolean {
+    /**
+     * Campo cuja digitacao pede confirmacao (senha, OTP, cartao,
+     * codigo, documento, nascimento, chave). Alem de tipo/
+     * autocomplete/nome/id, recebe rotulo visivel, placeholder e
+     * aria-label: campo chamado "campo1" com rotulo "Codigo" nao
+     * passa batido. Fronteira de palavra: "pin" nao casa em
+     * "pinterest", "code" nao casa em "codec".
+     */
+    fun campoSensivel(
+        tipo: String?,
+        autocomplete: String?,
+        nomeOuId: String?,
+        rotuloOuDica: String? = null,
+    ): Boolean {
         val t = tipo.orEmpty().lowercase()
         val auto = autocomplete.orEmpty().lowercase()
-        val nome = normalizarRotulo(nomeOuId.orEmpty())
         if (t == "password") return true
         if (auto.contains("one-time-code") || auto.contains("cc-") ||
-            auto.contains("current-password") || auto.contains("new-password")
+            auto.contains("current-password") || auto.contains("new-password") ||
+            auto.contains("bday")
         ) return true
-        val palavras = nome.split(" ").toSet()
+        // camelCase vira palavras: "codigoVerificacao" -> codigo verificacao.
+        fun palavrasDe(texto: String?): Set<String> {
+            val separado = texto.orEmpty()
+                .replace(Regex("(?<=[a-z0-9])(?=[A-Z])"), " ")
+            return normalizarRotulo(separado).split(" ").filter { it.isNotEmpty() }.toSet()
+        }
+        val palavras = palavrasDe(nomeOuId) + palavrasDe(rotuloOuDica)
         return palavras.any {
-            it in setOf("senha", "password", "otp", "cvv", "cvc", "cartao", "card")
+            it in setOf(
+                "senha", "password", "otp", "cvv", "cvc", "cartao", "card",
+                "codigo", "code", "token", "pin", "cpf", "nascimento",
+                "chave", "birth", "seguranca", "verificacao",
+            )
         }
     }
+
+    /**
+     * Rotulo guardado da leitura do modo 2 contra o rotulo real na
+     * tela visivel (transferencia de ID): igual normalizado, ou o
+     * real comeca pelo guardado (a leitura corta em 80 caracteres).
+     * Divergiu, a acao recusa em vez de clicar em outro elemento.
+     */
+    fun rotulosCompativeisTransferencia(guardado: String, real: String): Boolean {
+        val g = normalizarRotulo(guardado)
+        val r = normalizarRotulo(real)
+        if (g.isEmpty() || r.isEmpty()) return g == r
+        return r == g || r.startsWith("$g ")
+    }
+
+    // ------------------------------------- servidor de controle
+
+    /**
+     * Conexao que nasce no proprio aparelho nao e a tailnet: app
+     * local ou pagina aberta no celular conectando no 100.x dele
+     * mesmo tem remoto igual ao local, ou remoto igual a algum
+     * endereco proprio do aparelho. Recusa nos dois casos.
+     */
+    fun enderecoProprioRecusado(
+        remoto: String,
+        local: String,
+        proprios: Set<String>,
+    ): Boolean {
+        fun norm(ip: String) = ip.trim().lowercase()
+            .removeSurrounding("[", "]").substringBefore('%')
+        val r = norm(remoto)
+        if (r.isEmpty()) return true
+        if (r == norm(local)) return true
+        return proprios.any { norm(it) == r }
+    }
+
+    /** Teto de conexoes simultaneas por IP remoto (das vagas totais). */
+    class LimitadorPorIp(private val tetoPorIp: Int = 2) {
+        private val contagem = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        private val trava = Any()
+
+        fun adquirir(ip: String): Boolean = synchronized(trava) {
+            val atual = contagem[ip] ?: 0
+            if (atual >= tetoPorIp) {
+                false
+            } else {
+                contagem[ip] = atual + 1
+                true
+            }
+        }
+
+        fun liberar(ip: String) = synchronized(trava) {
+            val atual = (contagem[ip] ?: 1) - 1
+            if (atual <= 0) contagem.remove(ip) else contagem[ip] = atual
+        }
+    }
+
+    /** Deadline de comando ja estourou (esperou na fila alem do teto). */
+    fun prazoEstourado(deadlineMs: Long, agoraMs: Long): Boolean =
+        agoraMs >= deadlineMs
 
     // ------------------------------------------------------- comandos
 
