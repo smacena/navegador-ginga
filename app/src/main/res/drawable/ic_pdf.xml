@@ -1,5 +1,9 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
     android:viewportWidth="24" android:viewportHeight="24">
-    <path android:fillColor="#FF000000" android:pathData="M6,2 L14,2 L19,7 L19,22 L6,22 Z M13,3.5 L13,8 L17.5,8 Z M8.5,17.5 L11,12 L13.5,17.5 L12,17.5 L11,15 L10,17.5 Z"/>
+    <!-- Documento centrado em x=12 (5.5..18.5), moldura 2.0 com
+         furo interno, dobra no canto e A centrado (evenOdd).
+         Antes: solido descentrado +0.5, A invisivel e fora do
+         centro (auditoria refeita 0.3.1). -->
+    <path android:fillColor="#FF000000" android:fillType="evenOdd" android:pathData="M5.5,2 L13.5,2 L18.5,7 L18.5,22 L5.5,22 Z M7.5,4 L12.5,4 L12.5,9 L16.5,9 L16.5,20 L7.5,20 Z M9.5,17.5 L12,12 L14.5,17.5 L13,17.5 L12,15 L11,17.5 Z"/>
 </vector>

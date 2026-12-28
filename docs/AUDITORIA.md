@@ -531,3 +531,48 @@ Limites honestos: som do G1, abas na mao e icone na tela so o S22
 prova. Janela de midia libera play com som por 90 s apos qualquer
 toque na pagina (inclui anuncio que der play dentro da janela) —
 preco de o player assincrono funcionar; fora da janela, barrado.
+
+## Rodada 0.3.1 — auditoria de icones refeita (28/12/2026)
+
+Sandro olhou a previa da barra da 0.3.0 e reprovou: "Essa ponta do
+atualizar ainda esta desalinhado, refaz a auditoria". Ele tinha
+razao, e a auditoria anterior errou: conferiu caixa envolvente e
+centro do ic_recarregar (16x16 em 12,12, perfeitos) e declarou a
+ponta "alinhada" sem medir a protrusao radial. Medido agora: o
+triangulo reto 13,11-20,11-20,4 (catetos 7, area 24.5) tinha o
+vertice NE a 11.31 do centro, +3.31 alem do arco externo de raio
+8 — circulo com protrusao diagonal, silhueta de simbolo masculino.
+
+Auditoria refeita com medicao geometrica (parse dos pathData,
+rasterizacao com winding nonzero, caixa, centroide, simetria) dos
+21 icones viewport 24 da barra e do menu, auditor independente
+somente-leitura + conferencia. Achados e correcoes:
+
+- **ic_recarregar redesenhado**: arco de traco raio 7, espessura
+  2.1, centro (12.8,12) para a caixa de tinta ficar centrada em
+  x=12 (4.75..19.21), abertura a direita de 40 a -50 graus; ponta
+  triangular de base 4.6 perpendicular ao raio em -50 graus, ponta
+  (19.21,8.24) sobre a tangente ao arco, avancando 2.5 da
+  extremidade. Refresh classico reconhecivel a 24dp e ampliado
+  (previa barra-preview.png inspecionada).
+- **Grave, detalhe invisivel por winding**: ic_escudo, ic_pdf e
+  ic_registro desenhavam o detalhe no mesmo sentido do contorno,
+  sem evenOdd — no nonzero o detalhe nao furava: escudo solido sem
+  check, registro retangulo solido sem linhas, pdf solido sem o A
+  (e descentrado +0.5, A fora do centro). Corrigidos com evenOdd,
+  moldura com furo interno e detalhe centrado.
+- **ic_voltar/ic_avancar**: altura 15 e espessura 2.40 contra o
+  padrao 2.0 do conjunto e o ic_chevron do menu (14, 1.98) —
+  unificados na geometria do chevron, espelhada.
+- **ic_tabela**: divisorias centradas em 11 nos dois eixos (grade
+  desalinhada) — centradas em 12.
+- Registrado sem corrigir: ic_link sem uso em src/main (o push por
+  snapshot nao deleta arquivo remoto); ic_codigo com espessura
+  2.12 e altura 10, dentro da tolerancia.
+
+Provas: Kotlin 63/63, Rust 15/15, compilacao contra android.jar
+API 36 (aapt2 + kotlinc + d8, mesma chave fixa, unica permissao
+INTERNET), previa da barra com a ponta ampliada e em tamanho real
+inspecionada antes da entrega. Limite honesto: a ponta na tela do
+S22 so o aparelho prova; a previa e fiel a geometria do vetor, nao
+e screenshot.

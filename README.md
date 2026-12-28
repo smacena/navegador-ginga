@@ -1,10 +1,10 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.3.0** (rodada do teste real no S22 em
-28/12/2026: abas de verdade, video com som e tela cheia, icone de
-recarregar redesenhado; auditoria integral da mudanca em
-docs/AUDITORIA.md).
+do Sandro. Versao **0.3.1** (0.3.0: abas de verdade, video com som e tela
+cheia; 0.3.1: icone de recarregar redesenhado de novo depois que
+o Sandro reprovou a ponta da 0.3.0 na previa — auditoria refeita
+com medicao geometrica em docs/AUDITORIA.md).
 
 ## O que ele e
 
@@ -214,8 +214,9 @@ unitarios e lint do app, `assembleDebug`, publicacao na release
 `latest` com `SHA256SUMS.txt`. O APK **nao e depuravel** nos dois
 tipos de build (`isDebuggable = false` em debug e release; release
 tambem sai com a chave fixa). **Estado em 28/12/2026:** a 0.2.5 foi
-instalada e testada pelo Sandro no S22 ("funcionou"); a 0.3.0 e a
-rodada dos tres pontos desse teste (abas, som do video, icone),
+instalada e testada pelo Sandro no S22 ("funcionou"); a 0.3.0 foi a
+rodada dos tres pontos desse teste (abas, som do video, icone) e
+a 0.3.1 refez o icone de recarregar,
 com auditoria integral da mudanca (detalhes e limites em
 docs/AUDITORIA.md). O repositorio e publico por decisao do Sandro.
 
@@ -273,7 +274,7 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
   que so nasce com rolagem/clique pode sair incompleto; o PDF comum e
   o HTML salvo sao as saidas.
 - A 0.2.5 foi provada no S22 pelo Sandro; abas, som do video do G1
-  e o icone novo da 0.3.0 so o aparelho dele prova. A etapa
+  e o icone novo da 0.3.1 so o aparelho dele prova. A etapa
   Tailscale (ligar derrubou a internet dele em 28/12; causa nao
   provada) continua pendente.
 
