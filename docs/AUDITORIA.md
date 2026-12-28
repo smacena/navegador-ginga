@@ -480,3 +480,54 @@ http puro como esta por modo, camera/microfone/localizacao negados.
 - Wrapper do Gradle conferido/versionado.
 - `cargo audit` no CI.
 - Subir versao maior de scraper/jni quando houver rodada propria.
+
+
+## Rodada 0.3.0 — teste real no S22 (28/12/2026)
+
+Sandro instalou e testou a 0.2.5 no S22 ("funcionou") e apontou
+tres coisas: nao tem abas, video do G1 sem som, icone de atualizar
+torto. Correcoes: abas de verdade (ate 10, WebView por aba, lista
+com titulo/site, target=_blank vira aba, link externo em aba nova,
+comandos e ferramentas sobre a aba ativa), janela de midia de 90 s
+apos toque fisico (player assincrono perdia o gesto e caia mudo;
+autoplay com som continua barrado fora da janela), video em tela
+cheia via custom view com foco de audio, icone de recarregar
+redesenhado (arco centrado, ponta alinhada) e demais icones da
+barra conferidos pela mesma regua (simetricos, ok).
+
+Auditoria integral, ampla e profunda da mudanca (auditor
+somente-leitura independente + conferencia do coordenador) achou e
+foram corrigidos na mesma rodada:
+
+- **Alta**: comando/confirmação nao vinculado a aba (trocar de aba
+  no meio jogava clique/digitacao aprovados na outra aba) — alvo
+  capturado, confirmacao mostra titulo+host, execucao aborta se a
+  aba trocou. IDs de elemento atravessavam abas — id so vale na
+  aba/url da leitura. Fechar aba durante comando podia avaliar JS
+  em WebView destruido — guarda + try/catch.
+- **Media**: navegacao segurada por DNS nao era cancelada por
+  navegacao nova e podia carregar atras com janela de midia aberta
+  (autoplay com som vazando) — geracao incrementa em toda
+  navegacao e carregar atras restaura o gesto. Popup sem gesto/de
+  aba inativa roubava foco e podia deixar aba orfa — exige gesto +
+  aba ativa, transporte validado antes. Fullscreen sem dono e foco
+  de audio nunca abandonado — dono registrado, sair ao
+  trocar/fechar/recriar, foco abandonado, dialogo antes de
+  fullscreen no voltar. Modo rapido (aba=null) sobrescrevia
+  titulo/progresso e abria alert/fullscreen — nao toca UI. Toasts
+  de aba inativa e corrida checa-ativa/runOnUiThread corrigidos.
+  Link externo no limite de abas pisava na pagina e cold start
+  podia sobrescrever link com about:blank — corrigidos. Janela de
+  midia: um runnable por aba com guarda de aba viva, toque na tela
+  cheia renova. criarAba(ativar=false) divergia estado/tela.
+- **Baixa**: fechar aba inativa limpava mapa da ativa; lista de
+  abas sem teto de altura (10 abas estouravam a tela) e X sem nome
+  na acessibilidade; contador anunciavel; status lendo lista
+  mutavel de outra thread (cache volatil); onTrimMemory descarta o
+  WebView rapido; README defasado corrigido; host com underscore na
+  lista de abas; testes de hostDaUrl.
+
+Limites honestos: som do G1, abas na mao e icone na tela so o S22
+prova. Janela de midia libera play com som por 90 s apos qualquer
+toque na pagina (inclui anuncio que der play dentro da janela) —
+preco de o player assincrono funcionar; fora da janela, barrado.

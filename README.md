@@ -1,18 +1,34 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.2.5** (auditoria nova de 28/12/2026 aplicada:
-servidor recusa conexao do proprio aparelho, DNS validado antes de
-carregar nos modos 2/3, confirmacao sobre o destino efetivo do
-submit, HTML hostil com prazo de verdade; ver docs/AUDITORIA.md).
+do Sandro. Versao **0.3.0** (rodada do teste real no S22 em
+28/12/2026: abas de verdade, video com som e tela cheia, icone de
+recarregar redesenhado; auditoria integral da mudanca em
+docs/AUDITORIA.md).
 
 ## O que ele e
 
-- Navegador de uma aba, utilizavel normalmente: barra de endereco com
-  busca no **DuckDuckGo** (o que nao parece dominio vira busca la),
-  voltar, avancar, recarregar, compartilhar. Pode ser o navegador
-  padrao do Android (abre links http/https de outros apps; texto
-  compartilhado so abre se tiver link http/https dentro).
+- Navegador com **abas** (ate 10, um WebView por aba, estado
+  preservado ao trocar; aba atras fica pausada, sem som vazando):
+  botao com contador na barra abre a lista de abas (titulo e site,
+  tocar troca, X fecha, "Nova aba" abre). Link `target=_blank` /
+  `window.open` com gesto abre aba nova em vez de sumir; link de
+  outro app abre em aba nova sem pisar na pagina aberta. Barra de
+  endereco com busca no **DuckDuckGo** (o que nao parece dominio
+  vira busca la), voltar, avancar, recarregar; compartilhar fica no
+  menu. Pode ser o navegador padrao do Android (abre links
+  http/https de outros apps; texto compartilhado so abre se tiver
+  link http/https dentro). Comandos do Ginga e ferramentas manuais
+  operam sobre a **aba ativa**; o `status` informa `abas` e
+  `aba_ativa`.
+- **Video**: tocar na pagina abre uma janela de 90 s em que o
+  `play()` com som e liberado — players como o do G1 chamam o play
+  de forma assincrona (anuncio antes), perdem o gesto que o WebView
+  exige e caiam para reproducao muda. Fora da janela, autoplay com
+  som continua barrado. Video em tela cheia usa a custom view do
+  WebChromeClient (barras do sistema somem, voltar sai da tela
+  cheia primeiro) e pede foco de audio. Se o site exigir login/DRM
+  proprio, isso continua sendo limite do site/WebView.
 - **Safe Browsing** do WebView ligado; erro de certificado cancela a
   pagina, nunca e ignorado. `alert` da pagina mostra aviso curto;
   `confirm`/`prompt` da pagina sao negados sem dialogo.
@@ -38,7 +54,7 @@ submit, HTML hostil com prazo de verdade; ver docs/AUDITORIA.md).
 Folha com secoes, estado do controle no topo e, em cada item, o que
 sai e onde cai:
 
-- **Pagina** — compartilhar link, recarregar.
+- **Pagina** — abas (trocar/fechar/nova), compartilhar link, recarregar.
 - **Salvar para estudar**
   - *Salvar PDF limpo (leitura)* — so o conteudo principal (titulo,
     texto, titulos, listas, tabelas, codigo), sem menu/anuncio/rodape,
@@ -197,12 +213,11 @@ testes do Rust, nucleo compilado para arm64 com cargo-ndk, testes
 unitarios e lint do app, `assembleDebug`, publicacao na release
 `latest` com `SHA256SUMS.txt`. O APK **nao e depuravel** nos dois
 tipos de build (`isDebuggable = false` em debug e release; release
-tambem sai com a chave fixa). **Estado em 28/12/2026:** CI verde
-(0.2.4 publicada na release `latest`); a 0.2.5 e a rodada da
-auditoria nova de 28/12/2026, aplicada localmente e provada com
-testes Rust/Kotlin e compilacao contra a API 36 (detalhes e limites
-em docs/AUDITORIA.md). O repositorio e publico por decisao do
-Sandro.
+tambem sai com a chave fixa). **Estado em 28/12/2026:** a 0.2.5 foi
+instalada e testada pelo Sandro no S22 ("funcionou"); a 0.3.0 e a
+rodada dos tres pontos desse teste (abas, som do video, icone),
+com auditoria integral da mudanca (detalhes e limites em
+docs/AUDITORIA.md). O repositorio e publico por decisao do Sandro.
 
 Assinatura: chave debug **fixa** do projeto
 (`app/keystore/debug.keystore.b64`, alias `androiddebugkey`), para
@@ -225,9 +240,11 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
 
 - Nao e o Chrome: sem extensoes, sem historico/senhas dele. Login do
   Google pode recusar WebView; DRM e passkey podem falhar.
-- Sem abas multiplas, sem upload, sem downloads gerenciados alem do
+- Abas ate 10, sem upload, sem downloads gerenciados alem do
   DownloadManager do Android, sem segundo plano prolongado: com o app
-  suspenso, o controle cai.
+  suspenso, o controle cai. Aba atras fica pausada (timers/midia),
+  mas rede ja iniciada dela pode continuar; com pressao de memoria
+  o WebView do modo rapido e descartado.
 - Quem estiver na tailnet, com a sessao aberta e mandando o
   cabecalho, comanda o navegador. ACL fecha isso.
 - DNS pode mudar entre a checagem e a conexao (TOCTOU) e WebSocket
@@ -255,8 +272,10 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
 - O modo leitura e heuristico: pagina muito interativa ou conteudo
   que so nasce com rolagem/clique pode sair incompleto; o PDF comum e
   o HTML salvo sao as saidas.
-- Nada disto foi provado no S22 ainda: instalar/testar no aparelho, a
-  etapa Tailscale e o CI verde sao as provas que faltam.
+- A 0.2.5 foi provada no S22 pelo Sandro; abas, som do video do G1
+  e o icone novo da 0.3.0 so o aparelho dele prova. A etapa
+  Tailscale (ligar derrubou a internet dele em 28/12; causa nao
+  provada) continua pendente.
 
 ## Decisoes do Sandro (nao aplicadas)
 

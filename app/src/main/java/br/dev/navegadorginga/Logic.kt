@@ -675,4 +675,90 @@ object Logic {
             ".mp4", ".webm", ".mp3", ".ogg", ".woff", ".woff2", ".ttf", ".otf",
         ).any { caminho.endsWith(it) }
     }
+
+    // ---------------------------------------------------------- abas
+
+    const val MAX_ABAS = 10
+
+    /**
+     * Estado puro das abas (ids estaveis, ativa, limite): a
+     * MainActivity espelha isto com um WebView por aba. Nunca
+     * fica sem aba; fechar a ativa ativa a vizinha (a seguinte,
+     * ou a anterior se era a ultima); abrir alem do limite
+     * recusa sem mexer no estado.
+     */
+    class Abas(private val maximo: Int = MAX_ABAS) {
+        private val ids = mutableListOf<Long>()
+        private var proximoId = 1L
+        var ativaId: Long = -1L
+            private set
+        val quantidade: Int get() = ids.size
+        val lista: List<Long> get() = ids.toList()
+        val indiceAtiva: Int get() = ids.indexOf(ativaId)
+
+        /** Abre aba nova e a ativa; null se bateu no limite. */
+        fun abrir(): Long? {
+            if (ids.size >= maximo) return null
+            val id = proximoId++
+            ids.add(id)
+            ativaId = id
+            return id
+        }
+
+        fun ativar(id: Long): Boolean {
+            if (id !in ids) return false
+            ativaId = id
+            return true
+        }
+
+        /**
+         * Fecha a aba; retorna a que ficou ativa. Fechar a unica
+         * aba nao fecha: abre uma nova no lugar (navegador nunca
+         * fica sem aba) e retorna o id novo.
+         */
+        fun fechar(id: Long): Long {
+            val indice = ids.indexOf(id)
+            if (indice < 0) return ativaId
+            ids.removeAt(indice)
+            if (ids.isEmpty()) {
+                val novo = proximoId++
+                ids.add(novo)
+                ativaId = novo
+                return novo
+            }
+            if (ativaId == id) {
+                ativaId = ids[minOf(indice, ids.size - 1)]
+            }
+            return ativaId
+        }
+    }
+
+    // --------------------------------------------------------- midia
+
+    /**
+     * Janela de midia apos toque fisico do Sandro na pagina:
+     * players como o do G1 chamam play() de forma assincrona
+     * (anuncio/carregamento antes), perdem o gesto que o WebView
+     * exige e caem para reproducao muda. Dentro da janela apos o
+     * toque, play com som e liberado; fora dela, autoplay com som
+     * continua barrado.
+     */
+    const val JANELA_MIDIA_MS = 90_000L
+
+    fun midiaLiberada(ultimoToqueMs: Long, agoraMs: Long): Boolean =
+        ultimoToqueMs > 0 && agoraMs >= ultimoToqueMs &&
+            agoraMs - ultimoToqueMs <= JANELA_MIDIA_MS
+
+    /** Host legivel para lista de abas; null se nao houver. */
+    fun hostDaUrl(url: String): String? {
+        if (url.isBlank() || url == "about:blank") return null
+        val host = try {
+            java.net.URI(url).host
+        } catch (e: Exception) {
+            null
+        } ?: url.substringAfter("://", "")
+            .substringBefore('/').substringBefore(':')
+            .substringAfter('@').ifBlank { return null }
+        return host.lowercase().removePrefix("www.")
+    }
 }

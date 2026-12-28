@@ -78,7 +78,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * Navegador do Ginga: navegador leve do Sandro (uma aba, WebView do
+ * Navegador do Ginga: navegador leve do Sandro (abas com WebView do
  * sistema, perfil proprio) com um servidor de controle que so existe
  * durante a sessao de tempo livre que ele abre no interruptor.
  *
@@ -88,7 +88,35 @@ import java.util.concurrent.locks.ReentrantLock
  */
 class MainActivity : Activity() {
 
+    /** Uma aba: WebView proprio (estado preservado ao trocar). */
+    private class Aba(val id: Long, var view: WebView) {
+        var url: String = ""
+        var titulo: String = ""
+        var carregando: Boolean = false
+        val geracaoNavegacao = AtomicInteger(0)
+        var restaurarMidia: Runnable? = null
+    }
+
+    // webView aponta sempre para a aba ativa: comandos do Ginga e
+    // ferramentas manuais operam sobre ela, sem mudar o protocolo.
     private lateinit var webView: WebView
+    private val estadoAbas = Logic.Abas()
+    private val abas = mutableListOf<Aba>()
+    private var textoAbas: TextView? = null
+    private var botaoAbasView: FrameLayout? = null
+    @Volatile private var contagemAbasCache = 1
+    @Volatile private var indiceAtivaCache = 0
+    private var intentTratado = false
+    private val abaAtiva: Aba get() = abas.first { it.id == estadoAbas.ativaId }
+
+    // Video em tela cheia (custom view do WebChromeClient).
+    private var vistaTelaCheia: View? = null
+    private var callbackTelaCheia: WebChromeClient.CustomViewCallback? = null
+    private var abaTelaCheia: Aba? = null
+    private var pedidoFocoAudio: android.media.AudioFocusRequest? = null
+
+    // Ultimo toque fisico na pagina (janela de midia com som).
+    @Volatile private var ultimoToqueMs: Long = 0
     private lateinit var barraEndereco: EditText
     private lateinit var progresso: ProgressBar
     private lateinit var interruptor: Switch
@@ -160,6 +188,7 @@ class MainActivity : Activity() {
     @Volatile private var mapaElementos: Map<String, String> = emptyMap()
     @Volatile private var origemMapa: Int = 3
     @Volatile private var urlMapa: String = ""
+    @Volatile private var abaMapa: Long = -1L
 
     private val servidor = ControlServer(
         sessaoAtiva = { sessao.ativa(SystemClock.elapsedRealtime()) },
@@ -190,11 +219,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         montarInterface()
-        configurarWebView()
         carregarRegistro()
         tratarIntent(intent)
         atualizarCallbackVoltar()
-        if (urlAtual.isBlank()) {
+        if (!intentTratado && urlAtual.isBlank()) {
             webView.loadUrl("about:blank")
         }
     }
@@ -434,6 +462,10 @@ class MainActivity : Activity() {
                 android.content.res.ColorStateList.valueOf(corBorda)
         }
         botoesIcone.forEach { it.setColorFilter(corTexto) }
+        textoAbas?.apply {
+            setTextColor(corTexto)
+            background = fundoArredondado(corSuperficie, 8, corTexto)
+        }
         atualizarTextoSessao()
         atualizarCallbackVoltar()
     }
@@ -495,9 +527,7 @@ class MainActivity : Activity() {
             }
         }
         barra.addView(barraEndereco)
-        barra.addView(botaoIcone(R.drawable.ic_compartilhar, "Compartilhar link") {
-            compartilhar()
-        })
+        barra.addView(botaoAbas())
         barra.addView(botaoIcone(R.drawable.ic_menu, "Menu") { mostrarMenu() })
         raiz.addView(barra)
 
@@ -570,15 +600,9 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
         }
-        webView = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            )
-        }
-        recipienteWebView.addView(webView)
         raiz.addView(recipienteWebView)
         setContentView(raiz)
+        criarAba(ativar = true)
     }
 
     /** Ajustes explicitos, iguais nos modos 2 e 3. */
@@ -601,8 +625,10 @@ class MainActivity : Activity() {
         ajustes.allowUniversalAccessFromFileURLs = false
         @Suppress("DEPRECATION")
         ajustes.saveFormData = false
+        // target=_blank/window.open com gesto vira aba nova
+        // (onCreateWindow); sem gesto, continua barrado.
         ajustes.javaScriptCanOpenWindowsAutomatically = false
-        ajustes.setSupportMultipleWindows(false)
+        ajustes.setSupportMultipleWindows(true)
         // Sem permissao Android de camera/microfone/localizacao no
         // manifesto, conceder ao site seria ineficaz: nega direto,
         // com registro. Decisao pendente do Sandro (README).
@@ -654,11 +680,11 @@ class MainActivity : Activity() {
         return publico && vence > SystemClock.elapsedRealtime()
     }
 
-    private fun bloquearNavegacao(url: String, rapido: Boolean) {
+    private fun bloquearNavegacao(url: String, rapido: Boolean, aba: Aba? = null) {
         registrarPagina("Navegacao bloqueada", url)
         if (rapido) {
             carregandoRapido = false
-        } else {
+        } else if (aba == null || aba.id == estadoAbas.ativaId) {
             avisarCurto("Link bloqueado: so http/https publico")
         }
     }
@@ -670,25 +696,49 @@ class MainActivity : Activity() {
      * e, se passasse, o host ja estaria no cache: sem loop.
      * Navegacao mais nova cancela a segurada anterior.
      */
-    private fun carregarComDnsValidado(url: String, rapido: Boolean) {
-        if (url == "about:blank") {
-            runOnUiThread {
-                if (rapido) webViewRapido?.loadUrl(url) else webView.loadUrl(url)
+    private fun carregarComDnsValidado(
+        url: String, rapido: Boolean, aba: Aba? = null,
+    ) {
+        // Alvo: modo rapido, aba indicada ou aba ativa. A aba e
+        // capturada agora: trocar de aba no meio nao desvia a
+        // navegacao segurada para a aba errada.
+        val alvo = aba ?: if (::webView.isInitialized && abas.isNotEmpty()) {
+            abaAtiva
+        } else {
+            null
+        }
+        // Toda navegacao nova cancela a segurada anterior da aba.
+        if (!rapido) alvo?.geracaoNavegacao?.incrementAndGet()
+        fun carregar() {
+            if (rapido) {
+                webViewRapido?.loadUrl(url)
+            } else if (alvo != null) {
+                // Carregar atras nao pode herdar a janela de midia
+                // do toque que clicou o link: sem autoplay com som.
+                if (alvo.id != estadoAbas.ativaId) {
+                    alvo.view.settings.mediaPlaybackRequiresUserGesture = true
+                }
+                alvo.view.loadUrl(url)
             }
+        }
+        if (url == "about:blank") {
+            runOnUiThread { carregar() }
             return
         }
         if (!Logic.urlPermitida(url)) {
-            bloquearNavegacao(url, rapido)
+            bloquearNavegacao(url, rapido, aba)
             return
         }
         if (hostEmCachePositivo(url)) {
-            runOnUiThread {
-                if (rapido) webViewRapido?.loadUrl(url) else webView.loadUrl(url)
-            }
+            runOnUiThread { carregar() }
             return
         }
-        val contador = if (rapido) geracaoNavegacaoRapida else geracaoNavegacaoSegurada
-        val geracao = contador.incrementAndGet()
+        val contador = if (rapido) {
+            geracaoNavegacaoRapida
+        } else {
+            alvo?.geracaoNavegacao ?: geracaoNavegacaoSegurada
+        }
+        val geracao = contador.get()
         executorNavegacao.execute {
             val aprovado = dnsPublicoComCache(url)
             runOnUiThread {
@@ -696,9 +746,10 @@ class MainActivity : Activity() {
                     return@runOnUiThread
                 }
                 if (aprovado) {
-                    if (rapido) webViewRapido?.loadUrl(url) else webView.loadUrl(url)
+                    // Aba fechada no meio: nao carrega em view morta.
+                    if (rapido || alvo == null || alvo in abas) carregar()
                 } else {
-                    bloquearNavegacao(url, rapido)
+                    bloquearNavegacao(url, rapido, aba)
                 }
             }
         }
@@ -714,26 +765,49 @@ class MainActivity : Activity() {
      * inicial (shouldInterceptRequest) e o servidor de controle
      * recusar conexao do proprio aparelho.
      */
-    private fun decidirNavegacaoPrincipal(url: String, rapido: Boolean): Boolean {
+    private fun decidirNavegacaoPrincipal(
+        url: String, rapido: Boolean, aba: Aba? = null,
+    ): Boolean {
         if (url == "about:blank") return false
         if (!Logic.urlPermitida(url)) {
-            bloquearNavegacao(url, rapido)
+            bloquearNavegacao(url, rapido, aba)
             return true
         }
         if (hostEmCachePositivo(url)) return false
-        carregarComDnsValidado(url, rapido)
+        carregarComDnsValidado(url, rapido, aba)
         return true
     }
 
     private fun respostaBloqueada(): WebResourceResponse =
         WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
-    private fun configurarWebView() {
-        aplicarAjustes(webView, rapido = false)
+    private fun configurarWebView(aba: Aba) {
+        val view = aba.view
+        aplicarAjustes(view, rapido = false)
         CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
+        // Toque fisico abre a janela de midia com som (ver
+        // Logic.midiaLiberada); comando remoto nao e toque.
+        view.setOnTouchListener { _, evento ->
+            if (evento.action == android.view.MotionEvent.ACTION_DOWN) {
+                ultimoToqueMs = SystemClock.elapsedRealtime()
+                view.settings.mediaPlaybackRequiresUserGesture = false
+                aba.restaurarMidia?.let { relogio.removeCallbacks(it) }
+                val restaurar = Runnable {
+                    if (aba in abas && !Logic.midiaLiberada(
+                            ultimoToqueMs, SystemClock.elapsedRealtime()
+                        )
+                    ) {
+                        view.settings.mediaPlaybackRequiresUserGesture = true
+                    }
+                }
+                aba.restaurarMidia = restaurar
+                relogio.postDelayed(restaurar, Logic.JANELA_MIDIA_MS + 1_000)
+            }
+            false
+        }
 
-        webView.webViewClient = object : WebViewClient() {
+        view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 pedido: WebResourceRequest?,
@@ -742,7 +816,7 @@ class MainActivity : Activity() {
                 // So http/https publico navega; file:, content:,
                 // javascript:, intent:, tel:, mailto: e rede interna
                 // ficam fora, com DNS validado antes de carregar.
-                return decidirNavegacaoPrincipal(url, rapido = false)
+                return decidirNavegacaoPrincipal(url, rapido = false, aba = aba)
             }
 
             override fun onReceivedSslError(
@@ -752,8 +826,10 @@ class MainActivity : Activity() {
             ) {
                 // Erro de certificado nunca e ignorado.
                 handler?.cancel()
-                registrarPagina("Erro de certificado; pagina bloqueada", urlAtual)
-                avisarCurto("Erro de certificado; pagina bloqueada")
+                registrarPagina("Erro de certificado; pagina bloqueada", aba.url)
+                if (aba.id == estadoAbas.ativaId) {
+                    avisarCurto("Erro de certificado; pagina bloqueada")
+                }
             }
 
             override fun shouldInterceptRequest(
@@ -773,23 +849,40 @@ class MainActivity : Activity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                carregando = true
-                urlAtual = url.orEmpty()
-                runOnUiThread {
-                    progresso.visibility = View.VISIBLE
-                    if (!barraEndereco.isFocused) barraEndereco.setText(url.orEmpty())
+                aba.carregando = true
+                aba.url = url.orEmpty()
+                if (aba.id == estadoAbas.ativaId) {
+                    carregando = true
+                    urlAtual = aba.url
+                    runOnUiThread {
+                        if (aba.id == estadoAbas.ativaId) {
+                            progresso.visibility = View.VISIBLE
+                            if (!barraEndereco.isFocused) {
+                                barraEndereco.setText(aba.url)
+                            }
+                        }
+                    }
                 }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                carregando = false
-                urlAtual = url.orEmpty()
-                tituloAtual = view?.title.orEmpty().take(300)
+                aba.carregando = false
+                aba.url = url.orEmpty()
+                aba.titulo = view?.title.orEmpty().take(300)
                 CookieManager.getInstance().flush()
-                runOnUiThread {
-                    atualizarCallbackVoltar()
-                    progresso.visibility = View.GONE
-                    if (!barraEndereco.isFocused) barraEndereco.setText(url.orEmpty())
+                if (aba.id == estadoAbas.ativaId) {
+                    carregando = false
+                    urlAtual = aba.url
+                    tituloAtual = aba.titulo
+                    runOnUiThread {
+                        atualizarCallbackVoltar()
+                        if (aba.id == estadoAbas.ativaId) {
+                            progresso.visibility = View.GONE
+                            if (!barraEndereco.isFocused) {
+                                barraEndereco.setText(aba.url)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -798,7 +891,10 @@ class MainActivity : Activity() {
                 url: String?,
                 isReload: Boolean,
             ) {
-                if (!url.isNullOrBlank()) urlAtual = url
+                if (!url.isNullOrBlank()) {
+                    aba.url = url
+                    if (aba.id == estadoAbas.ativaId) urlAtual = url
+                }
                 runOnUiThread { atualizarCallbackVoltar() }
             }
 
@@ -809,15 +905,17 @@ class MainActivity : Activity() {
                 // Processo de renderizacao morreu: troca o WebView
                 // em vez de derrubar o app.
                 registrar("Processo da pagina morreu; navegador reaberto")
-                runOnUiThread { recriarWebView() }
+                runOnUiThread { recriarWebView(aba) }
                 return true
             }
         }
-        webView.webChromeClient = clienteChrome()
-        webView.setDownloadListener { url, agente, disposicao, tipo, _ ->
+        view.webChromeClient = clienteChrome(aba)
+        view.setDownloadListener { url, agente, disposicao, tipo, _ ->
             if (!Logic.urlPermitida(url)) {
                 registrarPagina("Download bloqueado", url)
-                avisarCurto("Download bloqueado: so http/https publico")
+                if (aba.id == estadoAbas.ativaId) {
+                    avisarCurto("Download bloqueado: so http/https publico")
+                }
                 return@setDownloadListener
             }
             val nome = URLUtil.guessFileName(url, disposicao, tipo)
@@ -829,7 +927,9 @@ class MainActivity : Activity() {
             executorNavegacao.execute {
                 if (!dnsPublicoComCache(url)) {
                     registrarPagina("Download bloqueado (DNS interno)", url)
-                    avisarCurto("Download bloqueado: destino interno")
+                    if (aba.id == estadoAbas.ativaId) {
+                        avisarCurto("Download bloqueado: destino interno")
+                    }
                     return@execute
                 }
                 threadConfirmacao(
@@ -847,36 +947,447 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun recriarWebView() {
+    private fun recriarWebView(aba: Aba) {
+        val eraAtiva = aba.id == estadoAbas.ativaId
         try {
-            recipienteWebView.removeView(webView)
-            webView.destroy()
+            recipienteWebView.removeView(aba.view)
+            aba.view.destroy()
         } catch (e: Exception) {
             // segue para o novo
         }
-        urlAtual = ""
-        tituloAtual = ""
-        carregando = false
-        webView = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            )
+        aba.url = ""
+        aba.titulo = ""
+        aba.carregando = false
+        aba.view = novoWebView()
+        configurarWebView(aba)
+        if (abaTelaCheia === aba) sairTelaCheia(avisarWebView = true)
+        if (eraAtiva) {
+            webView = aba.view
+            urlAtual = ""
+            tituloAtual = ""
+            carregando = false
+            mapaElementos = emptyMap()
+            urlMapa = ""
+            abaMapa = -1L
+            barraEndereco.setText("")
+            progresso.visibility = View.GONE
+            recipienteWebView.addView(aba.view)
+            aba.view.loadUrl("about:blank")
+            atualizarCallbackVoltar()
+            avisar("A pagina travou e a aba foi reaberta")
         }
-        recipienteWebView.addView(webView)
-        configurarWebView()
-        webView.loadUrl("about:blank")
-        atualizarCallbackVoltar()
-        avisar("A pagina travou e o navegador foi reaberto")
     }
 
-    private fun clienteChrome(): WebChromeClient = object : WebChromeClient() {
+    private fun novoWebView(): WebView = WebView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+    }
+
+
+    // ---------------------------------------------------------- abas
+
+    /** Botao de abas da barra: quadrado com o contador dentro. */
+    private fun botaoAbas(): FrameLayout {
+        val contador = TextView(this).apply {
+            textoAbas = this
+            text = "1"
+            textSize = 13f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(corTexto)
+            background = fundoArredondado(corSuperficie, 8, corTexto)
+            layoutParams = FrameLayout.LayoutParams(dp(26), dp(26)).apply {
+                gravity = Gravity.CENTER
+            }
+        }
+        return FrameLayout(this).apply {
+            botaoAbasView = this
+            contentDescription = "Abas: 1"
+            isClickable = true
+            isFocusable = true
+            background = fundoRipple()
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            addView(contador)
+            setOnClickListener { mostrarAbas() }
+        }
+    }
+
+    private fun atualizarContadorAbas() {
+        textoAbas?.text = abas.size.toString()
+        botaoAbasView?.contentDescription = "Abas: ${abas.size}"
+        contagemAbasCache = abas.size
+        indiceAtivaCache = estadoAbas.indiceAtiva
+    }
+
+    /**
+     * Cria aba nova (WebView proprio). Null no limite. Ativar
+     * troca a tela para ela; sem ativar, nasce pausada atras.
+     */
+    private fun criarAba(ativar: Boolean): Aba? {
+        val anterior = estadoAbas.ativaId
+        val id = estadoAbas.abrir() ?: return null
+        val aba = Aba(id, novoWebView())
+        abas.add(aba)
+        configurarWebView(aba)
+        if (ativar) {
+            mostrarAba(aba)
+        } else {
+            // abrir() ativou a nova no estado; sem mostrar, a ativa
+            // continua sendo a anterior (estado e tela coerentes).
+            if (anterior > 0) estadoAbas.ativar(anterior)
+            aba.view.onPause()
+        }
+        atualizarContadorAbas()
+        return aba
+    }
+
+    /** Poe a aba na tela e pausa a anterior (sem som vazando). */
+    private fun mostrarAba(aba: Aba) {
+        if (vistaTelaCheia != null && abaTelaCheia !== aba) {
+            sairTelaCheia(avisarWebView = true)
+        }
+        if (::webView.isInitialized && webView !== aba.view) {
+            recipienteWebView.removeView(webView)
+            webView.onPause()
+        }
+        estadoAbas.ativar(aba.id)
+        webView = aba.view
+        if (aba.view.parent == null) recipienteWebView.addView(aba.view)
+        aba.view.onResume()
+        urlAtual = aba.url
+        tituloAtual = aba.titulo
+        carregando = aba.carregando
+        // Mapa de elementos era da aba anterior: ids nao atravessam.
+        mapaElementos = emptyMap()
+        urlMapa = ""
+        abaMapa = -1L
+        barraEndereco.clearFocus()
+        barraEndereco.setText(aba.url)
+        progresso.visibility = if (aba.carregando) View.VISIBLE else View.GONE
+        atualizarContadorAbas()
+        atualizarCallbackVoltar()
+    }
+
+    private fun fecharAba(aba: Aba) {
+        if (abaTelaCheia === aba) sairTelaCheia(avisarWebView = true)
+        aba.restaurarMidia?.let { relogio.removeCallbacks(it) }
+        val eraAtiva = aba.id == estadoAbas.ativaId
+        val ativaDepois = estadoAbas.fechar(aba.id)
+        abas.remove(aba)
+        try {
+            recipienteWebView.removeView(aba.view)
+            aba.view.stopLoading()
+            aba.view.destroy()
+        } catch (e: Exception) {
+            // ja morta
+        }
+        if (eraAtiva) {
+            mapaElementos = emptyMap()
+            urlMapa = ""
+            abaMapa = -1L
+        }
+        if (abas.isEmpty()) {
+            // Fechou a unica: Logic.Abas ja abriu o id substituto.
+            val nova = Aba(ativaDepois, novoWebView())
+            abas.add(nova)
+            configurarWebView(nova)
+            mostrarAba(nova)
+            nova.view.loadUrl("about:blank")
+        } else if (eraAtiva) {
+            mostrarAba(abas.first { it.id == ativaDepois })
+        } else {
+            atualizarContadorAbas()
+            atualizarCallbackVoltar()
+        }
+    }
+
+    /** Lista de abas: tocar troca, X fecha, botao abre nova. */
+    private fun mostrarAbas() {
+        val dialogo = Dialog(this)
+        dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val folha = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = fundoArredondado(corSuperficie, 24, corBorda)
+            setPadding(dp(20), dp(18), dp(20), dp(14))
+        }
+        folha.addView(
+            textoEstilo("Abas (${abas.size})", 19f, corTexto, negrito = true)
+        )
+        val lista = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        for (aba in abas.toList()) {
+            val ativa = aba.id == estadoAbas.ativaId
+            val linha = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
+                minimumHeight = dp(60)
+                background = if (ativa) {
+                    fundoArredondado(corDestaqueFundo, 14)
+                } else {
+                    fundoRipple()
+                }
+                setPadding(dp(12), dp(8), dp(4), dp(8))
+                val nome = aba.titulo.ifBlank {
+                    Logic.hostDaUrl(aba.url) ?: "Nova aba"
+                }
+                contentDescription =
+                    (if (ativa) "Aba atual: " else "Trocar para a aba: ") + nome
+                setOnClickListener {
+                    dialogo.dismiss()
+                    if (aba in abas) mostrarAba(aba)
+                }
+            }
+            val textos = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                importantForAccessibility =
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                layoutParams = LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                )
+            }
+            textos.addView(textoEstilo(
+                aba.titulo.ifBlank { "Nova aba" }, 16f, corTexto,
+                negrito = ativa,
+            ).apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            textos.addView(textoEstilo(
+                Logic.hostDaUrl(aba.url) ?: "pagina em branco", 13f, corSuave
+            ).apply {
+                setPadding(0, dp(3), 0, 0)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            linha.addView(textos)
+            linha.addView(ImageButton(this).apply {
+                setImageResource(R.drawable.ic_fechar)
+                setColorFilter(corSuave)
+                contentDescription = "Fechar aba " + aba.titulo.ifBlank {
+                    Logic.hostDaUrl(aba.url) ?: "em branco"
+                }
+                background = fundoRipple()
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                setOnClickListener {
+                    fecharAba(aba)
+                    dialogo.dismiss()
+                    mostrarAbas()
+                }
+            })
+            lista.addView(linha)
+        }
+        folha.addView(ScrollView(this).apply {
+            addView(lista)
+            // Teto de altura: com 10 abas a folha nao estoura a
+            // tela nem esconde o "Nova aba" (paisagem/fonte grande).
+            val teto = (resources.displayMetrics.heightPixels * 0.55).toInt()
+            val estimado = dp(60) * abas.size + dp(12)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                minOf(estimado, teto),
+            )
+        })
+        folha.addView(Button(this).apply {
+            text = "Nova aba"
+            isAllCaps = false
+            textSize = 15f
+            minHeight = dp(48)
+            background = fundoArredondado(corDestaque, 24)
+            setTextColor(if (escuro) 0xFF06231C.toInt() else 0xFFFFFFFF.toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+            ).apply { topMargin = dp(14) }
+            setOnClickListener {
+                dialogo.dismiss()
+                val nova = criarAba(ativar = true)
+                if (nova == null) {
+                    avisar("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
+                } else {
+                    nova.view.loadUrl("about:blank")
+                    barraEndereco.requestFocus()
+                }
+            }
+        })
+        aplicarInsetsInferiores(folha, dp(14))
+        dialogo.setContentView(folha)
+        dialogo.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            setGravity(Gravity.BOTTOM)
+        }
+        dialogo.setOnDismissListener {
+            dialogosAbertos.remove(dialogo)
+            relogio.post { atualizarCallbackVoltar() }
+        }
+        mostrarDialogo(dialogo)
+    }
+
+    // ---------------------------------------------- video/tela cheia
+
+    private fun esconderBarrasSistema(esconder: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val controlador = window.insetsController ?: return
+            if (esconder) {
+                controlador.systemBarsBehavior =
+                    android.view.WindowInsetsController
+                        .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controlador.hide(
+                    android.view.WindowInsets.Type.systemBars()
+                )
+            } else {
+                controlador.show(
+                    android.view.WindowInsets.Type.systemBars()
+                )
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (esconder) {
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+    }
+
+    /** Foco de audio para o video nao nascer mudo por disputa. */
+    private fun pedirFocoAudio() {
+        try {
+            val audio = getSystemService(AUDIO_SERVICE)
+                as android.media.AudioManager
+            val pedido = android.media.AudioFocusRequest.Builder(
+                android.media.AudioManager.AUDIOFOCUS_GAIN
+            ).setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(
+                        android.media.AudioAttributes.CONTENT_TYPE_MOVIE
+                    )
+                    .build()
+            ).build()
+            pedidoFocoAudio = pedido
+            audio.requestAudioFocus(pedido)
+        } catch (e: Exception) {
+            // sem foco explicito o WebView ainda toca; nao trava
+        }
+    }
+
+    private fun sairTelaCheia(avisarWebView: Boolean) {
+        val vista = vistaTelaCheia ?: return
+        vistaTelaCheia = null
+        (vista.parent as? ViewGroup)?.removeView(vista)
+        esconderBarrasSistema(false)
+        val callback = callbackTelaCheia
+        callbackTelaCheia = null
+        abaTelaCheia = null
+        pedidoFocoAudio?.let { pedido ->
+            try {
+                (getSystemService(AUDIO_SERVICE)
+                    as android.media.AudioManager)
+                    .abandonAudioFocusRequest(pedido)
+            } catch (e: Exception) {
+                // segue sem foco para abandonar
+            }
+        }
+        pedidoFocoAudio = null
+        if (avisarWebView) callback?.onCustomViewHidden()
+        relogio.post { atualizarCallbackVoltar() }
+    }
+
+    private fun clienteChrome(aba: Aba? = null): WebChromeClient =
+        object : WebChromeClient() {
         override fun onProgressChanged(view: WebView?, novoProgresso: Int) {
-            runOnUiThread { progresso.progress = novoProgresso }
+            if (aba != null && aba.id == estadoAbas.ativaId) {
+                runOnUiThread { progresso.progress = novoProgresso }
+            }
         }
 
         override fun onReceivedTitle(view: WebView?, titulo: String?) {
-            tituloAtual = titulo.orEmpty().take(300)
+            if (aba != null) aba.titulo = titulo.orEmpty().take(300)
+            if (aba != null && aba.id == estadoAbas.ativaId) {
+                tituloAtual = titulo.orEmpty().take(300)
+            }
+        }
+
+        /** target=_blank/window.open: aba nova, nunca some. */
+        override fun onCreateWindow(
+            view: WebView?,
+            isDialog: Boolean,
+            isUserGesture: Boolean,
+            resultMsg: android.os.Message?,
+        ): Boolean {
+            // Popup sem gesto ou de aba atras nao rouba o foco.
+            if (aba == null || !isUserGesture ||
+                aba.id != estadoAbas.ativaId
+            ) {
+                return false
+            }
+            val transporte = resultMsg?.obj as? WebView.WebViewTransport
+                ?: return false
+            val nova = criarAba(ativar = true) ?: run {
+                avisar("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
+                return false
+            }
+            transporte.webView = nova.view
+            resultMsg.sendToTarget()
+            return true
+        }
+
+        override fun onCloseWindow(view: WebView?) {
+            if (aba != null) fecharAba(aba)
+        }
+
+        /** Video em tela cheia de verdade (G1 e afins). */
+        override fun onShowCustomView(
+            vista: View?,
+            callback: CustomViewCallback?,
+        ) {
+            if (vista == null || aba == null) {
+                callback?.onCustomViewHidden()
+                return
+            }
+            sairTelaCheia(avisarWebView = true)
+            vistaTelaCheia = vista
+            callbackTelaCheia = callback
+            abaTelaCheia = aba
+            // Toque no video em tela cheia renova a janela de
+            // midia (pausar/retomar nao volta mudo).
+            vista.setOnTouchListener { _, evento ->
+                if (evento.action == android.view.MotionEvent.ACTION_DOWN) {
+                    ultimoToqueMs = SystemClock.elapsedRealtime()
+                    aba.view.settings.mediaPlaybackRequiresUserGesture = false
+                }
+                false
+            }
+            vista.setBackgroundColor(Color.BLACK)
+            (window.decorView as FrameLayout).addView(
+                vista,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            esconderBarrasSistema(true)
+            pedirFocoAudio()
+            atualizarCallbackVoltar()
+        }
+
+        override fun onHideCustomView() {
+            // So a aba dona fecha a propria tela cheia.
+            if (aba != null && abaTelaCheia === aba) {
+                sairTelaCheia(avisarWebView = false)
+            }
         }
 
         override fun onPermissionRequest(pedido: PermissionRequest) {
@@ -902,7 +1413,9 @@ class MainActivity : Activity() {
         ): Boolean {
             // Alert nao trava a UI: mostra curto (com teto de
             // toasts) e confirma.
-            avisarPagina(mensagem.orEmpty().take(200))
+            if (aba != null && aba.id == estadoAbas.ativaId) {
+                avisarPagina(mensagem.orEmpty().take(200))
+            }
             registrarPagina("Alerta da pagina", url)
             resultado?.confirm()
             return true
@@ -996,12 +1509,26 @@ class MainActivity : Activity() {
         startActivity(Intent.createChooser(intent, "Compartilhar link"))
     }
 
+    /** Link de fora nao pisa na pagina aberta: aba nova. */
+    private fun abaParaLinkExterno(): Aba? {
+        val atual = abaAtiva
+        if (atual.url.isBlank() || atual.url == "about:blank") return atual
+        val nova = criarAba(ativar = true)
+        if (nova == null) {
+            avisar("Limite de ${Logic.MAX_ABAS} abas; link nao aberto")
+        }
+        return nova
+    }
+
     private fun tratarIntent(intent: Intent?) {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_VIEW -> intent.dataString?.let { url ->
                 if (Logic.urlPermitida(url)) {
-                    carregarComDnsValidado(url, rapido = false)
+                    abaParaLinkExterno()?.let { destino ->
+                        intentTratado = true
+                        carregarComDnsValidado(url, rapido = false, aba = destino)
+                    }
                 } else {
                     registrarPagina("Link externo bloqueado", url)
                     avisarCurto("Link bloqueado: so http/https publico")
@@ -1012,7 +1539,10 @@ class MainActivity : Activity() {
                 // comum compartilhado nao vira busca nem navegacao.
                 val url = Logic.extrairUrlHttpDoTexto(texto)
                 if (url != null) {
-                    carregarComDnsValidado(url, rapido = false)
+                    abaParaLinkExterno()?.let { destino ->
+                        intentTratado = true
+                        carregarComDnsValidado(url, rapido = false, aba = destino)
+                    }
                 } else {
                     avisar("Texto compartilhado sem link http/https; nada aberto")
                     registrarPagina("Texto compartilhado sem link", null)
@@ -1036,12 +1566,18 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < 33) return
         // Com dialogo aberto, voltar fecha o dialogo (confirmacao
         // sensivel vira "Nao"), nunca navega atras dele.
-        val podeVoltar = dialogosAbertos.any { it.isShowing } ||
+        val podeVoltar = vistaTelaCheia != null ||
+            dialogosAbertos.any { it.isShowing } ||
             (::webView.isInitialized && webView.canGoBack())
         if (podeVoltar && !callbackVoltarRegistrado) {
             val callback = OnBackInvokedCallback {
                 val dialogo = synchronized(dialogosAbertos) {
                     dialogosAbertos.lastOrNull { it.isShowing }
+                }
+                if (dialogo == null && vistaTelaCheia != null) {
+                    sairTelaCheia(avisarWebView = true)
+                    relogio.post { atualizarCallbackVoltar() }
+                    return@OnBackInvokedCallback
                 }
                 if (dialogo != null) {
                     dialogo.cancel()
@@ -1078,6 +1614,10 @@ class MainActivity : Activity() {
         val dialogo = synchronized(dialogosAbertos) {
             dialogosAbertos.lastOrNull { it.isShowing }
         }
+        if (dialogo == null && vistaTelaCheia != null) {
+            sairTelaCheia(avisarWebView = true)
+            return
+        }
         if (dialogo != null) {
             dialogo.cancel()
         } else if (webView.canGoBack()) {
@@ -1087,6 +1627,27 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onTrimMemory(nivel: Int) {
+        super.onTrimMemory(nivel)
+        // Pressao de memoria: aba atras ja esta pausada; o WebView
+        // rapido (modo 2) e descartavel.
+        if (nivel >= TRIM_MEMORY_RUNNING_LOW) {
+            webViewRapido?.destroy()
+            webViewRapido = null
+            carregandoRapido = false
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (::webView.isInitialized) webView.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) webView.onResume()
+    }
+
     override fun onDestroy() {
         encerrada = true
         cancelarConfirmacaoPendente()
@@ -1094,8 +1655,15 @@ class MainActivity : Activity() {
         sessao.fechar()
         executorFerramentas.shutdownNow()
         executorNavegacao.shutdownNow()
+        sairTelaCheia(avisarWebView = false)
         webViewRapido?.destroy()
-        webView.destroy()
+        for (aba in abas) {
+            try {
+                aba.view.destroy()
+            } catch (e: Exception) {
+                // segue destruindo as outras
+            }
+        }
         super.onDestroy()
     }
 
@@ -1550,7 +2118,9 @@ class MainActivity : Activity() {
         }
 
         secao("Pagina")
-        item(R.drawable.ic_link, "Compartilhar link", "Envia o endereco desta pagina") {
+        item(R.drawable.ic_abas, "Abas (${abas.size})",
+            "Trocar, fechar ou abrir aba nova") { mostrarAbas() }
+        item(R.drawable.ic_compartilhar, "Compartilhar link", "Envia o endereco desta pagina") {
             compartilhar()
         }
         item(R.drawable.ic_recarregar, "Recarregar", "Busca a pagina de novo") {
@@ -2572,6 +3142,8 @@ class MainActivity : Activity() {
             .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
             .put("titulo", tituloAtual.take(300))
             .put("carregando", carregando)
+            .put("abas", contagemAbasCache)
+            .put("aba_ativa", indiceAtivaCache + 1)
             .put("nucleo_rust", Core.nativoCarregado())
     }
 
@@ -2818,6 +3390,15 @@ class MainActivity : Activity() {
         urlMapa = ""
     }
 
+    /**
+     * Id de elemento so vale na aba/url da leitura que o gerou
+     * (modo 3). Id de outra aba nao clica em silencio aqui.
+     */
+    private fun idValidoNaAbaAtiva(id: String): Boolean =
+        id.isBlank() || origemMapa == 2 ||
+            (id in mapaElementos && urlMapa == urlAtual &&
+                abaMapa == estadoAbas.ativaId)
+
     private fun guardarMapa(pagina: JSONObject, origem: Int, url: String) {
         val elementos = pagina.optJSONArray("elementos")
         if (elementos == null) {
@@ -2835,6 +3416,7 @@ class MainActivity : Activity() {
         mapaElementos = mapa
         origemMapa = origem
         urlMapa = url
+        abaMapa = estadoAbas.ativaId
     }
 
     /**
@@ -2892,9 +3474,14 @@ class MainActivity : Activity() {
         if (id.isBlank() && texto.isBlank()) {
             return JSONObject().put("ok", false).put("erro", "informe id ou texto do clique")
         }
+        if (!idValidoNaAbaAtiva(id)) {
+            return JSONObject().put("ok", false)
+                .put("erro", "id nao e desta aba/pagina; releia a pagina")
+        }
         val transferencia = prepararIdVisivel(id, geracao)
         if (!transferencia.ok) return erroSessao()
-        val alvo = avaliarJs(webView, JS_RESOLVER_CLIQUE(id, texto))
+        val abaAlvo = abaAtiva
+        val alvo = avaliarJs(abaAlvo.view, JS_RESOLVER_CLIQUE(id, texto))
         if (!alvo.optBoolean("ok")) {
             return JSONObject().put("ok", false)
                 .put("erro", alvo.optString("erro", "elemento nao encontrado"))
@@ -2949,7 +3536,7 @@ class MainActivity : Activity() {
             val aprovado = confirmarNaTela(
                 "O Ginga quer clicar em " +
                     "\"${rotuloReal.ifBlank { "(sem rotulo)" }}\" na pagina " +
-                    "\"${tituloAtual.take(120)}\".$destino\n\nClicar?",
+                    "\"${abaAlvo.titulo.take(120)}\" (${Logic.hostDaUrl(abaAlvo.url) ?: "sem site"}).$destino\n\nClicar?",
                 geracao, deadlineMs,
             )
             registrar("Clique sensivel " + if (aprovado) "aprovado" else "negado")
@@ -2958,8 +3545,12 @@ class MainActivity : Activity() {
             }
         }
         if (!sessaoOk(geracao)) return erroSessao()
+        if (abaAlvo.id != estadoAbas.ativaId || abaAlvo !in abas) {
+            return JSONObject().put("ok", false)
+                .put("erro", "aba trocou durante o clique; nada clicado")
+        }
         val resultado = avaliarJs(
-            webView,
+            abaAlvo.view,
             JS_CLICAR_CONFIRMADO(id, texto, rotuloReal, acaoEfetiva, metodoEfetivo),
         )
         registrar("Ginga clicou num elemento da pagina")
@@ -2989,9 +3580,14 @@ class MainActivity : Activity() {
         if (valor.length > 10_000) {
             return JSONObject().put("ok", false).put("erro", "valor longo demais")
         }
+        if (!idValidoNaAbaAtiva(id)) {
+            return JSONObject().put("ok", false)
+                .put("erro", "id nao e desta aba/pagina; releia a pagina")
+        }
         val transferencia = prepararIdVisivel(id, geracao)
         if (!transferencia.ok) return erroSessao()
-        val campo = avaliarJs(webView, JS_RESOLVER_CAMPO(id, rotulo))
+        val abaAlvo = abaAtiva
+        val campo = avaliarJs(abaAlvo.view, JS_RESOLVER_CAMPO(id, rotulo))
         if (!campo.optBoolean("ok")) {
             return JSONObject().put("ok", false)
                 .put("erro", campo.optString("erro", "campo nao encontrado"))
@@ -3021,7 +3617,7 @@ class MainActivity : Activity() {
             val aprovado = confirmarNaTela(
                 "O Ginga quer digitar no campo sensivel \"$rotuloCampo\" " +
                     "(${tipo.ifBlank { "campo" }}) da pagina " +
-                    "\"${tituloAtual.take(120)}\".\n\nDigitar?",
+                    "\"${abaAlvo.titulo.take(120)}\" (${Logic.hostDaUrl(abaAlvo.url) ?: "sem site"}).\n\nDigitar?",
                 geracao, deadlineMs,
             )
             registrar("Digitacao sensivel " + if (aprovado) "aprovada" else "negada")
@@ -3031,8 +3627,12 @@ class MainActivity : Activity() {
             }
         }
         if (!sessaoOk(geracao)) return erroSessao()
+        if (abaAlvo.id != estadoAbas.ativaId || abaAlvo !in abas) {
+            return JSONObject().put("ok", false)
+                .put("erro", "aba trocou durante a digitacao; nada digitado")
+        }
         val resultado = avaliarJs(
-            webView, JS_DIGITAR_CONFIRMADO(id, rotulo, tipo, valor)
+            abaAlvo.view, JS_DIGITAR_CONFIRMADO(id, rotulo, tipo, valor)
         )
         // Registro sem o valor digitado: senha nunca entra no log.
         registrar("Ginga digitou num campo da pagina")
@@ -3056,7 +3656,8 @@ class MainActivity : Activity() {
         rotuloCampo: String = "",
         deadlineMs: Long = System.currentTimeMillis() + 180_000,
     ): JSONObject {
-        val form = avaliarJs(webView, JS_RESOLVER_FORM(idCampo, rotuloCampo))
+        val abaAlvo = abaAtiva
+        val form = avaliarJs(abaAlvo.view, JS_RESOLVER_FORM(idCampo, rotuloCampo))
         if (!form.optBoolean("ok")) {
             return JSONObject().put("ok", false)
                 .put("erro", form.optString("erro", "nenhum formulario visivel na pagina"))
@@ -3074,7 +3675,7 @@ class MainActivity : Activity() {
         }
         val aprovado = confirmarNaTela(
             "O Ginga quer enviar o formulario da pagina " +
-                "\"${tituloAtual.take(120)}\"." +
+                "\"${abaAlvo.titulo.take(120)}\" (${Logic.hostDaUrl(abaAlvo.url) ?: "sem site"})." +
                 (if (rotuloBotao.isNotBlank()) "\nBotao: \"$rotuloBotao\"" else "") +
                 "\n\nMetodo: $metodo\nDestino: $destino$divergencia\n\nEnviar?",
             geracao, deadlineMs,
@@ -3084,8 +3685,12 @@ class MainActivity : Activity() {
             return JSONObject().put("ok", false).put("erro", "envio negado na tela")
         }
         if (!sessaoOk(geracao)) return erroSessao()
+        if (abaAlvo.id != estadoAbas.ativaId || abaAlvo !in abas) {
+            return JSONObject().put("ok", false)
+                .put("erro", "aba trocou durante o envio; nada enviado")
+        }
         val resultado = avaliarJs(
-            webView,
+            abaAlvo.view,
             JS_ENVIAR_CONFIRMADO(
                 idCampo, rotuloCampo,
                 metodo.lowercase(), form.optString("acao_efetiva"),
