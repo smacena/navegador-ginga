@@ -303,3 +303,20 @@ login); nenhum outro erro havia.
   com apksigner: certificado SHA-256
   `34787129cbea58f40789a94b57d24fb7373332a8f093de048ed1277812af6365`,
   a mesma chave fixa do APK local.
+
+## Icone 0.2.3 (27/12/2026)
+
+Pedido do Sandro ("Faz um icone mais bonito"). O icone antigo (anel
+branco + agulha sobre azul #0B5FA5) nao combinava com o menu
+verde-azulado. Novo desenho vetorial adaptativo: letra G formada
+por anel orbital aberto a direita com barra horizontal, ponto
+luminoso ambar na ponta superior da orbita, sobre gradiente
+diagonal #0B3D33 -> #0E7C66 (destaque do menu), com brilho suave.
+Auditoria da mudanca: conteudo dentro da zona segura de 66dp
+centrais (x 27..81, y 31..81 de 108), legivel em 24dp na previa,
+contraste branco/ambar sobre verde-escuro, `roundIcon` que faltava
+no manifesto entrou, icone monocromatico/tematico em
+`mipmap-anydpi-v33`, sem PNG novo (APK +~5 KB), aapt2 compila e o
+badging aponta o icone v33, unica permissao segue INTERNET.
+Limite honesto: aparencia final na gaveta do S22 (mascara do
+launcher Samsung e tema) so o aparelho prova.

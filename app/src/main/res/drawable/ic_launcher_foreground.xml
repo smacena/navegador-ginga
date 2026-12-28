@@ -3,7 +3,17 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Letra G formada por um anel orbital aberto a direita, com a
+         barra horizontal do G. Conteudo dentro da zona segura de
+         66dp centrais (21..87) do icone adaptativo. -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,22 a32,32 0 1,0 0.1,0 M54,30 a24,24 0 1,1 -0.1,0 M54,38 L62,54 L54,70 L46,54 Z" />
+        android:fillColor="#F2FBF7"
+        android:pathData="M75.28,70.62 A27,27 0 1,1 75.28,37.38 L67.79,43.23 A17.5,17.5 0 1,0 67.79,64.77 Z" />
+    <path
+        android:fillColor="#F2FBF7"
+        android:pathData="M53,49.5 L76.5,49.5 A4.5,4.5 0 0,1 81,54 A4.5,4.5 0 0,1 76.5,58.5 L53,58.5 Z" />
+    <!-- Ponto luminoso (fadinha) na ponta superior da orbita. -->
+    <path
+        android:fillColor="#FFC857"
+        android:pathData="M75.28,31.38 a6,6 0 1,0 0.1,0 Z" />
 </vector>
