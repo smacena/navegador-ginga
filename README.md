@@ -1,7 +1,13 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.3.5** (0.3.5: automacao mais perto da
+do Sandro. Versao **0.4.0** (0.4.0: incremento 1 do hospedeiro de
+extensoes MV3 — alvo unico e a extensao oficial do Muse
+funcionando aqui sem intermediarios; fundo emulado, ponte
+chrome.* do subconjunto que ela declara publicamente,
+extensao de teste nossa, menu Extensoes e depuracao CDP
+atras de interruptor do Sandro. Ver docs/EXTENSAO-MUSE.md.
+0.3.5: automacao mais perto da
 extensao do Chrome — comando `arrastar` dentro de janela
 incorporada, clique sensivel liberado pelo interruptor da
 sessao, servico em primeiro plano com notificacao enquanto a
@@ -672,3 +678,27 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
   `tocar`/`arrastar`/clique sensivel com o interruptor ligado
   antes de voltar a confirmar): hoje nao ha teto, so
   confirmacao/interruptor e registro de todo desfecho.
+
+
+## Extensoes (0.4.0, em construcao)
+
+Projeto: hospedar a extensao oficial do Muse neste
+navegador, falando direto com os servidores da Meta, sem
+relay e sem Tailscale como requisito. Alvo unico e ela
+funcionando 100%; compatibilidade com todas as extensoes nao
+e requisito. Nao copiamos nem descompilamos codigo da Meta e
+nao contornamos autenticacao: construimos o hospedeiro, a
+extensao oficial entra pelo canal oficial e o login e seu.
+
+Hoje (incremento 1): menu **Extensoes** com a extensao de
+teste escrita por nos (fundo emulado em WebView oculta,
+content script, mensagens, storage, abas/grupos, alarmes,
+painel lateral) e o interruptor de **depuracao CDP**
+(`chrome.debugger`), desligado por padrao — enquanto ligado,
+qualquer app do aparelho pode alcancar o socket de depuracao
+das paginas abertas, por isso so ligue quando for usar a
+extensao. Detalhes, rotas pesquisadas, riscos e plano em
+`docs/EXTENSAO-MUSE.md`. A extensao oficial ainda nao entra
+nesta versao: instalador pelo canal oficial e o proximo
+incremento, e so o teste com a sua conta prova se a Meta
+aceita este ambiente.

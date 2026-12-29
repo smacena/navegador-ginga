@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Eco de teste (Ginga)",
+  "version": "1.0.0",
+  "description": "Extensao de teste escrita por nos para provar o hospedeiro: fundo, content script, mensagens, storage, abas, grupos, alarmes e painel.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "tabGroups",
+    "alarms",
+    "scripting",
+    "sidePanel",
+    "contextMenus",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*/*",
+        "http://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "side_panel": {
+    "default_path": "painel.html"
+  },
+  "action": {
+    "default_title": "Eco de teste"
+  }
+}

@@ -1466,3 +1466,31 @@ provado (so o S22 prova): alarme acordando em Doze real e
 atraso dele, gesto recusado sob esqueleto real, clique
 delegado com pagina mutando de verdade, canal bloqueado no
 aparelho, checklist/status com Tailscale real.
+
+
+## 0.4.0 — hospedeiro de extensoes, incremento 1 (2026-12-29)
+
+Projeto novo autorizado pelo Sandro: navegador exclusivo
+para o Ginga hospedar a extensao oficial do Muse, sem
+intermediarios; alvo unico ela funcionando 100%, nao
+compatibilidade generica. Rotas pesquisadas e decisao em
+docs/EXTENSAO-MUSE.md (hospedeiro MV3 sobre WebView escolhido;
+GeckoView reprovado para o alvo; fork Chromium inviavel por
+build/manutenção). Permissoes publicas da extensao-alvo
+consultadas em espelhos publicos da loja, sem baixar pacote.
+
+Primeira auditoria independente reprovou com 10 altas:
+storage inalcançavel por nome do fio, token vazando para a
+pagina, SSRF novo em tabs/DNR/fundo, storage.json servivel,
+desligar sem revogar, depuracao persistente, contexto morto,
+CDP fragil, reinjecao quebrando, identidade/i18n/module/
+popup. Correcoes aplicadas na mesma rodada; re-auditoria achou
+residuais (reinjeccao, portas, eventos, sucessos fingidos) e a
+terceira achou regressao do timeout CDP + 4 medias alegadas;
+todas corrigidas, residuais declarados em
+docs/EXTENSAO-MUSE.md.
+Provas: suite Kotlin 223/223, ponte.js em Node com hospedeiro
+simulado, compilacao API 36, APK local com assets. So o S22
+prova: fundo vivo, injecao real, painel, CDP de verdade e,
+principalmente, se a Meta aceita este ambiente no login da
+extensao oficial (incremento 2).
