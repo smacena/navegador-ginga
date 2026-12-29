@@ -1192,3 +1192,277 @@ chave. ic_recarregar nao foi redesenhado nem tocado.
   pendente, pressao de memoria e destroy no aparelho so o S22
   prova; nada foi instalado nem houve push nesta rodada, e
   nenhum acesso ao celular/tailnet foi feito.
+
+## Rodada 0.3.4 — percepcao de velocidade (29/12/2026)
+
+Incremento das 9 regras de percepcao de velocidade do reel,
+aplicadas so onde cabem (detalhe regra a regra no README):
+Postel na barra de endereco, etapas reais nas ferramentas e no
+carregamento, validacao na hora em sessao/seletor, cascata do
+menu, esqueleto de pagina nova, interface otimista onde e
+reversivel, reacao ao toque em todo botao, padrao pre-marcado
+(ultima duracao ja existia; ultimo seletor/formato entraram) e
+espera com host/percentual real do WebView, decorrido e Parar.
+Sem percentual inventado, sem ETA inventado, interruptor de
+toques nao vira padrao ligado.
+
+Auditoria integral como portao de saida, com auditor
+independente somente-leitura e cascata ate limpar as medias:
+
+1. Primeira rodada: 1 alta (esqueleto/chip/banner com toque
+   atravessando para pagina invisivel, inclusive confirmacao
+   sensivel sobre esqueleto), 11 medias (Parar nao limpava
+   aba.carregando, voltar SPA prendia chip, animadores sem
+   cancelar no destroy, banner orfao, Postel transformando
+   busca em URL, fragmento SPA perdido com esquema, feedback
+   otimista mentindo ao bloquear, item de menu invisivel
+   tocavel, validacao sem segurar dialogo, chip a 100% e
+   percentual resetado, seletor padrao sensivel salvo antes de
+   funcionar) e baixas. Todas corrigidas na rodada.
+2. Segunda rodada: medias restantes na trava de ferramenta na
+   fase do evaluate (watchdog com geracao), tique de 4 s contra
+   DNS legitimo (so etapas voltar/avancar/recarregar morrem),
+   confirmacao sobre esqueleto surgido no meio (esconder no
+   instante do dialogo), bloquear link apagando chip de carga
+   em curso (restaura com percentual da aba) e percentual
+   velho da aba (reset em onPageStarted/Parar). Corrigidas.
+3. Terceira rodada: watchdog cobria a fase do executor e o
+   finally de uma ferramenta invalidava a seguinte, vazando a
+   trava. Token por ferramenta: entrar no executor desarma o
+   watchdog de leitura e so o dono solta trava/banner.
+   Corrigida, com as baixas da rodada.
+
+Seguranca conferida nas rodadas: controle desligado por
+padrao, interruptor de toques por sessao sem persistir,
+ferramentas manuais inalcançaveis remotamente (overlays nao
+sao comando nem alcancaveis pelo toque remoto, que despacha
+so no WebView), confirmacoes sensiveis mantidas, Postel sem
+furar SSRF/DNS/userinfo e sem correcao no comando remoto
+(postel=false), icone de recarregar com geometria aprovada
+intacta (so gira). Sensacao de velocidade na mao, chip com
+host longo e TalkBack so o S22 prova.
+
+## Rodada 0.3.5 — arrastar, delegacao, servico da sessao (29/12/2026)
+
+Episodio e pedido: no resgate Epic de 29/12/2026 o Ginga chegou
+ao modal R$ 0,00, mas o botao "Adicionar" estava abaixo da area
+visivel dentro da janela incorporada e precisava rolar dentro
+dela — tocar nao arrasta e o `rolar` (JS) rola a pagina
+principal, nao a janela; o Sandro resgatou ele mesmo. Ele
+reclamou tambem dos pedidos de permissao/confirmacao e de ter
+que manter o app aberto na tela, e quer automacao proxima da
+extensao do Chrome. Incremento local, sem push/CI/instalacao
+nesta rodada; auditoria completa pendente (secao preparada no
+fim).
+
+O que entrou:
+
+1. Comando `arrastar` (x1/y1 -> x2/y2, 0 a 1000 relativos a
+   area visivel do WebView da aba ativa, `duracao_ms` 100 a
+   2000, padrao 350): DOWN/MOVE interpolado (passo ~16 ms,
+   teto 125)/UP despachado so no WebView, mesmo regime do
+   tocar (interruptor ligado executa, desligado confirma na
+   tela com descricao e marcador que acompanha o gesto).
+   Recusas JSON proprias: `coordenada_invalida` (fora de
+   0..1000 ou inicio igual ao fim), `duracao_invalida`,
+   `sessao_encerrada`, `dialogo_aberto`, `activity_pausada`,
+   `tela_cheia`, `teclado_aberto` (inicio ou fim sob o
+   teclado), `aba_trocou`, `prazo_esgotado` (gesto inteiro +
+   margem tem que caber no prazo util), `arrastar_cancelado`
+   (base caiu no meio: sobe ACTION_CANCEL, nao UP). Registro
+   com coordenadas, duracao, host e desfecho. Logica pura em
+   Logic (decidirArrastar/passosArrastar/arrastarCabeNoPrazo),
+   reaproveitando coordenada/pixel/recusa/autorizacao do tocar.
+2. Menos confirmacao: com o interruptor da sessao ligado,
+   clique sensivel por nome/id dentro da pagina (Obter,
+   Adicionar, Aceito — "adicionar"/"aceito" entraram na lista
+   sensivel, nao estavam) nao pede confirmacao individual; a
+   autorizacao e sessao + interruptor. Continuam confirmando
+   sempre: enviar formulario (inclui clicar em submit e em
+   input de imagem, que tambem envia — o resolver JS passou a
+   tratar `image` como submit), download e digitacao sensivel;
+   permissao de site (camera/mic/localizacao) continua negada
+   direto. Decisao pura testavel
+   (Logic.cliquePrecisaConfirmacao), rechecagem do interruptor
+   antes de submeter o clique liberado, registro especifico do
+   clique sensivel delegado. Texto do interruptor na UI e no
+   README refeito com o escopo novo.
+3. Servico em primeiro plano enquanto a sessao esta aberta
+   (SessaoService.kt): notificacao "Controle do Ginga ativo"
+   com contagem regressiva do sistema (ou "ate voce desligar")
+   e acao Encerrar sessao (callback para a MainActivity, dona
+   da sessao); start ao abrir e ao trocar/estender o tempo,
+   stop ao fechar/vencer/destruir. START_NOT_STICKY: processo
+   morto nao ressuscita sessao, e o servico nao segura alem do
+   prazo (quem fecha e o tique da sessao). Tipo `specialUse`
+   + `FOREGROUND_SERVICE_SPECIAL_USE` + property de subtipo:
+   o caso nao e tipo padrao e `dataSync` tem teto de 6 h/dia
+   no Android 15 (targetSdk 36), incompativel com sessao
+   longa/"ate desligar". `POST_NOTIFICATIONS` declarada mas
+   nunca pedida em runtime: no Android 13+ sem ela o servico
+   roda e o aviso fica so em "Apps ativos", nao na gaveta
+   (comportamento documentado do Android); ativar nas
+   configuracoes mostra na gaveta com Encerrar. Sem wake
+   lock: tela desligada pode dormir a CPU (Doze) e pausar
+   renderizacao, declarado. Com a sessao aberta o onPause nao
+   pausa mais a pagina da aba ativa (automacao em segundo
+   plano); fechar a sessao com o app fora da tela pausa de
+   volta. Toque/arrastar continuam recusando fora da tela;
+   clique por nome/id segue o regime do interruptor tambem em
+   segundo plano — mudanca de superficie declarada no README.
+4. Diagnostico: checklist no menu (secao Controle) so com o
+   que da para saber localmente — sessao e tempo, delegacao,
+   endereco 100.x da interface do Tailscale presente ou nao
+   (enumeracao de interfaces; nenhum 100.x = "parece
+   desligado"; falha ao enumerar = "nao deu para saber", sem
+   afirmar), servico ativo, notificacao visivel. Status
+   remoto ganha `servico_ativo`, `ip_tailnet_presente`
+   (booleano, cache de 10 s; a lista de enderecos nao sai do
+   aparelho) e `delegacao_sem_confirmacao` (campo antigo
+   mantido, mesmo valor). Logica pura do checklist e do IP em
+   Logic, testada.
+5. README: guia curto (Tailscale sempre ligado/always-on, DNS
+   privado que ja derrubou a internet dele, sessao longa,
+   interruptor ligado = delegado anda sozinho), limites
+   honestos vs extensao do Chrome e lista de comandos com
+   `arrastar`. Versao 0.3.5, versionCode 14. Icone aprovado
+   intacto.
+
+Provas desta rodada: suite Kotlin completa pelo metodo do
+projeto (kotlinc + JUnit local) 145/145 (127 anteriores + 18
+novos em Incremento035Test: arrastar validacao/regime/
+interpolacao sem sair da pagina/prazo, clique sensivel com e
+sem interruptor e submit sempre confirmando, IP 100.x e
+checklist). App compilado contra android.jar API 36
+(aapt2 + kotlinc, COMPILE_OK; warnings so os deprecados ja
+conhecidos) e APK local montado pelo metodo do projeto
+(aapt2 + d8 + zipalign + apksigner, mesma chave fixa):
+0.3.5/versionCode 14 conferido no badging,
+foregroundServiceType specialUse (0x40000000) e property no
+manifesto do APK, permissoes INTERNET + FOREGROUND_SERVICE +
+FOREGROUND_SERVICE_SPECIAL_USE + POST_NOTIFICATIONS. Rust nao
+tocado, nao rodado. Nao provado (so o S22 prova): arrastar
+rolando dentro da janela real da Epic, servico/notificacao/
+Encerrar no aparelho (inclusive sem POST_NOTIFICATIONS),
+clique delegado com o app em segundo plano, checklist com o
+Tailscale real, lint do Gradle/CI (nao rodado nesta rodada).
+
+### Auditoria completa da 0.3.5 — achados e correcao
+
+Secao preparada para a auditoria integral (portao de saida do
+incremento). Riscos e pontos para o auditor conferir, sem
+pre-julgar:
+
+- Servico: startForegroundService a partir de todos os
+  caminhos que chamam iniciarServicoSessao (abrir/trocar/
+  estender sao da tela; confirmar que nenhum caminho em
+  segundo plano chama), prazo de startForeground se o
+  startForeground lancar, Encerrar da notificacao com activity
+  destruida/recriada, callback estatico segurando a activity,
+  notificacao com icone vetorial como small icon, cronometro
+  invertido com prazo trocado/estendido, servico orfao se a
+  sessao vencer com o processo suspenso, lint de FGS no CI
+  (tipo/permissao/property).
+- Delegacao: clique sensivel em segundo plano com a pagina nao
+  pausada (superficie nova), confirmacoes que esperam em
+  segundo plano (submit/download/campo sensivel) e o desfecho
+  JSON delas, download disparado por clique delegado
+  confirmando no listener, elemento com texto de ferramenta
+  manual clicado com delegacao ligada (registro basta?),
+  submit disfarcado alem de submit/image (button sem type,
+  formaction, Enter em campo), rotulos novos
+  adicionar/aceito nao quebrando fluxo sem delegacao.
+- Arrastar: gesto sintetico em iframe cross-origin real,
+  passos postados sobrevivendo a troca de aba/dialogo no meio
+  (CANCEL unico, marcador, toqueRemotoEmAndamento sempre
+  resetado), latch com duracao maxima + fila de comandos,
+  marcador acompanhando sem vazar view, arrastar com teclado/
+  tela cheia/dialogo de confirmacao de outro comando.
+- Diagnostico/status: enumeracao de interfaces vazando algo
+  alem do booleano, cache do IP mascarando Tailscale que caiu,
+  checklist afirmando alem do detectavel, custo do status.
+- Manifesto/permissoes: POST_NOTIFICATIONS declarada sem
+  pedido runtime (prompt automatico em alguma versao?),
+  FOREGROUND_SERVICE_SPECIAL_USE em API < 34, instalacao por
+  cima da 0.3.4 com permissoes novas.
+
+### Correcao dos achados da auditoria da 0.3.5 (29/12/2026)
+
+Medias, todas corrigidas:
+
+- M1 Mutacao entre resolver e clicar/digitar: retrato
+  completo do elemento/campo (Logic.RetratoClique/
+  RetratoCampo — todos os campos da classificacao e do
+  destino) recalculado pelo JS no mesmo instante da acao,
+  igualdade exata fail-closed; qualquer mudanca aborta sem
+  executar, inclusive no caminho delegado (interruptor nao
+  libera submit mutado: nem clica; a proxima tentativa
+  classifica o elemento novo e submit confirma sempre).
+  Helpers JS retratoClique/retratoCampo compartilhados entre
+  resolucao e confirmacao, tetos de truncamento iguais nos
+  dois lados.
+- M2 CPU dormindo: alarme inexacto setAndAllowWhileIdle
+  (ELAPSED_REALTIME_WAKEUP, sem permissao nova, sem exact
+  alarm, sem wake lock) para o vencimento, via
+  VencimentoReceiver (exported=false); agendado ao abrir,
+  reagendado ao estender/trocar, cancelado ao fechar/
+  destruir; sem prazo, sem alarme. Primeiro sinal de acordar
+  (onResume) tambem fecha sessao vencida. Residual honesto:
+  alarme inexacto pode atrasar minutos em Doze profundo —
+  servico/notificacao podem passar um pouco do prazo;
+  comando ja recusa por prazo vencido antes do fechamento
+  formal.
+- M3 Pagina viva em segundo plano declarada onde ele
+  consente: frase no texto do interruptor (dialogo de tempo
+  e menu) e no README — com a sessao aberta a pagina segue
+  executando (JS/timers/rede, audio pode continuar, bateria/
+  dados) mesmo minimizado; fechar/vencer pausa de novo.
+  Pausar midia ao sair nao entrou: nao e testavel aqui e
+  poderia quebrar fluxo delegado/video legitimo; ficou o
+  texto honesto.
+- M4 Arrastar minimo: distancia minima real de 24 unidades
+  normalizadas (magnitude); dx=1 em 2000 ms recusa como
+  coordenada_invalida, rolagem curta legitima (dy=30)
+  continua possivel. Mensagem de erro diz o minimo.
+
+Baixas, todas corrigidas:
+
+- B1 Userinfo com esquema: na barra vira busca (como sem
+  esquema), em comando remoto (postel=false) bloqueia
+  (vazio) sem vazar texto ao buscador; @ em caminho/query
+  nao e userinfo e segue normal. Textos e testes ajustados.
+- B2 Checklist/status: estado da notificacao distingue
+  permissao, canal bloqueado (importancia NONE) e
+  desconhecido; texto condicionado ao servico ativo (sem
+  afirmar visivel/"o servico roda" sem servico). Status:
+  falha de enumeracao de interfaces nao e cacheada como
+  false — ip_tailnet_presente null +
+  ip_tailnet_conhecido=false, proxima chamada tenta de novo.
+- B3 Gesto e esqueleto: tocar/arrastar delegado recusa com
+  erro_tipo esqueleto_visivel enquanto o esqueleto cobre a
+  pagina; no despacho e a cada passo/antes do UP barra
+  qualquer gesto. Caminho confirmado nao e barrado na
+  entrada (a confirmacao esconde o esqueleto antes de
+  perguntar, revelando a pagina).
+- B4 README: confirmacao tem o prazo do comando, nao
+  "espera voce voltar"; sem resposta dentro do prazo nada
+  executa (voltar dentro do prazo ainda permite responder).
+
+Provas desta correcao: suite completa pelo metodo do projeto
+156/156 (145 anteriores + 11 novos em
+Correcao035AuditoriaTest: retrato mutado button->submit/
+aria/href/identidade/destino e campo virando sensivel,
+alarme so com prazo, distancia minima e rolagem curta,
+userinfo barra/comando, checklist canal/texto condicionado,
+esqueleto_visivel). JS_COMUM extraido e rodado no Node com
+elementos falsos: retrato muda em mutacao submit+formaction,
+aria-label e autocomplete. APK local pelo metodo do projeto
+(aapt2 + kotlinc COMPILE_OK, so warnings deprecados ja
+conhecidos; d8 + zipalign + apksigner, mesma chave):
+0.3.5/versionCode 14, receiver de vencimento exported=false
+no manifesto do APK, permissoes inalteradas (nenhuma nova).
+Icone intacto, sem push/CI/instalacao nesta rodada. Nao
+provado (so o S22 prova): alarme acordando em Doze real e
+atraso dele, gesto recusado sob esqueleto real, clique
+delegado com pagina mutando de verdade, canal bloqueado no
+aparelho, checklist/status com Tailscale real.

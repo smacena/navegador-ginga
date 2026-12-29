@@ -313,10 +313,11 @@ class AuditoriaTest {
             "https://exemplo.com/pagina",
             Logic.normalizarEndereco("HtTpS://exemplo.com/pagina"),
         )
-        // Userinfo sai; sobra o host de verdade.
-        assertEquals(
-            "https://evil.com/",
-            Logic.normalizarEndereco("https://banco.com@evil.com/"),
+        // Userinfo com esquema vira busca: nao abre o host
+        // escondido (nem em silencio).
+        assertTrue(
+            Logic.normalizarEndereco("https://banco.com@evil.com/")
+                .startsWith("https://duckduckgo.com/?q=")
         )
         // Sem esquema, autoridade com @ vira busca, nao abre escondido.
         assertTrue(

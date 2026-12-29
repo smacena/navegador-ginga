@@ -1,10 +1,17 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.3.3** (0.3.0: abas de verdade, video com som e
+do Sandro. Versao **0.3.5** (0.3.5: automacao mais perto da
+extensao do Chrome — comando `arrastar` dentro de janela
+incorporada, clique sensivel liberado pelo interruptor da
+sessao, servico em primeiro plano com notificacao enquanto a
+sessao esta aberta e checklist de diagnostico no menu; ver
+"Controle pelo Ginga". 0.3.4: regras de percepcao de
+velocidade que cabem num navegador, ver secao propria abaixo;
+0.3.3: toque em janela incorporada; 0.3.0: abas de verdade, video com som e
 tela cheia; 0.3.1: auditoria de icones refeita; 0.3.2: ponta do
 icone de recarregar na geometria B aprovada por ele em imagem;
-0.3.3: toque em janela incorporada com interruptor por sessao e
+toque em janela incorporada com interruptor por sessao e
 respostas em JSON nos caminhos conhecidos, depois do teste
 Epic no S22, da auditoria independente da 0.3.3 e de quatro
 rodadas de correcao pos-auditoria/re-auditoria (efeito postado
@@ -42,10 +49,61 @@ docs/AUDITORIA.md).
   `confirm`/`prompt` da pagina sao negados sem dialogo.
 - WebView do sistema, interface programatica com visual proprio
   (claro/escuro seguindo o sistema, icones vetoriais), sem
-  AndroidX/Compose, sem telemetria, sem servico permanente em segundo
-  plano. APK de poucos MB, so arm64, unica permissao: INTERNET.
+  AndroidX/Compose, sem telemetria e sem servico permanente: o
+  unico servico em segundo plano e o da sessao de controle, que
+  so existe enquanto a sessao que voce abriu esta aberta, com
+  notificacao visivel. APK de poucos MB, so arm64. Permissoes:
+  INTERNET, servico em primeiro plano (e o tipo dele) e
+  notificacoes declarada mas nunca pedida em runtime (ver
+  "Controle pelo Ginga").
 - Perfil proprio e persistente: cookies e logins ficam nele,
   separados do Chrome. Nada sincroniza.
+
+## Percepcao de velocidade (0.3.4)
+
+As 9 regras do reel, aplicadas so onde fazem sentido de verdade
+neste navegador — sem progresso fingido:
+
+1. **Lei de Postel** — a barra de endereco arruma a entrada:
+   espacos em volta dos pontos (`g1 . globo . com`), virgula no
+   lugar do ponto (`www,exemplo,com`), esquema torto (`https//`,
+   `https:/`), ponto final, TLD obvio digitado errado (`.con`,
+   `.cmo`, `.ocm`, `.vom` viram `.com`) e espaco no caminho vira
+   `%20`. Texto com cara de busca continua busca; truque de
+   userinfo (com ou sem esquema, ex. `https://banco.com@evil.com`)
+   vira busca, nunca abre o host escondido; em comando remoto
+   bloqueia.
+2. **Ilusao do trabalho** — em vez de rodinha muda, o app diz a
+   etapa real: "Procurando g1.globo.com", "Lendo a pagina",
+   "Separando o conteudo de leitura", "Gerando PDF (N blocos)",
+   "Salvando em Downloads", "Gerando CSV da tabela 2 de 5".
+3. **Validacao na hora** — tempo de sessao e seletor CSS validam
+   enquanto digita, com mensagem e borda vermelha no erro obvio,
+   antes de confirmar.
+4. **Mostrar aos poucos** — itens do menu entram em cascata curta.
+   Esconder secoes do menu atras de "ver mais" nao entrou: as
+   ferramentas sao o uso principal e esconder atrasaria o toque.
+5. **Tela esqueleto** — pagina nova/sem conteudo mostra esqueleto
+   de artigo com o host, sem fingir texto; some quando a pagina
+   comeca a pintar (progresso >= 30%) ou termina. Recarregar
+   pagina ja aberta nao cobre o conteudo com esqueleto.
+6. **Interface otimista** — aba nova aparece na hora com
+   esqueleto, endereco digitado vira chip de carregamento no
+   mesmo toque. Salvar arquivo, abrir sessao e acao sensivel NAO
+   sao otimistas: so confirmam depois de acontecer de verdade.
+7. **Regra dos 0,1 segundo** — todo botao/item reage no dedo
+   (ripple contido + encolhida leve), e o icone de recarregar
+   gira enquanto a pagina carrega (geometria aprovada intacta).
+8. **Efeito do padrao** — ultima duracao de sessao vem preenchida
+   (ja existia), ultimo seletor CSS e ultimo formato de
+   exportacao vem pre-marcados. O interruptor de toques NAO vem
+   ligado por padrao: e escolha de seguranca por sessao.
+9. **Espera com prazo** — chip de carregamento com host,
+   percentual que o WebView reporta (dado real, nao inventado),
+   tempo decorrido, aviso de demora depois de 15 s e botao
+   Parar; ferramentas mostram etapa + segundos decorridos e
+   contagens reais. Estimativa de "faltam X s" nao entrou: o app
+   nao sabe, e inventar seria mentir.
 
 ## Instalar
 
@@ -103,17 +161,22 @@ sai e onde cai:
   - *Copiar links da pagina* — texto e endereco de cada link
     http/https, sem repetir, para a area de transferencia.
     Ate 500 links; o aviso diz se bateu no limite.
-- **Controle do Ginga** — tempo da sessao, interruptor de toques em
-  janelas incorporadas (ver "Controle pelo Ginga") e registro de acoes.
+- **Controle do Ginga** — tempo da sessao, interruptor de delegacao
+  sem confirmar cada acao na pagina (ver "Controle pelo Ginga"),
+  checklist de diagnostico (sessao, delegacao, endereco 100.x do
+  Tailscale, servico, notificacao) e registro de acoes.
 
 Todas essas ferramentas sao **so do Sandro**: so o toque fisico dele
 dispara qualquer uma. O servidor de controle nao tem comando para
 isso. O clique remoto clica em elemento da pagina via JavaScript e o
-toque por coordenadas (`tocar`) e despachado so dentro da pagina (no
-WebView da aba ativa): nenhum dos dois alcanca a interface nativa —
-barra, menu e ferramentas manuais ficam fora do caminho. Um elemento
-da pagina com texto parecido (ex.: "Salvar pagina em PDF", "Extrair
-tabelas") ainda cai na confirmacao de clique sensivel.
+toque/arrastar por coordenadas (`tocar`/`arrastar`) e despachado so
+dentro da pagina (no WebView da aba ativa): nenhum dos dois alcanca
+a interface nativa — barra, menu e ferramentas manuais ficam fora
+do caminho. Um elemento da pagina com texto parecido (ex.: "Salvar
+pagina em PDF", "Extrair tabelas") cai na confirmacao de clique
+sensivel com a delegacao desligada; com ela ligada, o clique
+acontece so no elemento da pagina e fica no registro — a
+ferramenta nativa continua inalcancavel.
 
 Fora do escopo por decisao registrada: seguir links do mesmo site em
 lote (proximo passo possivel, com limite escolhido na tela),
@@ -155,12 +218,29 @@ entraram na 0.3.0, depois do teste no S22.)
   texto/aria-label/title/alt/value de botao —, id/name/class e
   destino de verdade, revalidados no clique): enviar formulario
   (mostra metodo e destino **efetivos do botao**, com aviso se o
-  `formAction` divergir do formulario), clicar em
-  comprar/pagar/confirmar/buy/pay e semelhantes em portugues e
-  ingles — incluindo rotulo vazio e genericos como
-  continuar/OK/sim/prosseguir —, digitar em campo de
-  senha/codigo/cartao/documento (rotulo, placeholder e aria-label
-  contam), baixar arquivo (mostra a origem; DNS conferido antes).
+  `formAction` divergir do formulario; clicar em botao de enviar
+  — submit ou input de imagem — conta como enviar), clicar em
+  comprar/pagar/confirmar/obter/adicionar/aceito/buy/pay e
+  semelhantes em portugues e ingles — incluindo rotulo vazio e
+  genericos como continuar/OK/sim/prosseguir —, digitar em campo
+  de senha/codigo/cartao/documento (rotulo, placeholder e
+  aria-label contam), baixar arquivo (mostra a origem; DNS
+  conferido antes). **Com o interruptor de delegacao ligado**
+  (abaixo), o clique sensivel dentro da pagina nao pede
+  confirmacao individual; enviar formulario, baixar arquivo e
+  digitar em campo sensivel continuam pedindo sempre, mesmo com
+  ele ligado. A confirmacao tem o prazo do comando (no maximo
+  60 s, nunca alem do prazo menos a margem de resposta): ela
+  nao espera voce voltar indefinidamente — se voce voltar
+  dentro do prazo ainda pode responder; sem resposta dentro
+  do prazo, nada e executado. Entre resolver o elemento e
+  clicar/digitar, o retrato completo dele (tipo, rotulos,
+  href, identidade e destino efetivo; no campo, tipo,
+  autocomplete, nome e dicas) e recalculado no instante da
+  acao e qualquer mudanca aborta sem executar — elemento que
+  vira submit ou campo que vira sensivel no meio nao fura a
+  confirmacao, nem com a delegacao ligada; e so reler a
+  pagina e tentar de novo.
   Voltar durante a confirmacao e "Nao". Camera/microfone/
   localizacao de site sao negados direto, com registro: sem a
   permissao Android correspondente, conceder nao funcionaria
@@ -190,27 +270,103 @@ entraram na 0.3.0, depois do teste no S22.)
   relativos a area visivel da pagina): o toque e despachado so
   dentro da pagina (no WebView da aba ativa), nao na barra, no
   menu nem nas ferramentas manuais — nem nas bordas (1000 e o
-  ultimo pixel do WebView). Com dialogo do app aberto, app fora
-  da tela, video em tela cheia ou ponto sob o teclado, o toque e
-  recusado com `erro_tipo` proprio (`dialogo_aberto`,
-  `activity_pausada`, `tela_cheia`, `teclado_aberto`), sem tocar
-  as cegas. A leitura (`ler`/`ler_rapido`) sinaliza
+  ultimo pixel do WebView). No resgate seguinte (29/12/2026), o
+  botao estava **abaixo da area visivel dentro da janela** e
+  precisava rolar dentro dela: tocar nao arrasta, e o `rolar`
+  rola a pagina principal, nao a janela. Para isso existe o
+  comando **`arrastar`** (`x1`/`y1` -> `x2`/`y2`, 0 a 1000,
+  `duracao_ms` de 100 a 2000, padrao 350): gesto
+  descer/mover/subir despachado so no WebView, no mesmo regime
+  do tocar. Com dialogo do app aberto, app fora da tela, video
+  em tela cheia, esqueleto de carregamento cobrindo a pagina
+  (gesto delegado; o confirmado revela a pagina antes de
+  perguntar) ou ponto sob o teclado, tocar e arrastar sao
+  recusados com `erro_tipo` proprio (`dialogo_aberto`,
+  `activity_pausada`, `tela_cheia`, `esqueleto_visivel`,
+  `teclado_aberto`), sem gesto as cegas nem atravessando a
+  cobertura do esqueleto; coordenada fora, deslocamento menor
+  que 24 (pressao longa disfarcada — rolagem curta de verdade
+  continua possivel) e duracao fora da faixa recusam com
+  `coordenada_invalida`/`duracao_invalida`,
+  e aba/sessao/pagina mudando no meio cancela o gesto
+  (`aba_trocou`/`sessao_encerrada`/`arrastar_cancelado`). Todo
+  desfecho fica no registro com coordenadas e site. A leitura (`ler`/`ler_rapido`) sinaliza
   `janelas_incorporadas` (quantas, visiveis, `sem_acesso` — outra
   origem ou janela isolada; `outra_origem` e apelido do mesmo
   numero) com a dica captura+tocar, sem vazar conteudo da janela;
   no `ler_rapido` (fora da tela) a dica manda abrir na aba visivel
-  antes, porque captura e tocar sao sempre da aba visivel.
+  antes, porque captura, tocar e arrastar sao sempre da aba visivel.
 - **Por que confirmar?** Com o interruptor desligado (padrao),
-  cada toque pede confirmacao na tela, com anel marcando o ponto:
-  e a barreira para o Ginga nao tocar em comprar/pagar/aceitar
-  dentro de uma janela que ele nem consegue ler. Se voce quiser,
-  ligue **"Permitir toques em janelas incorporadas sem confirmar
-  cada um"** no dialogo de tempo ou no menu Controle: vale so
-  naquela sessao, desliga sozinho ao fechar ou vencer, e libera
-  **so** toques dentro da pagina/janelas incorporadas — enviar
-  formulario, baixar arquivo, digitar em campo sensivel e as
-  ferramentas manuais continuam pedindo confirmacao. Todo toque
-  fica no registro com coordenadas e site.
+  cada toque/arrastar e cada clique sensivel pede confirmacao na
+  tela (anel marcando o ponto, no gesto): e a barreira para o
+  Ginga nao acionar comprar/pagar/aceitar dentro de uma janela
+  que ele nem consegue ler. Se voce quiser que ele ande sozinho,
+  ligue **"Permitir acoes na pagina sem confirmar cada uma"** no
+  dialogo de tempo ou no menu Controle: vale so naquela sessao,
+  desliga sozinho ao fechar ou vencer, e libera tocar, arrastar
+  e clicar em botao sensivel por nome/id **dentro da pagina**
+  (Obter, Adicionar, Aceito...) sem confirmar cada um — a
+  autorizacao e a sessao que voce abriu mais esse interruptor.
+  **Nao libera**: enviar formulario (inclui botao de enviar),
+  baixar arquivo, digitar em campo sensivel e as ferramentas
+  manuais continuam pedindo confirmacao sempre; camera,
+  microfone e localizacao de site continuam negados direto.
+  Tudo fica no registro (coordenadas, site e desfecho).
+  **Pagina viva em segundo plano**: com a sessao aberta, a
+  pagina continua executando mesmo com o app minimizado —
+  JavaScript, timers e rede seguem rodando, audio/video pode
+  continuar tocando e isso gasta bateria e dados. E o preco
+  da automacao em segundo plano; fechar ou vencer a sessao
+  pausa a pagina de novo. O texto do interruptor na tela diz
+  o mesmo onde voce consente.
+- **App em segundo plano (0.3.5)**: com a sessao aberta, um
+  servico em primeiro plano segura o processo vivo e mostra a
+  notificacao **"Controle do Ginga ativo"**, com o tempo
+  restante (contagem do sistema) e o botao **Encerrar sessao**.
+  Sair do app nao derruba mais a sessao: leitura, navegacao e
+  clique por nome/id continuam com o app em segundo plano
+  enquanto a sessao estiver aberta. Toque e arrastar continuam
+  exigindo o app na tela (gesto as cegas e recusado,
+  `activity_pausada`). O servico nao abre nem renova sessao, nao
+  segura alem do prazo e nao ressuscita sessao vencida: fechou,
+  venceu ou o processo morreu, ele para junto. Tipo
+  `specialUse` (o Android 14+ exige tipo; `dataSync` tem teto
+  de 6 h/dia no Android 15 e quebraria sessao longa). Sem wake
+  lock, de proposito: com a tela desligada o Android pode dormir
+  a CPU e o servidor pode demorar a responder ate o aparelho
+  acordar, e a renderizacao da pagina pode pausar. O prazo da
+  sessao nao depende so do tique de 1 s (que nao roda com a CPU
+  dormindo): um alarme inexacto do sistema
+  (`setAndAllowWhileIdle`, sem permissao nova, sem alarme exato)
+  acorda o processo no vencimento para fechar sessao, servico
+  e notificacao; ele e cancelado/reagendado ao fechar, estender
+  ou trocar o tempo. Residual honesto: alarme inexacto pode
+  atrasar minutos em Doze profundo, entao o fechamento pode
+  passar um pouco do prazo — comando ja recusa por prazo
+  vencido mesmo antes, e voltar ao app fecha na hora. A permissao
+  de notificacoes **nunca e pedida em runtime**: sem ela, no
+  Android 13+ o servico roda do mesmo jeito, mas o aviso fica so
+  em **"Apps ativos"** em vez da gaveta de notificacoes (e o
+  botao Encerrar da notificacao nao aparece). Para ver na
+  gaveta, ative as notificacoes do app uma vez nas
+  configuracoes do Android. O checklist no menu mostra esse
+  estado.
+- **Diagnostico no menu**: a secao Controle mostra um checklist
+  do que da para saber localmente — sessao aberta/fechada e
+  tempo restante, delegacao ligada/desligada, endereco 100.x da
+  interface do Tailscale presente ou nao (sem nenhum 100.x, o
+  texto diz que o Tailscale parece desligado), servico ativo e
+  notificacao (permissao e importancia do canal: canal
+  bloqueado nas configuracoes e sinalizado a parte, e o texto
+  so afirma notificacao visivel com o servico de pe). Presenca
+  da interface nao prova que o outro lado alcanca a porta
+  (ACL/rede nao sao detectaveis daqui); falha ao enumerar as
+  interfaces e "nao deu para saber", nunca "Tailscale
+  desligado". O `status` remoto traz os mesmos sinais em
+  campos curtos: `servico_ativo`, `ip_tailnet_presente`
+  (`null` + `ip_tailnet_conhecido: false` quando nao deu para
+  enumerar) e `delegacao_sem_confirmacao` (o campo antigo
+  `toques_incorporados_sem_confirmacao` continua, mesmo valor).
 - **Resposta em JSON nos caminhos conhecidos**: no mesmo teste,
   varias chamadas voltaram vazias (curl 52). Sessao vencida, fila
   cheia, confirmacao sem resposta dentro do prazo, timeout e
@@ -286,6 +442,39 @@ um dia precisar refazer: instale o Tailscale no S22, entre na
 tailnet, aprove a entrada do Muse (so voce aprova) e recrie a ACL
 da porta 8770 antes de login importante.
 
+### Guia curto para a automacao andar sozinha
+
+1. **Tailscale sempre ligado**: deixe o Tailscale conectado e, se
+   o Android oferecer, marque como VPN sempre ativa (always-on)
+   nas configuracoes de VPN, para ele voltar sozinho depois de
+   reiniciar ou trocar de rede. Cuidado com **DNS privado**: um
+   DNS privado mal configurado ja derrubou a internet neste
+   aparelho; se a rede cair com o Tailscale ligado, confira o
+   DNS privado antes de culpar a tailnet.
+2. **Sessao longa**: abra o Controle do Ginga com o tempo que
+   voce quer — horas, ou **"Ate eu desligar"** — em vez de
+   sessao curta que vence no meio. A notificacao mostra o tempo
+   restante e tem o botao Encerrar; o servico segura o app vivo
+   em segundo plano enquanto a sessao estiver aberta.
+3. **Interruptor ligado = delegado anda sozinho**: ligue
+   "Permitir acoes na pagina sem confirmar cada uma" na sessao.
+   Toque, arrastar e clique sensivel na pagina executam sem
+   pedir cada vez; enviar formulario, baixar arquivo e digitar
+   em campo sensivel continuam pedindo voce na tela.
+4. **Se nao andar, olhe o checklist** no menu (secao Controle):
+   sessao, delegacao, endereco 100.x, servico e notificacao —
+   ele diz o que falta sem voce precisar adivinhar.
+
+**Limites honestos vs extensao do Chrome**: isto nao vira uma
+extensao. O Android exige app vivo + servico visivel + sessao
+aberta por voce: nao ha controle silencioso permanente, e
+fechar/vencer a sessao (ou o Android matar o processo) encerra
+tudo. Toque e arrastar exigem o app na tela. Com a tela
+desligada, a CPU pode dormir (sem wake lock) e a renderizacao
+pode pausar, entao comando pode demorar ou a pagina pode nao
+reagir como com a tela acesa. Login, captcha e confirmacao de
+envio/download/campo sensivel continuam sendo seus, na tela.
+
 ## Tres modos de leitura
 
 1. **Extracao sem navegador** — nucleo em Rust (`rust/ginga-core`)
@@ -322,10 +511,16 @@ Toda chamada exige o cabecalho `X-Ginga-Controle` e, nos POSTs,
 `voltar`, `avancar`, `recarregar`, `ler`, `extrair`, `ler_rapido`,
 `clicar` (por `id` ou `texto`), `digitar` (por `id` ou `campo`, com
 `valor` e `enviar` opcional), `rolar`, `captura`, `esperar`, `enviar`,
-`tocar` (x/y de 0 a 1000 na area visivel da pagina; confirmacao na
-tela ou interruptor da sessao, ver acima). O `status` informa
-`toques_incorporados_sem_confirmacao`. Respostas sao JSON curto e
-filtrado (economia de tokens), inclusive nos erros.
+`tocar` (x/y de 0 a 1000 na area visivel da pagina) e `arrastar`
+(`x1`/`y1` -> `x2`/`y2` de 0 a 1000, `duracao_ms` de 100 a 2000,
+padrao 350) — gesto com confirmacao na tela ou interruptor da
+sessao, ver acima. O `status` informa
+`delegacao_sem_confirmacao` (e o campo antigo
+`toques_incorporados_sem_confirmacao`, mesmo valor),
+`servico_ativo` e `ip_tailnet_presente` (`null` com
+`ip_tailnet_conhecido: false` se nao deu para enumerar as
+interfaces). Respostas sao JSON curto
+e filtrado (economia de tokens), inclusive nos erros.
 
 ## Build
 
@@ -343,8 +538,10 @@ versao, ja com Tailscale e ACL ligados, originou a 0.3.3 (toque em
 janela incorporada + respostas em JSON), que passou por auditoria
 independente, pela rodada de correcao dela e por mais duas
 rodadas apos re-auditoria, antes de qualquer push
-(detalhes e limites em docs/AUDITORIA.md). O repositorio e publico
-por decisao do Sandro.
+(detalhes e limites em docs/AUDITORIA.md). A 0.3.5 foi construida
+localmente (testes de logica e APK local), ainda sem push, sem
+CI e sem instalacao no S22; a auditoria completa dela esta
+pendente. O repositorio e publico por decisao do Sandro.
 
 Assinatura: chave debug **fixa** do projeto
 (`app/keystore/debug.keystore.b64`, alias `androiddebugkey`), para
@@ -368,10 +565,13 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
 - Nao e o Chrome: sem extensoes, sem historico/senhas dele. Login do
   Google pode recusar WebView; DRM e passkey podem falhar.
 - Abas ate 10, sem upload, sem downloads gerenciados alem do
-  DownloadManager do Android, sem segundo plano prolongado: com o app
-  suspenso, o controle cai. Aba atras fica pausada (timers/midia),
-  mas rede ja iniciada dela pode continuar; com pressao de memoria
-  o WebView do modo rapido e descartado.
+  DownloadManager do Android. Segundo plano so com a sessao
+  aberta: o servico em primeiro plano segura o processo, mas sem
+  wake lock a tela desligada pode dormir a CPU e pausar a
+  renderizacao, e toque/arrastar exigem o app na tela. Sem
+  sessao, nenhum servico roda. Aba atras fica pausada
+  (timers/midia), mas rede ja iniciada dela pode continuar; com
+  pressao de memoria o WebView do modo rapido e descartado.
 - Quem estiver na tailnet, com a sessao aberta e mandando o
   cabecalho, comanda o navegador. ACL fecha isso.
 - DNS pode mudar entre a checagem e a conexao (TOCTOU) e WebSocket
@@ -402,8 +602,11 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
 - Provado no S22 pelo Sandro: a 0.2.5 ("funcionou"), a instalacao da
   0.3.2 e o controle pela tailnet com ACL (teste Epic). Ainda sem
   veredito dele no aparelho: abas no uso, som do video do G1, a ponta
-  do icone na barra real e o toque em janela incorporada da 0.3.3
-  (compilado e testado em logica e harness local, nao instalado).
+  do icone na barra real, o toque em janela incorporada da 0.3.3
+  e tudo da 0.3.5 (arrastar em janela incorporada, clique
+  sensivel delegado, servico/notificacao em segundo plano,
+  checklist) — compilado e testado em logica local, nao
+  instalado.
   Toque por coordenada acerta o ponto da captura: se a pagina
   rolar/mudar entre a captura e o toque, o toque cai onde o ponto
   estiver — por isso o marcador e a confirmacao quando o interruptor
@@ -414,13 +617,14 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
   sensivel dentro da janela incorporada: e a escolha que o
   interruptor representa, so naquela sessao e com registro de todo
   desfecho (coordenadas, site e resultado).
-- O gesto do `tocar` e sintetico: um DOWN+UP curto despachado no
-  WebView, sem pressao real, arrastar, pinca ou toque longo, e com
-  duracao fixa. Pagina que exija gesto "de verdade" (ou que
-  distinga o sintetico) pode nao responder como ao dedo; isso so o
-  aparelho e o site provam. Nao ha teto de toques por sessao alem da
-  confirmacao/interruptor e do registro — teto e decisao pendente
-  abaixo.
+- Os gestos do `tocar` e do `arrastar` sao sinteticos: DOWN+UP
+  curto, ou DOWN/MOVE interpolado/UP, despachados no WebView,
+  sem pressao real, pinca ou toque longo. Pagina que exija gesto
+  "de verdade" (ou que distinga o sintetico) pode nao responder
+  como ao dedo, e rolagem dentro de janela incorporada so o
+  aparelho e o site provam. Nao ha teto de gestos/cliques
+  delegados por sessao alem da confirmacao/interruptor e do
+  registro — teto e decisao pendente abaixo.
 - O titulo da pagina mostrado nas confirmacoes e controlado pela
   pagina (ela escolhe o proprio titulo); o host ao lado e a parte
   confiavel para decidir. Pagina hostil tambem controla o DOM que a
@@ -432,7 +636,7 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
   rotulo igual nao prova mesmo elemento nem mesmo destino. A
   confirmacao sobre o elemento real cobre a acao sensivel; a
   nao-sensivel pode acertar elemento homonimo trocado.
-- Dialogos: a recusa `dialogo_aberto` do `tocar` cobre os
+- Dialogos: a recusa `dialogo_aberto` do `tocar`/`arrastar` cobre os
   dialogos do app, incluindo o "sair da pagina?" da pagina
   (`beforeunload`), que agora abre no dialogo do app em vez do
   dialogo do sistema do WebView. `alert` da pagina vira aviso
@@ -445,7 +649,7 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
   seletor de outro app) nao e rastreado: em geral ele pausa o
   app e o toque recusa com `activity_pausada`, mas um dialogo do
   sistema que nao pause o app pode nao ser detectado.
-- Toque sob o teclado e recusado pela altura do inset do teclado
+- Gesto sob o teclado e recusado pela altura do inset do teclado
   (API 30+; o S22 esta bem acima disso). Teclado que sobrepoe sem
   reportar inset, ou API 26-29, pode nao ser detectado.
 
@@ -464,6 +668,7 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
 - Camera/microfone/localizacao para sites: hoje negados direto,
   sem permissao Android no manifesto; conceder exigiria pedir as
   permissoes do Android e decidir site a site.
-- Teto de toques por sessao (ex.: maximo de `tocar` com o
-  interruptor ligado antes de voltar a confirmar): hoje nao ha
-  teto, so confirmacao/interruptor e registro de todo desfecho.
+- Teto de acoes delegadas por sessao (ex.: maximo de
+  `tocar`/`arrastar`/clique sensivel com o interruptor ligado
+  antes de voltar a confirmar): hoje nao ha teto, so
+  confirmacao/interruptor e registro de todo desfecho.

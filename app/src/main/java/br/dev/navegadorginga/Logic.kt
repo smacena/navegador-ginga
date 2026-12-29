@@ -108,33 +108,273 @@ object Logic {
     /**
      * Transforma o que foi digitado na barra em URL: completa esquema,
      * e o que nao parece dominio vira busca.
+     *
+     * Lei de Postel (0.3.4): o app arruma a entrada baguncada em vez
+     * de devolver erro — espacos em volta dos pontos, virgula no
+     * lugar do ponto no dominio, esquema escrito torto
+     * ("https//", "https:/"), ponto final, TLD digitado errado dos
+     * jeitos obvios (.con/.cmo/.ocm/.vom viram .com) e espaco no
+     * caminho vira %20. Correcao so quando e segura: texto com
+     * cara de busca continua busca, e truque de userinfo (com ou
+     * sem esquema) nao abre o host escondido: na barra vira
+     * busca; em comando remoto (postel=false) bloqueia (vazio).
      */
-    fun normalizarEndereco(entrada: String): String {
-        val texto = entrada.trim()
+    fun normalizarEndereco(entrada: String, postel: Boolean = true): String {
+        // Zero-width e afins de copiar/colar saem; espaco repetido
+        // vira um so.
+        var texto = entrada.replace(Regex("[\\u200B-\\u200D\\uFEFF]"), "")
+            .trim().replace(Regex("\\s+"), " ")
         if (texto.isEmpty()) return "about:blank"
+        // Esquema torto: "https//x", "https:/x", "https: //x",
+        // "https:\\\\x" viram "https://x" antes de qualquer decisao.
+        if (postel) {
+            texto = texto.replace(
+                Regex("(?i)^(https?)\\s*:\\s*[/\\\\]{0,2}\\s*"), "$1://",
+            ).replace(Regex("(?i)^(https?)//"), "$1://")
+        }
         val minusculo = texto.lowercase()
         // Esquema nao diferencia maiusculas: "HTTPS://..." e URL, nao busca.
         if (minusculo.startsWith("http://") || minusculo.startsWith("https://")) {
             val esquema = minusculo.substringBefore("://")
-            val resto = texto.substring(esquema.length + 3)
+            val restoBruto = texto.substring(esquema.length + 3)
+            val restoArrumado = if (postel) arrumarAutoridade(restoBruto) else restoBruto
+            // Espaco so no caminho vira %20; na autoridade o
+            // arrumarAutoridade ja tirou os de volta dos pontos.
+            val corte = restoArrumado.indexOfFirst {
+                it == '/' || it == '?' || it == '#'
+            }.let { if (it < 0) restoArrumado.length else it }
+            val resto = restoArrumado.substring(0, corte) +
+                restoArrumado.substring(corte).replace(" ", "%20")
             // Sem truque de userinfo: "https://banco.com@evil.com"
-            // nao pode parecer banco.com e abrir evil.com; o
-            // userinfo sai e sobra o host de verdade.
+            // nao pode parecer banco.com e abrir evil.com nem
+            // abrir o host escondido em silencio. Na barra vira
+            // busca (como sem esquema); em comando remoto
+            // (postel=false) devolve vazio e quem chama bloqueia
+            // — sem vazar o texto para o buscador.
+            val autoridadeBruta = restoBruto.substringBefore('/')
+                .substringBefore('?').substringBefore('#')
+            if (autoridadeBruta.contains('@')) {
+                return if (postel) {
+                    "https://duckduckgo.com/?q=" +
+                        java.net.URLEncoder.encode(texto, "UTF-8")
+                } else {
+                    ""
+                }
+            }
             // Host irreconhecivel (underscore etc.): vazio, e quem
             // chama bloqueia. Nunca devolve a forma crua.
-            return urlSemUserinfoFragmento("$esquema://$resto")
+            val base = urlSemUserinfoFragmento("$esquema://$resto")
+            // Fragmento e rota SPA legitima na barra: preserva
+            // (a limpeza de fragmento vale para registro/fonte).
+            val fragmento = resto.substringAfter('#', "")
+            return if (base.isNotEmpty() && fragmento.isNotEmpty()) {
+                "$base#$fragmento"
+            } else {
+                base
+            }
         }
         if (minusculo.startsWith("about:")) return minusculo
+        val arrumado = if (postel) arrumarAutoridade(texto) else texto
         // Autoridade com "@" sem esquema ("banco.com@evil.com") e
         // truque visual: vira busca, nunca abre o host escondido.
-        val autoridade = texto.substringBefore('/').substringBefore('?')
+        val autoridade = arrumado.substringBefore('/').substringBefore('?')
             .substringBefore('#')
-        val pareceDominio = !texto.contains(' ') && !autoridade.contains('@') &&
-            (texto.contains('.') || minusculo.startsWith("localhost"))
+        // Espaco so e aceito no caminho (depois da primeira "/"):
+        // "exemplo.com/minha pagina" e URL; "g1 globo" e busca.
+        val espacoSoNoCaminho = !autoridade.contains(' ') &&
+            (!arrumado.contains(' ') ||
+                arrumado.indexOf('/') in 1 until arrumado.indexOf(' '))
+        // Correcao Postel com espaco/virgula so vira dominio se o
+        // rotulo final for TLD conhecido: "hello,world" e "1,5"
+        // continuam busca, nao URL inventada.
+        val autoridadeOriginal = texto.substringBefore('/')
+            .substringBefore('?').substringBefore('#')
+        val houveCorrecao = postel && (autoridadeOriginal.contains(',') ||
+            Regex("\\s\\.|\\.\\s").containsMatchIn(autoridadeOriginal))
+        val tldConhecido = autoridade.substringBefore(':')
+            .substringAfterLast('.').lowercase() in TLDS_CONHECIDOS
+        val pareceDominio = espacoSoNoCaminho && !autoridade.contains('@') &&
+            (autoridade.lowercase().startsWith("localhost") ||
+                (autoridade.contains('.') && (!houveCorrecao || tldConhecido)))
         return if (pareceDominio) {
-            "https://$texto"
+            "https://" + arrumado.replace(" ", "%20")
         } else {
             "https://duckduckgo.com/?q=" + java.net.URLEncoder.encode(texto, "UTF-8")
+        }
+    }
+
+    /**
+     * Arruma so a autoridade (host[:porta]) de um endereco digitado:
+     * espacos em volta dos pontos somem, virgula entre rotulos vira
+     * ponto, ponto repetido colapsa, ponto final sai e TLD obvio
+     * digitado errado (.con/.cmo/.ocm/.vom) vira .com. Caminho,
+     * query e fragmento passam intactos. Autoridade com "@" ou com
+     * espaco no meio nao e mexida (quem decide busca/bloqueio e o
+     * chamador, com a forma original visivel).
+     */
+    private val TLDS_CONHECIDOS = setOf(
+        "com", "br", "net", "org", "io", "dev", "app", "co", "me",
+        "info", "edu", "gov", "xyz", "site", "online", "tech", "ai",
+        "gg", "tv", "cc", "mil", "jus", "leg", "mp", "tc",
+        "uk", "pt", "es", "shop", "news", "store", "blog", "de",
+        "fr", "it", "jp", "cn", "au", "ca", "mx", "ar", "cl", "pe",
+    )
+
+    private fun arrumarAutoridade(texto: String): String {
+        val corte = texto.indexOfFirst { it == '/' || it == '?' || it == '#' }
+            .let { if (it < 0) texto.length else it }
+        var autoridade = texto.substring(0, corte)
+        val resto = texto.substring(corte)
+        if (autoridade.contains('@')) return texto
+        autoridade = autoridade.replace(Regex("\\s*\\.\\s*"), ".")
+        // Virgula vira ponto so sem espaco na autoridade:
+        // "www,exemplo.com" e dominio torto; "receita, bolo" e busca.
+        if (!autoridade.contains(' ')) {
+            autoridade = autoridade.replace(',', '.')
+        }
+        autoridade = autoridade.replace(Regex("\\.{2,}"), ".")
+            .trim('.')
+        // Porta no fim nao entra na correcao de TLD.
+        val host = autoridade.substringBefore(':')
+        val porta = autoridade.substring(host.length)
+        val rotulos = host.split('.')
+        val hostArrumado = if (rotulos.size >= 2 &&
+            rotulos.last().lowercase() in setOf("con", "cmo", "ocm", "vom")
+        ) {
+            (rotulos.dropLast(1) + "com").joinToString(".")
+        } else {
+            host
+        }
+        return hostArrumado + porta + resto
+    }
+
+    // ------------------------------------------ validacao na hora
+
+    /**
+     * Estado de um campo para validacao na hora (regra 3): mensagem
+     * curta em pt-BR e se pode confirmar. Puro, testavel; a UI so
+     * mostra e pinta a borda.
+     */
+    data class EstadoCampo(val valido: Boolean, val mensagem: String)
+
+    /** Tempo de sessao digitado: valida enquanto digita. */
+    fun validarTempoSessao(
+        horasTexto: String, minutosTexto: String, semPrazo: Boolean,
+    ): EstadoCampo {
+        if (semPrazo) return EstadoCampo(true, "Sessao ate voce desligar.")
+        val horas = horasTexto.trim()
+        val minutos = minutosTexto.trim()
+        if (horas.isEmpty() && minutos.isEmpty()) {
+            return EstadoCampo(false, "Digite horas ou minutos.")
+        }
+        if (horas.startsWith("-") || minutos.startsWith("-")) {
+            return EstadoCampo(false, "Sem numero negativo.")
+        }
+        fun numero(texto: String, rotulo: String): Pair<Long?, EstadoCampo?> {
+            if (texto.isEmpty()) return 0L to null
+            if (texto.any { it == '.' || it == ',' }) {
+                return null to EstadoCampo(false, "$rotulo: so numero inteiro.")
+            }
+            val valor = texto.toLongOrNull()
+                ?: return null to EstadoCampo(false, "$rotulo: numero grande demais.")
+            return valor to null
+        }
+        val (h, erroH) = numero(horas, "Horas")
+        if (erroH != null) return erroH
+        val (m, erroM) = numero(minutos, "Minutos")
+        if (erroM != null) return erroM
+        val total = minutosDigitadosValidos(h ?: 0L, m ?: 0L)
+            ?: return EstadoCampo(
+                false,
+                if ((h ?: 0L) == 0L && (m ?: 0L) == 0L) {
+                    "Mais que zero: a sessao precisa de um tempo."
+                } else {
+                    "Maximo de 30 dias."
+                },
+            )
+        return EstadoCampo(true, "Sessao de ${rotuloDuracao(total)}.")
+    }
+
+    /**
+     * Seletor CSS digitado: vazio, longo demais ou com colchete/
+     * parenteses/aspas abertos sao apontados na hora. Nao tenta
+     * ser um parser CSS completo — quem valida de verdade e o
+     * querySelectorAll; aqui e so o erro obvio, cedo.
+     */
+    fun validarSeletorCss(seletor: String): EstadoCampo {
+        val texto = seletor.trim()
+        if (texto.isEmpty()) return EstadoCampo(false, "Digite um seletor.")
+        if (texto.length > 500) {
+            return EstadoCampo(false, "Longo demais (maximo 500 caracteres).")
+        }
+        var colchetes = 0
+        var parenteses = 0
+        var aspas: Char? = null
+        var anterior = ' '
+        var barrasSeguidas = 0
+        var anteriorEscapado = false
+        var repetidoForaDeAspas = false
+        for (c in texto) {
+            val escapado = barrasSeguidas % 2 == 1
+            if (aspas == null && !escapado && !anteriorEscapado &&
+                ((c == '.' && anterior == '.') || (c == ',' && anterior == ','))
+            ) {
+                repetidoForaDeAspas = true
+            }
+            if (aspas != null) {
+                if (c == aspas && !escapado) aspas = null
+            } else if (escapado) {
+                // Caractere escapado (\\], \\(, \\) nao abre nem fecha.
+            } else when (c) {
+                '"', '\'' -> aspas = c
+                '[' -> colchetes++
+                ']' -> colchetes--
+                '(' -> parenteses++
+                ')' -> parenteses--
+            }
+            if (colchetes < 0) return EstadoCampo(false, "Fecha colchete sem abrir: confira o ].")
+            if (parenteses < 0) return EstadoCampo(false, "Fecha parenteses sem abrir: confira o ).")
+            anteriorEscapado = escapado
+            barrasSeguidas = if (c == '\\') barrasSeguidas + 1 else 0
+            anterior = c
+        }
+        if (aspas != null) return EstadoCampo(false, "Aspas abertas: feche a aspa.")
+        if (colchetes > 0) return EstadoCampo(false, "Colchete aberto: falta o ].")
+        if (parenteses > 0) return EstadoCampo(false, "Parenteses aberto: falta o ).")
+        if (texto.last() in ">+~,") {
+            return EstadoCampo(false, "Seletor termina em combinador: falta o elemento.")
+        }
+        if (repetidoForaDeAspas) {
+            return EstadoCampo(false, "Ponto ou virgula repetido: confira.")
+        }
+        return EstadoCampo(true, "Pronto para extrair.")
+    }
+
+    // ------------------------------------- espera honesta (regras 2/9)
+
+    /**
+     * Rotulo de espera com prazo honesto: tempo decorrido de
+     * verdade, sem percentual inventado. "Gerando PDF… 3 s".
+     */
+    fun rotuloEspera(etapa: String, decorridoMs: Long): String {
+        val segundos = (decorridoMs.coerceAtLeast(0) / 1000).toInt()
+        return if (segundos <= 0) "$etapa…" else "$etapa… $segundos s"
+    }
+
+    /**
+     * Rotulo de carregamento de pagina: host + percentual que o
+     * WebView reportou (dado real dele, nao inventado), e depois
+     * de 15 s avisa que esta demorando. Percentual fora de 0..100
+     * e cortado; 100 some (quem chama esconde o chip).
+     */
+    fun rotuloCarregando(host: String?, percentual: Int, decorridoMs: Long): String {
+        val nome = host?.takeIf { it.isNotBlank() } ?: "pagina"
+        val pct = percentual.coerceIn(0, 100)
+        val base = "Carregando $nome · $pct%"
+        return if (decorridoMs >= 15_000) {
+            "$base — demorando, da para parar"
+        } else {
+            base
         }
     }
 
@@ -253,6 +493,16 @@ object Logic {
     fun rotuloDuracao(minutos: Int): String = when {
         minutos == SESSAO_SEM_PRAZO -> "ate eu desligar"
         minutos < 60 -> "$minutos min"
+        minutos >= 24 * 60 -> {
+            val dias = minutos / (24 * 60)
+            val resto = minutos % (24 * 60)
+            when {
+                resto == 0 -> "$dias dia(s)"
+                resto % 60 == 0 -> "$dias dia(s) e ${resto / 60} h"
+                resto < 60 -> "$dias dia(s) e $resto min"
+                else -> "$dias dia(s), ${resto / 60} h e ${resto % 60} min"
+            }
+        }
         minutos % 60 == 0 -> "${minutos / 60} h"
         else -> "${minutos / 60} h ${minutos % 60} min"
     }
@@ -275,13 +525,20 @@ object Logic {
             private set
 
         /**
-         * Interruptor "Permitir toques em janelas incorporadas sem
-         * confirmar cada um", escolhido pelo Sandro na tela.
-         * Desligado por padrao, vale so nesta sessao: fechar ou
-         * vencer desliga, e sessao nova comeca desligada (nunca
-         * persiste entre sessoes nem em disco). Ligar nao libera
-         * enviar formulario, download, digitacao sensivel nem
-         * ferramenta manual: essas confirmacoes continuam.
+         * Interruptor de delegacao da sessao ("Permitir acoes na
+         * pagina sem confirmar cada uma"), escolhido pelo Sandro
+         * na tela. Nome do campo e historico (nasceu na 0.3.3 so
+         * para toques em janela incorporada); desde a 0.3.5 o
+         * escopo e: tocar, arrastar e clique sensivel por
+         * nome/id dentro da pagina executam sem confirmacao
+         * individual — a autorizacao e a sessao aberta por ele
+         * mais este interruptor ligado. Desligado por padrao,
+         * vale so nesta sessao: fechar ou vencer desliga, e
+         * sessao nova comeca desligada (nunca persiste entre
+         * sessoes nem em disco). Ligar NAO libera enviar
+         * formulario (inclui clicar em botao submit), download,
+         * digitacao sensivel, permissao de site nem ferramenta
+         * manual: essas confirmacoes/negacoes continuam sempre.
          */
         @Volatile var toquesIncorporadosPermitidos: Boolean = false
             private set
@@ -365,6 +622,25 @@ object Logic {
         fun restanteMs(agoraMs: Long): Long =
             if (semPrazo) -1L else maxOf(0L, expiraEmMs - agoraMs)
     }
+
+    /**
+     * Instante (elapsedRealtime) do alarme inexacto que fecha a
+     * sessao no vencimento mesmo com a CPU dormindo (Doze): o
+     * tique de 1 s em Handler nao roda com a CPU dormindo, e sem
+     * alarme o servico/notificacao ficavam alem do prazo. Null
+     * sem prazo (nada para vencer) ou restante desconhecido.
+     * Alarme inexacto (setAndAllowWhileIdle, sem permissao nova,
+     * sem exact alarm, sem wake lock) pode atrasar minutos em
+     * Doze profundo — residual declarado; comando ja recusa por
+     * prazo vencido mesmo antes do fechamento formal.
+     */
+    fun instanteAlarmeVencimentoMs(
+        agoraElapsedMs: Long,
+        restanteMs: Long,
+        semPrazo: Boolean,
+    ): Long? =
+        if (semPrazo || restanteMs < 0) null
+        else agoraElapsedMs + restanteMs
 
     // ----------------------------------------------------- rastreador
 
@@ -528,6 +804,11 @@ object Logic {
             "finalize", "confirmar", "confirme", "aceitar", "aceite",
             "autorizar", "autorize", "concordo", "resgatar", "resgate",
             "obter", "obtenha", "instalar", "instale", "remover", "remova",
+            // Resgate/biblioteca e aceite: "Adicionar a biblioteca"
+            // e "Aceito" sao o passo sensivel do episodio Epic;
+            // com a delegacao ligada andam sem confirmar, sem ela
+            // confirmam (0.3.5).
+            "adicionar", "adicione", "aceito", "aceita",
             "cancelar", "cancele", "publicar", "publique", "sacar", "saque",
             "entrar", "entre", "login", "enviar", "envie", "excluir",
             "exclua", "apagar", "apague", "deletar", "delete", "assinar",
@@ -714,7 +995,7 @@ object Logic {
     val comandosPermitidos = setOf(
         "status", "abrir", "voltar", "avancar", "recarregar", "ler",
         "extrair", "ler_rapido", "clicar", "digitar", "rolar",
-        "captura", "esperar", "enviar", "tocar",
+        "captura", "esperar", "enviar", "tocar", "arrastar",
     )
 
     // ---------------------------------------------------------- toque
@@ -789,6 +1070,11 @@ object Logic {
             "tela_cheia",
             "video em tela cheia; saia da tela cheia para tocar na pagina",
         ),
+        ESQUELETO_VISIVEL(
+            "esqueleto_visivel",
+            "pagina ainda coberta pelo esqueleto de carregamento; " +
+                "espere pintar e tente de novo, nada tocado",
+        ),
     }
 
     fun recusaToque(
@@ -796,10 +1082,18 @@ object Logic {
         activityPausada: Boolean,
         pontoSobTeclado: Boolean,
         telaCheia: Boolean,
+        esqueletoVisivel: Boolean = false,
     ): RecusaToque? = when {
         telaCheia -> RecusaToque.TELA_CHEIA
         dialogoAberto -> RecusaToque.DIALOGO_ABERTO
         activityPausada -> RecusaToque.ACTIVITY_PAUSADA
+        // Esqueleto cobre a pagina: gesto despachado direto no
+        // WebView atravessaria a cobertura e agiria as cegas
+        // sobre pagina que ele nao esta vendo. Recusa com
+        // erro_tipo proprio enquanto visivel (a confirmacao na
+        // tela esconde o esqueleto antes de perguntar, entao o
+        // caminho confirmado nao e barrado por isto na entrada).
+        esqueletoVisivel -> RecusaToque.ESQUELETO_VISIVEL
         pontoSobTeclado -> RecusaToque.TECLADO_ABERTO
         else -> null
     }
@@ -848,6 +1142,397 @@ object Logic {
      */
     fun margemMarcadorToque(px: Float, tamanhoPx: Int): Int =
         Math.round(px - tamanhoPx / 2f)
+
+    // -------------------------------------------------------- arrastar
+
+    /**
+     * Arrastar por coordenadas normalizadas (x1/y1 -> x2/y2, 0 a
+     * 1000 relativos a area visivel do WebView da aba ativa).
+     * Nasceu do episodio Epic de 29/12/2026: o botao dentro da
+     * janela incorporada estava abaixo da area visivel dela e
+     * precisava rolar DENTRO da janela — tocar nao arrasta, e o
+     * `rolar` (JS) rola a pagina principal, nao a janela. Mesmo
+     * regime do tocar: gesto despachado SOMENTE no WebView
+     * (DOWN/MOVE interpolado/UP), nunca na interface nativa;
+     * interruptor da sessao ligado executa sem confirmar,
+     * desligado confirma na tela com a descricao do gesto.
+     */
+    const val ARRASTAR_DURACAO_PADRAO_MS = 350L
+    const val ARRASTAR_DURACAO_MIN_MS = 100L
+    const val ARRASTAR_DURACAO_MAX_MS = 2_000L
+
+    /**
+     * Deslocamento minimo real do arrastar (magnitude em
+     * unidades normalizadas 0..1000): abaixo disto e pressao
+     * longa disfarcada (dx=1 em 2000 ms segurava o dedo no
+     * lugar), nao arrastar. 24/1000 da tela ainda permite
+     * rolagem curta legitima (ex.: dy=30) e recusa o gesto
+     * parado; para apertar um ponto existe o tocar.
+     */
+    const val ARRASTAR_DISTANCIA_MINIMA = 24.0
+
+    fun duracaoArrastarValida(duracaoMs: Long): Boolean =
+        duracaoMs in ARRASTAR_DURACAO_MIN_MS..ARRASTAR_DURACAO_MAX_MS
+
+    enum class DecisaoArrastar {
+        EXECUTAR, CONFIRMAR,
+        RECUSAR_SESSAO, RECUSAR_COORDENADA, RECUSAR_DURACAO,
+    }
+
+    /**
+     * Deslocamento abaixo de [ARRASTAR_DISTANCIA_MINIMA] nao e
+     * arrastar (seria pressao longa disfarcada): recusa como
+     * coordenada invalida e manda usar tocar ou arrastar mais.
+     */
+    fun decidirArrastar(
+        sessaoValida: Boolean,
+        interruptorLigado: Boolean,
+        x1: Double,
+        y1: Double,
+        x2: Double,
+        y2: Double,
+        duracaoMs: Long,
+    ): DecisaoArrastar = when {
+        !coordenadaToqueValida(x1, y1) || !coordenadaToqueValida(x2, y2) ||
+            kotlin.math.hypot(x2 - x1, y2 - y1) <
+                ARRASTAR_DISTANCIA_MINIMA ->
+            DecisaoArrastar.RECUSAR_COORDENADA
+        !duracaoArrastarValida(duracaoMs) ->
+            DecisaoArrastar.RECUSAR_DURACAO
+        !sessaoValida -> DecisaoArrastar.RECUSAR_SESSAO
+        interruptorLigado -> DecisaoArrastar.EXECUTAR
+        else -> DecisaoArrastar.CONFIRMAR
+    }
+
+    /** Um passo do arrastar: atraso desde o DOWN e ponto normalizado. */
+    data class PassoArrastar(val atrasoMs: Long, val x: Double, val y: Double)
+
+    /**
+     * Passos MOVE interpolados entre inicio e fim (o DOWN e o
+     * inicio, no atraso 0; o ultimo passo e o fim exato, no
+     * atraso da duracao, onde o UP acontece). Passo a cada
+     * ~16 ms, teto de 125 passos: gesto bounded, sem inundar o
+     * WebView de eventos. Todos os pontos ficam dentro de
+     * 0..1000 se inicio/fim estiverem (interpolacao linear de
+     * pontos validos), e o pixel continua clampado por
+     * toqueParaPixel: o gesto nao vaza para a interface nativa.
+     */
+    fun passosArrastar(
+        x1: Double,
+        y1: Double,
+        x2: Double,
+        y2: Double,
+        duracaoMs: Long,
+    ): List<PassoArrastar> {
+        val duracao = duracaoMs.coerceIn(
+            ARRASTAR_DURACAO_MIN_MS, ARRASTAR_DURACAO_MAX_MS,
+        )
+        val passos = (duracao / 16).toInt().coerceIn(2, 125)
+        return (1..passos).map { i ->
+            val fracao = i.toDouble() / passos
+            PassoArrastar(
+                atrasoMs = duracao * i / passos,
+                x = x1 + (x2 - x1) * fracao,
+                y = y1 + (y2 - y1) * fracao,
+            )
+        }
+    }
+
+    /**
+     * O arrastar inteiro (duracao + margem de resposta) cabe no
+     * prazo util do comando? Comecar um gesto que o cliente vai
+     * ver como 504 convida a repetir o arrastar. Deadline
+     * Long.MAX_VALUE = sem deadline, cabe.
+     */
+    fun arrastarCabeNoPrazo(
+        duracaoMs: Long,
+        deadlineMs: Long,
+        agoraMs: Long,
+        margemMs: Long = CONFIRMACAO_MARGEM_MS,
+    ): Boolean =
+        deadlineMs == Long.MAX_VALUE ||
+            agoraMs + duracaoMs + margemMs <= deadlineMs
+
+    // ------------------------------------------- clique sensivel (0.3.5)
+
+    /**
+     * Clique sensivel precisa de confirmacao na tela? Desde a
+     * 0.3.5, com o interruptor da sessao ligado, clique sensivel
+     * por nome/id DENTRO da pagina (Obter, Adicionar, Aceito...)
+     * NAO pede confirmacao individual: a autorizacao e a sessao
+     * aberta pelo Sandro mais o interruptor. Botao submit (ou
+     * input de imagem) e enviar formulario disfarcado de clique:
+     * confirma SEMPRE, interruptor nao libera — igual ao
+     * comando enviar, ao download e a digitacao sensivel, que
+     * nao passam por esta funcao e continuam confirmando.
+     * Clique nao sensivel nunca confirmou e continua nao
+     * confirmando.
+     */
+    fun cliquePrecisaConfirmacao(
+        sensivel: Boolean,
+        ehSubmitFormulario: Boolean,
+        interruptorLigado: Boolean,
+    ): Boolean =
+        ehSubmitFormulario || (sensivel && !interruptorLigado)
+
+    /**
+     * Retrato do elemento no instante da resolucao: TODOS os
+     * campos que entram na classificacao sensivel/submit e no
+     * destino. O JS do clique confirmado recalcula o retrato no
+     * mesmo instante do clique e aborta se qualquer campo
+     * mudou — mutacao entre resolver e clicar (type=button
+     * virando type=submit+formaction, aria-label/href virando
+     * sensivel) nao fura o "submit confirma SEMPRE" nem a
+     * delegacao: aborta e manda reler, e a proxima tentativa
+     * classifica o elemento novo (submit confirma). Igualdade
+     * exata e fail-closed: mudanca inocente tambem aborta.
+     */
+    data class RetratoClique(
+        val rotulos: List<String>,
+        val href: String,
+        val tipo: String,
+        val identidade: String,
+        val acaoEfetiva: String,
+        val metodoEfetivo: String,
+    )
+
+    /** Submit pelo tipo ou pelo destino efetivo resolvido. */
+    fun ehSubmitClique(tipo: String, acaoEfetiva: String): Boolean =
+        tipo == "submit" || tipo == "image" || acaoEfetiva.isNotBlank()
+
+    fun cliqueSensivelRetrato(retrato: RetratoClique): Boolean =
+        retrato.rotulos.ifEmpty { listOf("") }
+            .any { cliqueSensivel(it) } ||
+            (retrato.identidade.isNotBlank() &&
+                cliqueSensivel(retrato.identidade)) ||
+            cliqueSensivel(destinoParaConfirmacao(retrato.href)) ||
+            cliqueSensivel(destinoParaConfirmacao(retrato.acaoEfetiva)) ||
+            ehSubmitClique(retrato.tipo, retrato.acaoEfetiva)
+
+    /** Retrato mudou (rotulos comparados como conjunto)? */
+    fun retratoCliqueMudou(
+        esperado: RetratoClique,
+        atual: RetratoClique,
+    ): Boolean =
+        esperado.copy(rotulos = esperado.rotulos.toSet().sorted()) !=
+            atual.copy(rotulos = atual.rotulos.toSet().sorted())
+
+    /**
+     * Retrato do campo de digitacao na resolucao: todos os
+     * campos da classificacao sensivel. O JS da digitacao
+     * confirmada recalcula e aborta se mudou — autocomplete/
+     * nome/rotulo virando sensivel entre resolver e digitar
+     * nao recebe valor sem confirmacao.
+     */
+    data class RetratoCampo(
+        val tipo: String,
+        val autocomplete: String,
+        val nome: String,
+        val placeholder: String,
+        val aria: String,
+        val label: String,
+        val rotulo: String,
+    )
+
+    fun campoSensivelRetrato(retrato: RetratoCampo): Boolean =
+        campoSensivel(
+            retrato.tipo, retrato.autocomplete, retrato.nome,
+            listOf(
+                retrato.rotulo, retrato.placeholder,
+                retrato.aria, retrato.label,
+            ).joinToString(" "),
+        )
+
+    fun retratoCampoMudou(
+        esperado: RetratoCampo,
+        atual: RetratoCampo,
+    ): Boolean = esperado != atual
+
+    // --------------------------------- diagnostico local (checklist)
+
+    /**
+     * Ha endereco IPv4 da faixa da tailnet (100.64.0.0/10) entre
+     * os enderecos locais enumerados? E o sinal local de que a
+     * interface do Tailscale esta de pe neste aparelho. Nao
+     * prova que o Muse alcanca a porta (ACL, rede e o outro
+     * lado nao sao detectaveis daqui) — so que a interface
+     * existe. IPv6 da tailnet nao conta aqui: o Tailscale no
+     * Android atribui o 100.x, e e ele que o guia usa.
+     */
+    fun temIpTailnetV4(enderecos: List<String>): Boolean =
+        enderecos.any { !it.contains(':') && ipNaFaixaTailscale(it) }
+
+    /** Primeiro endereco 100.x da lista, para mostrar na tela dele. */
+    fun ipTailnetV4(enderecos: List<String>): String? =
+        enderecos.firstOrNull { !it.contains(':') && ipNaFaixaTailscale(it) }
+
+    /** mm:ss abaixo de 1 h; h:mm:ss acima (sem "90:00"). */
+    fun formatarRestanteSegundos(segundos: Long): String {
+        val s = segundos.coerceAtLeast(0)
+        return if (s >= 3600) {
+            String.format(
+                java.util.Locale.ROOT, "%d:%02d:%02d",
+                s / 3600, (s % 3600) / 60, s % 60,
+            )
+        } else {
+            String.format(java.util.Locale.ROOT, "%02d:%02d", s / 60, s % 60)
+        }
+    }
+
+    /**
+     * Item do checklist de diagnostico: ok = true/false, ou null
+     * quando nao da para saber localmente (a tela diz isso em
+     * vez de afirmar). So entra o que o aparelho sabe de si.
+     */
+    data class ItemChecklist(
+        val rotulo: String,
+        val ok: Boolean?,
+        val detalhe: String,
+    )
+
+    /**
+     * Estado detectavel da notificacao da sessao: permissao do
+     * app E importancia do canal (canal bloqueado nas
+     * configuracoes esconde o aviso mesmo com permissao).
+     * DESCONHECIDO quando nao deu para ler — o checklist diz
+     * isso em vez de afirmar visivel ou escondida.
+     */
+    enum class EstadoNotificacao {
+        VISIVEL, SEM_PERMISSAO, CANAL_BLOQUEADO, DESCONHECIDO,
+    }
+
+    fun checklistControle(
+        sessaoAberta: Boolean,
+        semPrazo: Boolean,
+        restanteMs: Long?,
+        interruptorLigado: Boolean,
+        ipTailnetPresente: Boolean?,
+        ipTailnetTexto: String? = null,
+        servicoAtivo: Boolean,
+        estadoNotificacao: EstadoNotificacao,
+    ): List<ItemChecklist> {
+        val itens = mutableListOf<ItemChecklist>()
+        itens.add(
+            if (!sessaoAberta) {
+                ItemChecklist(
+                    "Sessao de controle", false,
+                    "fechada — ligue o interruptor Controle do Ginga",
+                )
+            } else if (semPrazo) {
+                ItemChecklist(
+                    "Sessao de controle", true,
+                    "aberta, sem prazo (ate voce desligar)",
+                )
+            } else {
+                ItemChecklist(
+                    "Sessao de controle", true,
+                    "aberta, restam " +
+                        formatarRestanteSegundos((restanteMs ?: 0L) / 1000),
+                )
+            }
+        )
+        itens.add(
+            if (interruptorLigado) {
+                ItemChecklist(
+                    "Delegacao sem confirmar", true,
+                    "ligada nesta sessao (toque, arrastar e clique " +
+                        "sensivel na pagina andam sozinhos)",
+                )
+            } else {
+                ItemChecklist(
+                    "Delegacao sem confirmar", false,
+                    "desligada — cada acao sensivel pede confirmacao",
+                )
+            }
+        )
+        itens.add(
+            when (ipTailnetPresente) {
+                null -> ItemChecklist(
+                    "Tailscale (endereco 100.x)", null,
+                    "nao deu para enumerar as interfaces daqui",
+                )
+                true -> ItemChecklist(
+                    "Tailscale (endereco 100.x)", true,
+                    "interface presente" +
+                        (ipTailnetTexto?.let { " ($it)" } ?: "") +
+                        " — nao prova que o outro lado alcanca",
+                )
+                false -> ItemChecklist(
+                    "Tailscale (endereco 100.x)", false,
+                    "nenhum endereco 100.x: o Tailscale parece " +
+                        "desligado neste aparelho",
+                )
+            }
+        )
+        itens.add(
+            if (servicoAtivo) {
+                ItemChecklist(
+                    "Servico da sessao", true,
+                    "ativo (segura o app vivo com a sessao aberta)",
+                )
+            } else if (sessaoAberta) {
+                ItemChecklist(
+                    "Servico da sessao", false,
+                    "sessao aberta sem servico: o Android pode " +
+                        "suspender o app em segundo plano",
+                )
+            } else {
+                ItemChecklist(
+                    "Servico da sessao", false,
+                    "parado (sobe so com a sessao aberta)",
+                )
+            }
+        )
+        // Texto condicionado ao servico de pe: sem sessao/servico
+        // nao ha notificacao nenhuma para afirmar visivel, e
+        // "o servico roda" so vale com ele ativo.
+        itens.add(
+            when (estadoNotificacao) {
+                EstadoNotificacao.DESCONHECIDO -> ItemChecklist(
+                    "Notificacao da sessao", null,
+                    "nao deu para saber daqui",
+                )
+                EstadoNotificacao.VISIVEL -> ItemChecklist(
+                    "Notificacao da sessao", true,
+                    if (servicoAtivo) {
+                        "visivel na gaveta, com o botao Encerrar"
+                    } else {
+                        "permitida (permissao e canal ok); aparece " +
+                            "na gaveta, com Encerrar, quando a " +
+                            "sessao abrir e o servico subir"
+                    },
+                )
+                EstadoNotificacao.SEM_PERMISSAO -> ItemChecklist(
+                    "Notificacao da sessao", false,
+                    "sem permissao de notificacao: " +
+                        (if (servicoAtivo) {
+                            "o servico roda, mas o aviso fica so " +
+                                "em \"Apps ativos\"; "
+                        } else {
+                            "quando a sessao abrir, o aviso fica " +
+                                "so em \"Apps ativos\"; "
+                        }) +
+                        "para ver na gaveta com Encerrar, ative " +
+                        "as notificacoes do app nas configuracoes",
+                )
+                EstadoNotificacao.CANAL_BLOQUEADO -> ItemChecklist(
+                    "Notificacao da sessao", false,
+                    "canal de notificacao bloqueado nas " +
+                        "configuracoes: " +
+                        (if (servicoAtivo) {
+                            "o servico roda, mas o aviso nao " +
+                                "aparece na gaveta; "
+                        } else {
+                            "quando a sessao abrir, o aviso nao " +
+                                "aparece na gaveta; "
+                        }) +
+                        "desbloqueie o canal \"Controle do " +
+                        "Ginga\" nas notificacoes do app",
+                )
+            }
+        )
+        return itens
+    }
 
     // ---------------------------------------------- confirmacao na tela
 
@@ -1173,9 +1858,9 @@ object Logic {
             val caminhoTruncada = if (modoRapido) {
                 "Esta leitura e fora da tela: captura e tocar sao da aba " +
                     "visivel, nao desta pagina. Abra a pagina na aba visivel " +
-                    "(abrir) e so entao use captura + tocar (x/y de 0 a 1000)."
+                    "(abrir) e so entao use captura, tocar e arrastar (x/y de 0 a 1000)."
             } else {
-                "Use captura para ver e tocar (x/y de 0 a 1000) para tocar nela."
+                "Use captura para ver, tocar (x/y de 0 a 1000) e arrastar dentro dela."
             }
             return "A contagem de janelas incorporadas parou no teto de " +
                 "varredura e nenhuma visivel foi vista ate ali; pode haver " +
@@ -1196,9 +1881,9 @@ object Logic {
         val caminho = if (modoRapido) {
             "Esta leitura e fora da tela: captura e tocar sao da aba " +
                 "visivel, nao desta pagina. Abra a pagina na aba visivel " +
-                "(abrir) e so entao use captura + tocar (x/y de 0 a 1000)."
+                "(abrir) e so entao use captura, tocar e arrastar (x/y de 0 a 1000)."
         } else {
-            "Use captura para ver e tocar (x/y de 0 a 1000) para tocar nela."
+            "Use captura para ver, tocar (x/y de 0 a 1000) e arrastar dentro dela."
         }
         return "Ha $v janela(s) incorporada(s) visivel(is)$detalhe que a " +
             "leitura nao enxerga por dentro.$truncada $caminho"

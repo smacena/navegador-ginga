@@ -2,6 +2,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Servico em primeiro plano so enquanto a sessao de controle
+         que o Sandro abre esta aberta (0.3.5): segura o processo
+         vivo com o app em segundo plano, com notificacao visivel.
+         Tipo specialUse: o caso (servidor de controle da sessao
+         dele) nao e nenhum tipo padrao, e dataSync tem teto de
+         6 h/dia no Android 15, incompativel com sessao longa. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Declarada, mas NUNCA pedida em runtime: o servico roda sem
+         ela; no Android 13+ o aviso fica so em "Apps ativos" ate
+         ele ativar as notificacoes do app nas configuracoes, se
+         quiser a notificacao na gaveta com o botao Encerrar. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:allowBackup="false"
@@ -42,5 +56,29 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+
+        <!-- Alarme inexacto de vencimento da sessao (Doze): sem
+             permissao nova, sem exact alarm, sem wake lock.
+             Exported=false: so o PendingIntent do proprio app
+             dispara. -->
+        <receiver
+            android:name=".VencimentoReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action
+                    android:name="br.dev.navegadorginga.VENCIMENTO_SESSAO" />
+            </intent-filter>
+        </receiver>
+
+        <!-- So existe com a sessao aberta; START_NOT_STICKY no
+             codigo: processo morto nao ressuscita sessao. -->
+        <service
+            android:name=".SessaoService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started remote-control session server for the device owner own browser automation; the session is opened, timed and closed by the user on the device, with a visible notification and a stop action." />
+        </service>
     </application>
 </manifest>

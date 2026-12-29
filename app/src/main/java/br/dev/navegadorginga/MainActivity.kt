@@ -2,6 +2,8 @@ package br.dev.navegadorginga
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -52,6 +54,12 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.text.Editable
+import android.text.TextWatcher
+import android.animation.ObjectAnimator
+import android.view.animation.LinearInterpolator
+import android.graphics.drawable.RippleDrawable
+import android.content.res.ColorStateList
 import android.app.Dialog
 import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
@@ -97,6 +105,7 @@ class MainActivity : Activity() {
         var url: String = ""
         var titulo: String = ""
         var carregando: Boolean = false
+        var percentual: Int = 0
         val geracaoNavegacao = Logic.GeracaoNavegacao()
         var restaurarMidia: Runnable? = null
     }
@@ -126,6 +135,24 @@ class MainActivity : Activity() {
     private val toqueRemotoEmAndamento = AtomicBoolean(false)
     private lateinit var barraEndereco: EditText
     private lateinit var progresso: ProgressBar
+    // Percepcao de velocidade (0.3.4): chip de carregamento com
+    // host + percentual real do WebView, esqueleto de pagina nova,
+    // banner de etapas das ferramentas e giro do recarregar.
+    private var botaoRecarregar: ImageButton? = null
+    private var giroRecarregar: ObjectAnimator? = null
+    private var chipCarregando: LinearLayout? = null
+    private var textoChipCarregando: TextView? = null
+    private var esqueleto: LinearLayout? = null
+    private var textoEsqueleto: TextView? = null
+    private var pulsoEsqueleto: ObjectAnimator? = null
+    private var bannerFerramenta: LinearLayout? = null
+    private var textoBannerFerramenta: TextView? = null
+    @Volatile private var inicioCarregamentoMs: Long = 0L
+    @Volatile private var percentualCarregamento: Int = 0
+    @Volatile private var hostCarregando: String? = null
+    @Volatile private var etapaEspera: String? = null
+    @Volatile private var inicioFerramentaMs: Long = 0L
+    @Volatile private var etapaFerramenta: String? = null
     private lateinit var interruptor: Switch
     private lateinit var textoSessao: TextView
 
@@ -211,6 +238,12 @@ class MainActivity : Activity() {
         ThreadPoolExecutor.AbortPolicy(),
     )
     private val ferramentaRodando = AtomicBoolean(false)
+    // Geracao da ferramenta: watchdog do evaluate e callback
+    // tardio nao soltam a trava da ferramenta seguinte.
+    private val ferramentaGeracao = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var inicioEsqueletoMs: Long = 0L
+    private val barrasEsqueleto = mutableListOf<View>()
+    private var botaoPararChip: Button? = null
 
     // Cache curto de DNS conferido (anti DNS-rebinding nos modos
     // 2/3): host -> (quando vence, publico?).
@@ -332,13 +365,42 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Ripple contido no formato do alvo (regra dos 0,1 s). */
+    private fun fundoToque(raio: Int): RippleDrawable {
+        val mascara = GradientDrawable().apply {
+            setColor(0xFFFFFFFF.toInt())
+            cornerRadius = dp(raio).toFloat()
+        }
+        val cor = (corDestaque and 0x00FFFFFF) or 0x33000000
+        return RippleDrawable(ColorStateList.valueOf(cor), null, mascara)
+    }
+
+    /**
+     * Reacao imediata ao toque (regra dos 0,1 s): encolhe de leve
+     * no dedo para baixo e volta ao soltar/cancelar. Nao consome
+     * o evento: clique e ripple continuam normais.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun reacaoAoToque(view: View) {
+        view.setOnTouchListener { v, evento ->
+            when (evento.actionMasked) {
+                MotionEvent.ACTION_DOWN ->
+                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(60).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(90).start()
+            }
+            false
+        }
+    }
+
     private fun botaoIcone(icone: Int, descricao: String, acao: () -> Unit): ImageButton =
         ImageButton(this).apply {
             botoesIcone.add(this)
             setImageResource(icone)
             setColorFilter(corTexto)
             contentDescription = descricao
-            background = fundoRipple()
+            background = fundoToque(24)
+            reacaoAoToque(this)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             setOnClickListener { acao() }
@@ -354,6 +416,15 @@ class MainActivity : Activity() {
         includeFontPadding = false
     }
 
+    /** Avisa a cada tecla (validacao na hora, regra 3). */
+    private fun aoDigitar(campo: EditText, acao: () -> Unit) {
+        campo.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(c: CharSequence?, i: Int, a: Int, d: Int) {}
+            override fun onTextChanged(c: CharSequence?, i: Int, a: Int, d: Int) {}
+            override fun afterTextChanged(e: Editable?) = acao()
+        })
+    }
+
     /** Dialogo no padrao visual do app (nada de dialogo cru). */
     private fun dialogoPadrao(
         titulo: String,
@@ -361,6 +432,9 @@ class MainActivity : Activity() {
         conteudo: View? = null,
         botoes: List<Triple<String, Boolean, () -> Unit>>,
         aoCancelar: (() -> Unit)? = null,
+        // Validacao na hora segurando o dialogo: botao cujo rotulo
+        // retorna false aqui nao fecha nem perde o que foi digitado.
+        podeConfirmar: ((String) -> Boolean)? = null,
     ): Dialog {
         val dialogo = Dialog(this)
         dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -419,7 +493,14 @@ class MainActivity : Activity() {
                         LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)
                     ).apply { leftMargin = dp(10) }
                 }
-                setOnClickListener { dialogo.dismiss(); acao() }
+                foreground = fundoToque(24)
+                reacaoAoToque(this)
+                setOnClickListener {
+                    if (podeConfirmar != null && !podeConfirmar(rotulo)) {
+                        return@setOnClickListener
+                    }
+                    dialogo.dismiss(); acao()
+                }
             })
         }
         caixa.addView(linhaBotoes)
@@ -547,6 +628,19 @@ class MainActivity : Activity() {
                 android.content.res.ColorStateList.valueOf(corBorda)
         }
         botoesIcone.forEach { it.setColorFilter(corTexto) }
+        esqueleto?.setBackgroundColor(corFundo)
+        textoEsqueleto?.setTextColor(corSuave)
+        barrasEsqueleto.forEach { it.background = fundoArredondado(corBorda, 6) }
+        botaoPararChip?.apply {
+            background = fundoArredondado(corDestaqueFundo, 20)
+            setTextColor(corDestaque)
+        }
+        chipCarregando?.background = fundoArredondado(corSuperficie, 24, corBorda)
+        textoChipCarregando?.setTextColor(corTexto)
+        bannerFerramenta?.background = fundoArredondado(corDestaque, 24)
+        textoBannerFerramenta?.setTextColor(
+            if (escuro) 0xFF06231C.toInt() else 0xFFFFFFFF.toInt(),
+        )
         textoAbas?.apply {
             setTextColor(corTexto)
             background = fundoArredondado(corSuperficie, 8, corTexto)
@@ -584,7 +678,7 @@ class MainActivity : Activity() {
         })
         barra.addView(botaoIcone(R.drawable.ic_recarregar, "Recarregar") {
             recarregarManual()
-        })
+        }.also { botaoRecarregar = it })
         barraEndereco = EditText(this).apply {
             hint = "Endereco ou busca"
             contentDescription = "Endereco ou busca"
@@ -659,6 +753,8 @@ class MainActivity : Activity() {
             minHeight = dp(48)
             setPadding(dp(16), 0, dp(16), 0)
             background = fundoArredondado(corSuperficie, 20, corBorda)
+            foreground = fundoToque(20)
+            reacaoAoToque(this)
             setTextColor(corDestaque)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)
@@ -696,8 +792,381 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
         raiz.addView(recipienteWebView)
+        montarSobreposicoesVelocidade()
         setContentView(raiz)
         criarAba(ativar = true)
+    }
+
+    /**
+     * Sobreposicoes de percepcao de velocidade (0.3.4), todas
+     * dentro do recipiente da pagina, consumindo o toque para a
+     * pagina sob eles nao ser acionada as cegas: esqueleto de pagina nova,
+     * chip de carregamento com host/percentual real e banner de
+     * etapas das ferramentas manuais. Nao aparecem na captura do
+     * Ginga (que desenha so o WebView) nem mudam o protocolo.
+     */
+    private fun montarSobreposicoesVelocidade() {
+        // Esqueleto: barras cinzas no formato de um artigo, sem
+        // fingir texto nenhum. Some quando a pagina comeca a
+        // pintar (progresso >= 30) ou termina.
+        val esq = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(corFundo)
+            setPadding(dp(24), dp(28), dp(24), dp(24))
+            // Consome o toque: pagina sob o esqueleto nao e
+            // acionavel as cegas (nem abre janela de midia).
+            isClickable = true
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        textoEsqueleto = textoEstilo("", 15f, corSuave, negrito = true).apply {
+            setPadding(0, 0, 0, dp(18))
+        }
+        esq.addView(textoEsqueleto)
+        for (largura in listOf(0.85f, 0.55f, 1f, 0.95f, 0.9f, 0.6f, 1f, 0.8f)) {
+            esq.addView(View(this).apply {
+                barrasEsqueleto.add(this)
+                background = fundoArredondado(corBorda, 6)
+                layoutParams = LinearLayout.LayoutParams(
+                    (resources.displayMetrics.widthPixels * largura).toInt() - dp(48),
+                    dp(14),
+                ).apply { topMargin = dp(10) }
+            })
+        }
+        esqueleto = esq
+        recipienteWebView.addView(esq)
+
+        // Chip de carregamento: "Carregando host · 42%" + Parar.
+        val chip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = fundoArredondado(corSuperficie, 24, corBorda)
+            setPadding(dp(16), dp(6), dp(6), dp(6))
+            isClickable = true
+            visibility = View.GONE
+            elevation = dp(4).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(16)
+            }
+        }
+        textoChipCarregando = textoEstilo("", 14f, corTexto).apply {
+            maxLines = 1
+            maxWidth = dp(220)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        chip.addView(textoChipCarregando)
+        chip.addView(Button(this).apply {
+            botaoPararChip = this
+            text = "Parar"
+            isAllCaps = false
+            textSize = 14f
+            minHeight = dp(48)
+            background = fundoArredondado(corDestaqueFundo, 20)
+            foreground = fundoToque(20)
+            reacaoAoToque(this)
+            setTextColor(corDestaque)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(48),
+            ).apply { leftMargin = dp(10) }
+            setOnClickListener { pararCarregamento() }
+        })
+        chipCarregando = chip
+        recipienteWebView.addView(chip)
+
+        // Banner de etapas das ferramentas (acima do chip).
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = fundoArredondado(corDestaque, 24)
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            visibility = View.GONE
+            elevation = dp(4).toFloat()
+            isClickable = true
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(72)
+            }
+        }
+        textoBannerFerramenta = textoEstilo(
+            "", 14f,
+            if (escuro) 0xFF06231C.toInt() else 0xFFFFFFFF.toInt(),
+            negrito = true,
+        ).apply {
+            maxLines = 1
+            maxWidth = dp(300)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        banner.addView(textoBannerFerramenta)
+        bannerFerramenta = banner
+        recipienteWebView.addView(banner)
+    }
+
+    /** WebView novo entra por cima: overlays voltam para a frente. */
+    private fun trazerSobreposicoesParaFrente() {
+        esqueleto?.bringToFront()
+        chipCarregando?.bringToFront()
+        bannerFerramenta?.bringToFront()
+    }
+
+    private val tiqueVelocidade = object : Runnable {
+        override fun run() {
+            var reagendar = false
+            if (chipCarregando?.visibility == View.VISIBLE) {
+                // Voltar/avancar SPA nao dispara callback de carga:
+                // espera sem pagina carregando morre em 4 s em vez
+                // de prender chip/giro para sempre.
+                // So espera de voltar/avancar/recarregar (SPA sem
+                // callback) morre no tique; espera de DNS tem
+                // desfecho proprio (carrega ou bloqueia) e o Parar.
+                if (etapaEspera in setOf("Voltando", "Avancando", "Recarregando") &&
+                    !carregando &&
+                    SystemClock.elapsedRealtime() - inicioCarregamentoMs > 4_000
+                ) {
+                    esconderCarregando()
+                } else {
+                    atualizarTextoChip()
+                    reagendar = true
+                }
+            }
+            if (bannerFerramenta?.visibility == View.VISIBLE) {
+                // Etapa longa demais some da tela (a trava quem
+                // solta e o watchdog do evaluate/finally, nao isto).
+                if (SystemClock.elapsedRealtime() - inicioFerramentaMs > 120_000) {
+                    esconderBannerFerramenta()
+                } else {
+                    atualizarTextoBanner()
+                    reagendar = true
+                }
+            }
+            if (esqueleto?.visibility == View.VISIBLE) {
+                // Esqueleto sem callback que o esconda nao bloqueia
+                // a pagina para sempre.
+                if (SystemClock.elapsedRealtime() - inicioEsqueletoMs > 20_000) {
+                    esconderEsqueleto()
+                } else {
+                    reagendar = true
+                }
+            }
+            if (reagendar && !encerrada) relogio.postDelayed(this, 500)
+        }
+    }
+
+    private fun agendarTiqueVelocidade() {
+        relogio.removeCallbacks(tiqueVelocidade)
+        relogio.postDelayed(tiqueVelocidade, 500)
+    }
+
+    private fun atualizarTextoChip() {
+        val decorrido = SystemClock.elapsedRealtime() - inicioCarregamentoMs
+        textoChipCarregando?.text = etapaEspera?.let {
+            Logic.rotuloEspera(it, decorrido)
+        } ?: Logic.rotuloCarregando(
+            hostCarregando, percentualCarregamento, decorrido,
+        )
+    }
+
+    private fun atualizarTextoBanner() {
+        val etapa = etapaFerramenta ?: return
+        textoBannerFerramenta?.text = Logic.rotuloEspera(
+            etapa, SystemClock.elapsedRealtime() - inicioFerramentaMs,
+        )
+    }
+
+    /** Espera antes da pagina comecar (DNS/validacao): etapa real. */
+    private fun mostrarEsperaNavegacao(etapa: String, host: String?) {
+        runOnUiThread {
+            if (encerrada) return@runOnUiThread
+            etapaEspera = etapa
+            hostCarregando = host
+            percentualCarregamento = 0
+            inicioCarregamentoMs = SystemClock.elapsedRealtime()
+            if (::progresso.isInitialized) {
+                progresso.isIndeterminate = true
+                progresso.visibility = View.VISIBLE
+            }
+            chipCarregando?.visibility = View.VISIBLE
+            atualizarTextoChip()
+            agendarTiqueVelocidade()
+            girarRecarregar(true)
+        }
+    }
+
+    private fun mostrarCarregandoPagina(
+        host: String?, comEsqueleto: Boolean, percentualInicial: Int = 0,
+        preservarInicio: Boolean = false,
+    ) {
+        runOnUiThread {
+            if (encerrada) return@runOnUiThread
+            val jaEsperando = preservarInicio &&
+                chipCarregando?.visibility == View.VISIBLE &&
+                inicioCarregamentoMs > 0
+            etapaEspera = null
+            hostCarregando = host
+            percentualCarregamento = percentualInicial
+            if (!jaEsperando) {
+                inicioCarregamentoMs = SystemClock.elapsedRealtime()
+            }
+            if (::progresso.isInitialized) {
+                progresso.isIndeterminate = false
+                progresso.progress = percentualInicial
+                progresso.visibility = View.VISIBLE
+            }
+            chipCarregando?.visibility = View.VISIBLE
+            atualizarTextoChip()
+            agendarTiqueVelocidade()
+            girarRecarregar(true)
+            if (comEsqueleto) mostrarEsqueleto(host)
+        }
+    }
+
+    private fun esconderCarregando() {
+        // Na UI thread executa ja: postar atrasaria o esconder para
+        // depois do esqueleto da aba nova, apagando ele.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { esconderCarregando() }
+            return
+        }
+        run {
+
+            etapaEspera = null
+            chipCarregando?.visibility = View.GONE
+            if (::progresso.isInitialized) {
+                progresso.isIndeterminate = false
+                progresso.visibility = View.GONE
+            }
+            girarRecarregar(false)
+            esconderEsqueleto()
+        }
+    }
+
+    private fun pararCarregamento() {
+        // Parar cancela tambem a navegacao segurada esperando DNS.
+        invalidarSeguradaAtiva()
+        if (::webView.isInitialized) webView.stopLoading()
+        carregando = false
+        if (abas.isNotEmpty()) {
+            abaAtiva.carregando = false
+            abaAtiva.percentual = 0
+        }
+        esconderCarregando()
+        avisarCurto("Carregamento parado")
+    }
+
+    private fun mostrarEsqueleto(host: String?) {
+        val esq = esqueleto ?: return
+        inicioEsqueletoMs = SystemClock.elapsedRealtime()
+        agendarTiqueVelocidade()
+        if (::webView.isInitialized) {
+            webView.importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        textoEsqueleto?.text = host?.takeIf { it.isNotBlank() }
+            ?.let { "Carregando $it" } ?: "Nova aba"
+        esq.visibility = View.VISIBLE
+        pulsoEsqueleto?.cancel()
+        pulsoEsqueleto = ObjectAnimator.ofFloat(esq, "alpha", 1f, 0.55f).apply {
+            duration = 700
+            repeatMode = ObjectAnimator.REVERSE
+            repeatCount = ObjectAnimator.INFINITE
+            start()
+        }
+    }
+
+    private fun esconderEsqueleto() {
+        // Restaura em todas as abas: a que recebeu o NO_HIDE pode
+        // nao ser mais a ativa depois de trocar de aba.
+        for (aba in abas) {
+            aba.view.importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
+        pulsoEsqueleto?.cancel()
+        pulsoEsqueleto = null
+        esqueleto?.apply {
+            alpha = 1f
+            visibility = View.GONE
+        }
+    }
+
+    /** Gira o icone de recarregar enquanto carrega (geometria intacta). */
+    private fun girarRecarregar(girar: Boolean) {
+        val botao = botaoRecarregar ?: return
+        if (girar) {
+            if (giroRecarregar?.isRunning == true) return
+            giroRecarregar = ObjectAnimator.ofFloat(botao, "rotation", 0f, 360f).apply {
+                duration = 900
+                interpolator = LinearInterpolator()
+                repeatCount = ObjectAnimator.INFINITE
+                start()
+            }
+        } else {
+            giroRecarregar?.cancel()
+            giroRecarregar = null
+            botao.rotation = 0f
+        }
+    }
+
+    /** Etapa real da ferramenta manual (ilusao do trabalho honesta). */
+    private fun mostrarEtapaFerramenta(etapa: String) {
+        runOnUiThread {
+            if (encerrada) return@runOnUiThread
+            if (etapaFerramenta != etapa) {
+                // Segundos sao da etapa atual, nao do total.
+                inicioFerramentaMs = SystemClock.elapsedRealtime()
+            }
+            etapaFerramenta = etapa
+            bannerFerramenta?.visibility = View.VISIBLE
+            atualizarTextoBanner()
+            agendarTiqueVelocidade()
+        }
+    }
+
+    private fun esconderBannerFerramenta(geracaoEsperada: Long? = null) {
+        // Na UI thread executa ja; postado de fundo confere a
+        // geracao para nao apagar o banner da ferramenta seguinte.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            val geracao = geracaoEsperada ?: ferramentaGeracao.get()
+            runOnUiThread { esconderBannerFerramenta(geracao) }
+            return
+        }
+        if (geracaoEsperada != null &&
+            geracaoEsperada != ferramentaGeracao.get()
+        ) {
+            return
+        }
+        etapaFerramenta = null
+        bannerFerramenta?.visibility = View.GONE
+    }
+
+    /**
+     * Watchdog da fase de leitura da ferramenta: se o callback do
+     * evaluateJavascript nunca voltar (aba fechada, processo de
+     * renderizacao morto), solta a trava e o banner. Geracao
+     * garante que callback tardio nao solta a ferramenta seguinte.
+     */
+    private fun vigiarFerramenta(geracao: Long) {
+        relogio.postDelayed({
+            if (geracao == ferramentaGeracao.get() &&
+                ferramentaRodando.get()
+            ) {
+                ferramentaGeracao.incrementAndGet()
+                ferramentaRodando.set(false)
+                esconderBannerFerramenta()
+                avisarCurto("Ferramenta nao respondeu; tente de novo")
+            }
+        }, 45_000)
     }
 
     /** Ajustes explicitos, iguais nos modos 2 e 3. */
@@ -780,6 +1249,20 @@ class MainActivity : Activity() {
         if (rapido) {
             carregandoRapido = false
         } else if (aba == null || aba.id == estadoAbas.ativaId) {
+            // So esconde a espera desta navegacao; carga em curso
+            // de outra pagina mantem chip/giro/Parar.
+            if (etapaEspera != null) {
+                if (carregando) {
+                    etapaEspera = null
+                    mostrarCarregandoPagina(
+                        Logic.hostDaUrl(urlAtual), comEsqueleto = false,
+                        percentualInicial = abaAtiva.percentual,
+                        preservarInicio = true,
+                    )
+                } else {
+                    esconderCarregando()
+                }
+            }
             avisarCurto("Link bloqueado: so http/https publico")
         }
     }
@@ -819,18 +1302,21 @@ class MainActivity : Activity() {
     private fun voltarManual() {
         if (!::webView.isInitialized || !webView.canGoBack()) return
         abaAtiva.geracaoNavegacao.novaNavegacao()
+        mostrarEsperaNavegacao("Voltando", Logic.hostDaUrl(urlAtual))
         webView.goBack()
     }
 
     private fun avancarManual() {
         if (!::webView.isInitialized || !webView.canGoForward()) return
         abaAtiva.geracaoNavegacao.novaNavegacao()
+        mostrarEsperaNavegacao("Avancando", Logic.hostDaUrl(urlAtual))
         webView.goForward()
     }
 
     private fun recarregarManual() {
         if (!::webView.isInitialized) return
         abaAtiva.geracaoNavegacao.novaNavegacao()
+        mostrarEsperaNavegacao("Recarregando", Logic.hostDaUrl(urlAtual))
         webView.reload()
     }
 
@@ -920,6 +1406,12 @@ class MainActivity : Activity() {
             // postagem e a UI thread cancela esta tambem.
             runOnUiThread { carregarSeAindaVale() }
             return
+        }
+        if (!rapido && alvo != null && alvo.id == estadoAbas.ativaId) {
+            mostrarEsperaNavegacao(
+                "Procurando ${Logic.hostDaUrl(url) ?: "o site"}",
+                Logic.hostDaUrl(url),
+            )
         }
         val enfileirou = executarNavegacao {
             val aprovado = dnsPublicoComCache(url)
@@ -1025,9 +1517,26 @@ class MainActivity : Activity() {
             ) {
                 // Erro de certificado nunca e ignorado.
                 handler?.cancel()
+                aba.carregando = false
                 registrarPagina("Erro de certificado; pagina bloqueada", aba.url)
                 if (aba.id == estadoAbas.ativaId) {
+                    carregando = false
+                    esconderCarregando()
                     avisarCurto("Erro de certificado; pagina bloqueada")
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                pedido: WebResourceRequest?,
+                erro: android.webkit.WebResourceError?,
+            ) {
+                if (pedido?.isForMainFrame == true) {
+                    aba.carregando = false
+                    if (aba.id == estadoAbas.ativaId) {
+                        carregando = false
+                        esconderCarregando()
+                    }
                 }
             }
 
@@ -1069,17 +1578,27 @@ class MainActivity : Activity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                val semConteudoAntes = aba.titulo.isBlank()
+                aba.percentual = 0
                 aba.carregando = true
                 aba.url = url.orEmpty()
                 if (aba.id == estadoAbas.ativaId) {
                     carregando = true
                     urlAtual = aba.url
+                    if (aba.url == "about:blank") {
+                        esconderCarregando()
+                    } else {
+                        mostrarCarregandoPagina(
+                            Logic.hostDaUrl(aba.url),
+                            comEsqueleto = semConteudoAntes,
+                            preservarInicio = true,
+                        )
+                    }
                     runOnUiThread {
-                        if (aba.id == estadoAbas.ativaId) {
-                            progresso.visibility = View.VISIBLE
-                            if (!barraEndereco.isFocused) {
-                                barraEndereco.setText(aba.url)
-                            }
+                        if (aba.id == estadoAbas.ativaId &&
+                            !barraEndereco.isFocused
+                        ) {
+                            barraEndereco.setText(aba.url)
                         }
                     }
                 }
@@ -1094,13 +1613,13 @@ class MainActivity : Activity() {
                     carregando = false
                     urlAtual = aba.url
                     tituloAtual = aba.titulo
+                    if (aba.id == estadoAbas.ativaId) esconderCarregando()
                     runOnUiThread {
                         atualizarCallbackVoltar()
-                        if (aba.id == estadoAbas.ativaId) {
-                            progresso.visibility = View.GONE
-                            if (!barraEndereco.isFocused) {
-                                barraEndereco.setText(aba.url)
-                            }
+                        if (aba.id == estadoAbas.ativaId &&
+                            !barraEndereco.isFocused
+                        ) {
+                            barraEndereco.setText(aba.url)
                         }
                     }
                 }
@@ -1253,8 +1772,9 @@ class MainActivity : Activity() {
             carregando = false
             limparMapa()
             barraEndereco.setText("")
-            progresso.visibility = View.GONE
+            esconderCarregando()
             recipienteWebView.addView(aba.view)
+            trazerSobreposicoesParaFrente()
             aba.view.loadUrl("about:blank")
             atualizarCallbackVoltar()
             avisar("A pagina travou e a aba foi reaberta")
@@ -1290,7 +1810,8 @@ class MainActivity : Activity() {
             contentDescription = "Abas: 1"
             isClickable = true
             isFocusable = true
-            background = fundoRipple()
+            background = fundoToque(24)
+            reacaoAoToque(this)
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             addView(contador)
             setOnClickListener { mostrarAbas() }
@@ -1338,6 +1859,7 @@ class MainActivity : Activity() {
         estadoAbas.ativar(aba.id)
         webView = aba.view
         if (aba.view.parent == null) recipienteWebView.addView(aba.view)
+        trazerSobreposicoesParaFrente()
         aba.view.onResume()
         urlAtual = aba.url
         tituloAtual = aba.titulo
@@ -1348,7 +1870,14 @@ class MainActivity : Activity() {
         abaMapa = -1L
         barraEndereco.clearFocus()
         barraEndereco.setText(aba.url)
-        progresso.visibility = if (aba.carregando) View.VISIBLE else View.GONE
+        if (aba.carregando && aba.url != "about:blank") {
+            mostrarCarregandoPagina(
+                Logic.hostDaUrl(aba.url), comEsqueleto = false,
+                percentualInicial = aba.percentual,
+            )
+        } else {
+            esconderCarregando()
+        }
         atualizarContadorAbas()
         atualizarCallbackVoltar()
     }
@@ -1413,8 +1942,10 @@ class MainActivity : Activity() {
                 background = if (ativa) {
                     fundoArredondado(corDestaqueFundo, 14)
                 } else {
-                    fundoRipple()
+                    fundoToque(14)
                 }
+                if (ativa) foreground = fundoToque(14)
+                reacaoAoToque(this)
                 setPadding(dp(12), dp(8), dp(4), dp(8))
                 val nome = aba.titulo.ifBlank {
                     Logic.hostDaUrl(aba.url) ?: "Nova aba"
@@ -1483,17 +2014,22 @@ class MainActivity : Activity() {
             textSize = 15f
             minHeight = dp(48)
             background = fundoArredondado(corDestaque, 24)
+            foreground = fundoToque(24)
+            reacaoAoToque(this)
             setTextColor(if (escuro) 0xFF06231C.toInt() else 0xFFFFFFFF.toInt())
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
             ).apply { topMargin = dp(14) }
             setOnClickListener {
                 dialogo.dismiss()
+                // Interface otimista: aba nova aparece na hora, com
+                // esqueleto de pagina em branco, sem esperar nada.
                 val nova = criarAba(ativar = true)
                 if (nova == null) {
                     avisar("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
                 } else {
                     nova.view.loadUrl("about:blank")
+                    mostrarEsqueleto(null)
                     barraEndereco.requestFocus()
                 }
             }
@@ -1591,8 +2127,26 @@ class MainActivity : Activity() {
     private fun clienteChrome(aba: Aba? = null): WebChromeClient =
         object : WebChromeClient() {
         override fun onProgressChanged(view: WebView?, novoProgresso: Int) {
-            if (aba != null && aba.id == estadoAbas.ativaId) {
-                runOnUiThread { progresso.progress = novoProgresso }
+            if (aba != null && aba.carregando) {
+                aba.percentual = novoProgresso.coerceIn(0, 100)
+            }
+            if (aba != null && aba.id == estadoAbas.ativaId && aba.carregando) {
+                percentualCarregamento = novoProgresso.coerceIn(0, 100)
+                etapaEspera = null
+                runOnUiThread {
+                    if (::progresso.isInitialized) {
+                        progresso.isIndeterminate = false
+                        progresso.progress = percentualCarregamento
+                        progresso.visibility =
+                            if (percentualCarregamento >= 100) View.GONE
+                            else View.VISIBLE
+                    }
+                    // Pagina comecou a pintar: esqueleto sai da frente.
+                    if (percentualCarregamento >= 30) esconderEsqueleto()
+                    if (chipCarregando?.visibility == View.VISIBLE) {
+                        atualizarTextoChip()
+                    }
+                }
             }
         }
 
@@ -1835,6 +2389,21 @@ class MainActivity : Activity() {
             registrarPagina("Endereco bloqueado", url)
             return
         }
+        // Reacao na hora: chip com a etapa real. Host em cache
+        // positivo nao consulta DNS: etapa e "Abrindo", nao
+        // "Procurando". A barra so muda quando a pagina comeca
+        // (bloqueio nao deixa endereco falso sobre a pagina antiga).
+        if (url != "about:blank") {
+            val host = Logic.hostDaUrl(url)
+            mostrarEsperaNavegacao(
+                if (hostEmCachePositivo(url)) {
+                    "Abrindo ${host ?: "o site"}"
+                } else {
+                    "Procurando ${host ?: "o site"}"
+                },
+                host,
+            )
+        }
         carregarComDnsValidado(url, rapido = false)
         barraEndereco.clearFocus()
     }
@@ -2000,12 +2569,44 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         activityPausada = true
-        if (::webView.isInitialized) webView.onPause()
+        relogio.removeCallbacks(tiqueVelocidade)
+        pulsoEsqueleto?.pause()
+        giroRecarregar?.pause()
+        // Com a sessao aberta (servico em primeiro plano de pe),
+        // a pagina da aba ativa NAO pausa: e o ponto da 0.3.5 —
+        // a automacao delegada continua com o app em segundo
+        // plano. Toque/arrastar continuam recusando fora da
+        // tela (gesto as cegas, nao); clique por nome/id segue
+        // o regime do interruptor. Sem sessao, pausa como
+        // sempre. Tela desligada ainda pode dormir a CPU (sem
+        // wake lock, declarado) e pausar a renderizacao.
+        if (::webView.isInitialized &&
+            !sessao.ativa(SystemClock.elapsedRealtime())
+        ) {
+            webView.onPause()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         activityPausada = false
+        // Primeiro sinal de acordar: se o prazo venceu com a
+        // CPU dormindo e o alarme inexacto ainda nao fechou,
+        // fecha agora (servico/notificacao nao ficam alem do
+        // prazo com ele olhando para a tela).
+        if (servidor.estaRodando() &&
+            !sessao.ativa(SystemClock.elapsedRealtime())
+        ) {
+            fecharSessao("prazo da sessao vencido")
+        }
+        pulsoEsqueleto?.resume()
+        giroRecarregar?.resume()
+        if (chipCarregando?.visibility == View.VISIBLE ||
+            bannerFerramenta?.visibility == View.VISIBLE ||
+            esqueleto?.visibility == View.VISIBLE
+        ) {
+            agendarTiqueVelocidade()
+        }
         if (::webView.isInitialized) webView.onResume()
     }
 
@@ -2016,8 +2617,12 @@ class MainActivity : Activity() {
         // restaurar midia, dialogo atrasado e atualizar voltar
         // nao rodam (nem seguram a activity) depois do destroy.
         relogio.removeCallbacksAndMessages(null)
+        pulsoEsqueleto?.cancel()
+        giroRecarregar?.cancel()
         cancelarConfirmacaoPendente()
         servidor.parar()
+        cancelarAlarmeVencimento()
+        pararServicoSessao()
         sessao.fechar()
         executorFerramentas.shutdownNow()
         executorNavegacao.shutdownNow()
@@ -2047,18 +2652,21 @@ class MainActivity : Activity() {
 
 
     /**
-     * Interruptor dos toques em janelas incorporadas, com a
-     * explicacao do que ele libera e do que nao libera. Usado no
-     * dialogo de tempo e no menu Controle; quem aplica o valor e
-     * quem chama (dialogo: ao confirmar; menu: na hora).
+     * Interruptor de delegacao da sessao, com a explicacao do
+     * que ele libera e do que nao libera. Usado no dialogo de
+     * tempo e no menu Controle; quem aplica o valor e quem
+     * chama (dialogo: ao confirmar; menu: na hora). Escopo
+     * 0.3.5: toque, arrastar e clique sensivel dentro da pagina
+     * sem confirmar cada um; enviar formulario, download,
+     * digitacao sensivel, permissao de site e ferramentas
+     * manuais continuam fora.
      */
     private fun caixaInterruptorToques(
         ligadoInicial: Boolean,
         aoMudar: ((Boolean) -> Unit)? = null,
     ): Pair<LinearLayout, Switch> {
         val interruptorToques = Switch(this).apply {
-            text = "Permitir toques em janelas incorporadas " +
-                "sem confirmar cada um"
+            text = "Permitir acoes na pagina sem confirmar cada uma"
             minHeight = dp(48)
             textSize = 15f
             setTextColor(corTexto)
@@ -2072,14 +2680,27 @@ class MainActivity : Activity() {
             setPadding(0, dp(10), 0, 0)
             addView(interruptorToques)
             addView(textoEstilo(
-                "Libera so toques dentro da pagina e das janelas " +
-                    "incorporadas (ex.: a janela de compra que a " +
-                    "leitura nao enxerga). Nao libera enviar " +
-                    "formulario, baixar arquivo, digitar em campo " +
-                    "sensivel nem as ferramentas manuais: isso " +
-                    "continua pedindo confirmacao. Vale so nesta " +
-                    "sessao; ao fechar ou vencer, desliga sozinho. " +
-                    "Todo toque fica no registro.",
+                "Com ele ligado, o Ginga anda sozinho dentro da " +
+                    "pagina nesta sessao: tocar e arrastar (inclusive " +
+                    "em janela incorporada que a leitura nao enxerga) " +
+                    "e clicar em botao sensivel por nome/id (Obter, " +
+                    "Adicionar, Aceito...) sem pedir confirmacao " +
+                    "cada vez — a autorizacao e a sessao que voce " +
+                    "abriu mais este interruptor. NAO libera: enviar " +
+                    "formulario (inclui botao de enviar), baixar " +
+                    "arquivo, digitar em campo sensivel (senha, " +
+                    "codigo, cartao) nem as ferramentas manuais — " +
+                    "isso continua pedindo confirmacao na tela. " +
+                    "Camera, microfone e localizacao de site " +
+                    "continuam negados direto. Vale so nesta sessao; " +
+                    "ao fechar ou vencer, desliga sozinho. Tudo fica " +
+                    "no registro. Atencao: com a sessao aberta a " +
+                    "pagina continua viva mesmo com o app " +
+                    "minimizado/em segundo plano — JavaScript, " +
+                    "timers e rede seguem executando, audio/video " +
+                    "pode continuar tocando e isso gasta bateria " +
+                    "e dados. Fechar ou vencer a sessao pausa a " +
+                    "pagina de novo.",
                 13f, corSuave,
             ).apply {
                 setPadding(0, dp(4), 0, 0)
@@ -2101,11 +2722,11 @@ class MainActivity : Activity() {
         if (antes != querLigado) {
             registrar(
                 if (querLigado) {
-                    "Sandro permitiu toques em janelas incorporadas " +
-                        "sem confirmar cada um (so nesta sessao)"
+                    "Sandro ligou a delegacao sem confirmar cada " +
+                        "acao na pagina (so nesta sessao)"
                 } else {
-                    "Sandro desligou a permissao de toques em " +
-                        "janelas incorporadas"
+                    "Sandro desligou a delegacao sem confirmar " +
+                        "cada acao na pagina"
                 }
             )
         }
@@ -2191,12 +2812,36 @@ class MainActivity : Activity() {
         val (caixaToques, interruptorToques) = caixaInterruptorToques(
             ligadoInicial = !abrir && sessao.toquesIncorporadosPermitidos,
         )
+        val avisoTempo = textoEstilo("", 13f, corSuave).apply {
+            setPadding(dp(4), dp(10), 0, 0)
+        }
+        fun validarTempoNaHora() {
+            val estado = Logic.validarTempoSessao(
+                campoHoras.text.toString(),
+                campoMinutos.text.toString(),
+                semPrazo.isChecked,
+            )
+            avisoTempo.text = estado.mensagem
+            avisoTempo.setTextColor(
+                if (estado.valido) corDestaque else 0xFFC0392B.toInt(),
+            )
+            val borda = if (estado.valido) corBorda else 0xFFC0392B.toInt()
+            campoHoras.background = fundoArredondado(corFundo, 14, borda)
+            campoMinutos.background = fundoArredondado(corFundo, 14, borda)
+            campoHoras.isEnabled = !semPrazo.isChecked
+            campoMinutos.isEnabled = !semPrazo.isChecked
+        }
+        aoDigitar(campoHoras) { validarTempoNaHora() }
+        aoDigitar(campoMinutos) { validarTempoNaHora() }
+        semPrazo.setOnCheckedChangeListener { _, _ -> validarTempoNaHora() }
         val caixa = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(linhaTempo)
+            addView(avisoTempo)
             addView(semPrazo)
             addView(caixaToques)
         }
+        validarTempoNaHora()
 
         fun minutosDigitados(): Int? {
             if (semPrazo.isChecked) return Logic.SESSAO_SEM_PRAZO
@@ -2237,6 +2882,9 @@ class MainActivity : Activity() {
                     registrar(
                         "Sandro estendeu a sessao por " + Logic.rotuloDuracao(minutos)
                     )
+                    // Notificacao do servico recebe o prazo novo.
+                    iniciarServicoSessao()
+                    agendarAlarmeVencimento()
                     atualizarTextoSessao()
                 }
                 else -> {
@@ -2245,6 +2893,8 @@ class MainActivity : Activity() {
                         "Sandro trocou o tempo da sessao para " +
                             Logic.rotuloDuracao(minutos)
                     )
+                    iniciarServicoSessao()
+                    agendarAlarmeVencimento()
                     atualizarTextoSessao()
                 }
             }
@@ -2290,6 +2940,14 @@ class MainActivity : Activity() {
                     textoSessao.text = "desligado"
                 }
             },
+            podeConfirmar = { rotulo ->
+                rotulo == "Cancelar" || rotulo == "Encerrar" ||
+                    Logic.validarTempoSessao(
+                        campoHoras.text.toString(),
+                        campoMinutos.text.toString(),
+                        semPrazo.isChecked,
+                    ).valido
+            },
         ).also { mostrarDialogo(it) }
     }
 
@@ -2307,9 +2965,134 @@ class MainActivity : Activity() {
             "Sessao de controle aberta pelo Sandro (" +
                 Logic.rotuloDuracao(minutos) + ", porta ${ControlServer.PORTA})"
         )
+        iniciarServicoSessao()
+        agendarAlarmeVencimento()
         atualizarTextoSessao()
         relogio.removeCallbacks(tiqueSessao)
         relogio.postDelayed(tiqueSessao, 1000)
+    }
+
+    /**
+     * Alarme inexacto de vencimento (M2): o tique de 1 s nao
+     * roda com a CPU dormindo (Doze), e servico/notificacao
+     * ficavam alem do prazo. setAndAllowWhileIdle acorda o
+     * processo no vencimento sem permissao nova, sem exact
+     * alarm e sem wake lock. Residual honesto: alarme inexacto
+     * pode atrasar minutos em Doze profundo; comando ja recusa
+     * por prazo vencido e o onResume/tique fecham no primeiro
+     * sinal de acordar. Sem prazo: nenhum alarme. Reagendar
+     * substitui o anterior (mesmo PendingIntent); fechar
+     * cancela.
+     */
+    private fun pendingIntentVencimento(): PendingIntent =
+        PendingIntent.getBroadcast(
+            this, 8771,
+            Intent(this, VencimentoReceiver::class.java).apply {
+                action = VencimentoReceiver.ACAO_VENCER
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE,
+        )
+
+    private fun agendarAlarmeVencimento() {
+        VencimentoReceiver.aoVencer = {
+            runOnUiThread {
+                when {
+                    encerrada -> Unit
+                    !sessao.ativa(SystemClock.elapsedRealtime()) -> {
+                        if (servidor.estaRodando()) {
+                            fecharSessao("prazo da sessao vencido")
+                        }
+                    }
+                    // Alarme de prazo antigo (estendeu/trocou no
+                    // meio): reagenda para o vencimento atual.
+                    else -> agendarAlarmeVencimento()
+                }
+            }
+        }
+        val instante = Logic.instanteAlarmeVencimentoMs(
+            agoraElapsedMs = SystemClock.elapsedRealtime(),
+            restanteMs = sessao.restanteMs(
+                SystemClock.elapsedRealtime()
+            ),
+            semPrazo = sessao.semPrazo,
+        )
+        try {
+            val alarmes = getSystemService(AlarmManager::class.java)
+            if (instante == null) {
+                alarmes.cancel(pendingIntentVencimento())
+            } else {
+                alarmes.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    instante,
+                    pendingIntentVencimento(),
+                )
+            }
+        } catch (e: Exception) {
+            // Sem alarme, vale o tique/onResume; nao fecha a
+            // sessao por isto, mas fica registrado.
+            registrar(
+                "Alarme de vencimento nao agendou; sessao fecha " +
+                    "pelo tique ao acordar"
+            )
+        }
+    }
+
+    private fun cancelarAlarmeVencimento() {
+        VencimentoReceiver.aoVencer = null
+        try {
+            getSystemService(AlarmManager::class.java)
+                .cancel(pendingIntentVencimento())
+        } catch (e: Exception) {
+            // ja cancelado / processo encerrando
+        }
+    }
+
+    /**
+     * Sobe (ou atualiza) o servico em primeiro plano da sessao:
+     * processo vivo com o app em segundo plano, notificacao
+     * visivel com tempo restante e botao Encerrar. Chamado ao
+     * abrir e ao trocar/estender o tempo (a notificacao recebe
+     * o prazo novo). Falha ao subir nao fecha a sessao: registra
+     * e o checklist/status mostram servico_ativo=false — sem o
+     * servico, o Android pode suspender o app em segundo plano,
+     * como antes da 0.3.5. So o toque dele chega aqui (abrir/
+     * trocar tempo sao da tela), entao o start acontece com o
+     * app em primeiro plano, como o Android 12+ exige.
+     */
+    private fun iniciarServicoSessao() {
+        SessaoService.aoEncerrar = {
+            runOnUiThread {
+                fecharSessao("encerrada pelo botao da notificacao")
+            }
+        }
+        try {
+            startForegroundService(
+                SessaoService.intent(
+                    this,
+                    semPrazo = sessao.semPrazo,
+                    restanteMs = sessao.restanteMs(
+                        SystemClock.elapsedRealtime()
+                    ),
+                )
+            )
+        } catch (e: Exception) {
+            registrar(
+                "Servico da sessao nao subiu; sessao segue sem ele " +
+                    "(app em segundo plano pode ser suspenso)"
+            )
+            avisarCurto("Servico da sessao nao subiu; veja o checklist no menu")
+        }
+    }
+
+    /** Para o servico da sessao e desregistra o Encerrar. */
+    private fun pararServicoSessao() {
+        SessaoService.aoEncerrar = null
+        try {
+            stopService(SessaoService.intent(this, false, -1L))
+        } catch (e: Exception) {
+            // ja parado / processo encerrando
+        }
     }
 
     private fun fecharSessao(motivo: String) {
@@ -2319,6 +3102,8 @@ class MainActivity : Activity() {
         sessao.fechar() // geracao nova: lote/dialogo antigos morrem
         cancelarConfirmacaoPendente()
         servidor.parar()
+        cancelarAlarmeVencimento()
+        pararServicoSessao()
         // Navegacao segurada do modo 2 esperando DNS nao carrega
         // orfa depois da sessao fechada (limpar tambem invalida).
         geracaoNavegacaoRapida.invalidar()
@@ -2331,6 +3116,12 @@ class MainActivity : Activity() {
                 ignorarInterruptor = false
             }
             textoSessao.text = "desligado"
+            // Sessao fechada com o app em segundo plano: a pagina
+            // volta a pausar como qualquer app fora da tela (o
+            // onPause nao pausou porque a sessao estava aberta).
+            if (activityPausada && ::webView.isInitialized) {
+                webView.onPause()
+            }
         }
     }
 
@@ -2370,19 +3161,12 @@ class MainActivity : Activity() {
 
     /** mm:ss abaixo de 1 h; h:mm:ss acima (sem "90:00"). */
     private fun formatarRestante(segundos: Long): String =
-        if (segundos >= 3600) {
-            String.format(
-                Locale.ROOT, "%d:%02d:%02d",
-                segundos / 3600, (segundos % 3600) / 60, segundos % 60,
-            )
-        } else {
-            String.format(Locale.ROOT, "%02d:%02d", segundos / 60, segundos % 60)
-        }
+        Logic.formatarRestanteSegundos(segundos)
 
     private fun atualizarTextoSessao() {
         if (!::textoSessao.isInitialized) return
         val toques = if (sessao.toquesIncorporadosPermitidos) {
-            " · toques em janelas liberados"
+            " · delegacao sem confirmar ligada"
         } else {
             ""
         }
@@ -2405,8 +3189,11 @@ class MainActivity : Activity() {
     // despachado so dentro do WebView da aba ativa, nunca na
     // interface nativa — barra, menu e ferramentas nao sao
     // alcancaveis por nenhum dos dois. Um elemento da pagina com
-    // texto parecido ainda cai na confirmacao de clique sensivel
-    // (Logic.cliqueSensivel).
+    // texto parecido cai na confirmacao de clique sensivel
+    // (Logic.cliqueSensivel) com a delegacao desligada; com ela
+    // ligada (0.3.5), o clique acontece so no elemento da
+    // pagina — a ferramenta nativa continua inalcancavel, e o
+    // clique fica no registro.
 
     private fun mostrarMenu() {
         val dialogo = Dialog(this)
@@ -2497,6 +3284,7 @@ class MainActivity : Activity() {
             })
         })
 
+        var ordemItemMenu = 0
         fun secao(nome: String) {
             folha.addView(
                 textoEstilo(nome.uppercase(), 12f, corSuave, negrito = true).apply {
@@ -2528,7 +3316,30 @@ class MainActivity : Activity() {
                         info.className = Button::class.java.name
                     }
                 }
-                background = fundoRipple()
+                background = fundoToque(14)
+                reacaoAoToque(this)
+                // Mostrar aos poucos: itens entram em cascata curta
+                // (teto de atraso, sem segurar o toque de ninguem).
+                alpha = 0f
+                translationY = dp(10).toFloat()
+                // Invisivel nao e tocavel nem focavel: so libera
+                // quando a cascata dele termina.
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility =
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                val atraso = minOf(ordemItemMenu * 25L, 200L)
+                animate().alpha(1f).translationY(0f)
+                    .setStartDelay(atraso)
+                    .setDuration(180)
+                    .withEndAction {
+                        isClickable = true
+                        isFocusable = true
+                        importantForAccessibility =
+                            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                    }
+                    .start()
+                ordemItemMenu++
                 minimumHeight = dp(64)
                 setPadding(dp(8), dp(10), dp(4), dp(10))
                 layoutParams = LinearLayout.LayoutParams(
@@ -2649,12 +3460,51 @@ class MainActivity : Activity() {
         interruptorToquesMenu.setOnCheckedChangeListener { _, ligado ->
             if (!sessao.ativa(SystemClock.elapsedRealtime())) {
                 interruptorToquesMenu.isChecked = false
-                avisar("Ligue o Controle do Ginga para permitir toques")
+                avisar(
+                    "Ligue o Controle do Ginga para delegar sem confirmar"
+                )
             } else {
                 aplicarInterruptorToques(ligado)
             }
         }
         folha.addView(caixaToquesMenu)
+
+        // Checklist de diagnostico: so o que da para saber
+        // localmente (sessao, delegacao, interface 100.x do
+        // Tailscale, servico, notificacao). Nao afirma alcance
+        // do outro lado nem estado da tailnet alem da interface.
+        val enderecosLocais = enumerarEnderecosLocais()
+        val checklist = Logic.checklistControle(
+            sessaoAberta = sessaoAberta,
+            semPrazo = sessao.semPrazo,
+            restanteMs = sessao.restanteMs(SystemClock.elapsedRealtime()),
+            interruptorLigado = sessao.toquesIncorporadosPermitidos,
+            ipTailnetPresente = enderecosLocais?.let {
+                Logic.temIpTailnetV4(it)
+            },
+            ipTailnetTexto = enderecosLocais?.let {
+                Logic.ipTailnetV4(it)
+            },
+            servicoAtivo = SessaoService.ativo,
+            estadoNotificacao = estadoNotificacao(),
+        )
+        folha.addView(textoEstilo(
+            "Diagnostico do controle", 13f, corSuave, negrito = true,
+        ).apply { setPadding(dp(8), dp(14), 0, dp(4)) })
+        for (itemCheck in checklist) {
+            val marca = when (itemCheck.ok) {
+                true -> "OK"
+                false -> "FALTA"
+                null -> "?"
+            }
+            folha.addView(textoEstilo(
+                "[$marca] ${itemCheck.rotulo}: ${itemCheck.detalhe}",
+                13f, corSuave,
+            ).apply {
+                setPadding(dp(8), dp(2), dp(4), dp(2))
+                setLineSpacing(0f, 1.25f)
+            })
+        }
         folha.addView(View(this).apply {
             setBackgroundColor(corBorda)
             layoutParams = LinearLayout.LayoutParams(
@@ -2698,10 +3548,23 @@ class MainActivity : Activity() {
      * "ja rodando" e toast em qualquer falha. So o toque do Sandro
      * chega aqui; comando remoto nao tem caminho para isto.
      */
-    private fun executarFerramenta(nome: String, acao: () -> Unit) {
-        if (!ferramentaRodando.compareAndSet(false, true)) {
+    private fun executarFerramenta(
+        nome: String, jaTravada: Boolean = false, acao: () -> Unit,
+    ) {
+        if (!jaTravada && !ferramentaRodando.compareAndSet(false, true)) {
             avisar("Ja tem uma ferramenta rodando; espera terminar")
             return
+        }
+        // Token desta ferramenta: avancar a geracao desarma o
+        // watchdog da fase de leitura (executor pode passar de
+        // 45 s legitimamente) e o finally so solta trava/banner
+        // se o token ainda for o atual.
+        val token = ferramentaGeracao.incrementAndGet()
+        fun soltarSeDono() {
+            if (ferramentaGeracao.compareAndSet(token, token + 1)) {
+                ferramentaRodando.set(false)
+                esconderBannerFerramenta(token + 1)
+            }
         }
         try {
             executorFerramentas.execute {
@@ -2711,11 +3574,11 @@ class MainActivity : Activity() {
                     avisar("Falha em $nome")
                     registrar("Ferramenta manual falhou: $nome")
                 } finally {
-                    ferramentaRodando.set(false)
+                    soltarSeDono()
                 }
             }
         } catch (e: RejectedExecutionException) {
-            ferramentaRodando.set(false)
+            soltarSeDono()
             avisar("Ja tem uma ferramenta rodando; espera terminar")
         }
     }
@@ -2742,10 +3605,16 @@ class MainActivity : Activity() {
      * no meio. HTML tem teto de 2 MB, sinalizado se truncar.
      */
     private fun comHtmlDaPagina(acao: (Instantaneo) -> Unit) {
-        if (ferramentaRodando.get()) {
+        // Trava desde a leitura: duas ferramentas nao se atropelam
+        // no evaluate nem escondem o banner uma da outra.
+        if (!ferramentaRodando.compareAndSet(false, true)) {
             avisar("Ja tem uma ferramenta rodando; espera terminar")
             return
         }
+        val geracaoFerramenta = ferramentaGeracao.incrementAndGet()
+        vigiarFerramenta(geracaoFerramenta)
+        // Na hora do toque: dizer o que esta fazendo.
+        mostrarEtapaFerramenta("Lendo a pagina")
         val script = """
             (function(){
               var html = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
@@ -2757,10 +3626,16 @@ class MainActivity : Activity() {
               });
             })()
         """.trimIndent()
-        webView.evaluateJavascript(script) { valor ->
+        try {
+            webView.evaluateJavascript(script) { valor ->
+            if (geracaoFerramenta != ferramentaGeracao.get()) {
+                return@evaluateJavascript // callback tardio do watchdog
+            }
             // Teto antes de desembrulhar (HTML legitimo ja vem
             // cortado em 2 MB no JS; o dobro e folga para escape).
             if (Logic.respostaJsGrandeDemais(valor?.length, 4_500_000)) {
+                ferramentaRodando.set(false)
+                esconderBannerFerramenta()
                 avisar("Nao consegui ler o HTML desta pagina")
                 return@evaluateJavascript
             }
@@ -2776,29 +3651,42 @@ class MainActivity : Activity() {
                 null
             }
             if (foto == null || foto.html.isBlank()) {
+                ferramentaRodando.set(false)
+                esconderBannerFerramenta()
                 avisar("Nao consegui ler o HTML desta pagina")
             } else {
                 if (foto.truncado) {
                     avisar("Pagina grande: HTML truncado em 2 MB")
                 }
-                executarFerramenta("ferramenta da pagina") { acao(foto) }
+                executarFerramenta("ferramenta da pagina", jaTravada = true) {
+                    acao(foto)
+                }
             }
+            }
+        } catch (e: Exception) {
+            ferramentaGeracao.incrementAndGet()
+            ferramentaRodando.set(false)
+            esconderBannerFerramenta()
+            avisar("Nao consegui ler o HTML desta pagina")
         }
     }
 
     private fun salvarPdfLimpo(foto: Instantaneo) {
+        mostrarEtapaFerramenta("Separando o conteudo de leitura")
         val blocos = Extracao.blocosDeLeitura(foto.html)
         if (blocos.isEmpty()) {
             avisar("Modo leitura nao achou conteudo nesta pagina")
             return
         }
         val nome = Extracao.nomeArquivo(foto.titulo, "pdf")
+        mostrarEtapaFerramenta("Gerando PDF (${blocos.size} blocos)")
         val documento = try {
             gerarPdfLeitura(blocos, Logic.urlParaFonte(foto.url))
         } catch (e: Exception) {
             avisar("Falha ao gerar o PDF limpo")
             return
         }
+        mostrarEtapaFerramenta("Salvando em Downloads")
         try {
             val destino = salvarEmDownloads(nome, "application/pdf") { saida ->
                 documento.writeTo(saida)
@@ -2814,6 +3702,7 @@ class MainActivity : Activity() {
     }
 
     private fun salvarTexto(foto: Instantaneo) {
+        mostrarEtapaFerramenta("Separando o conteudo de leitura")
         val blocos = Extracao.blocosDeLeitura(foto.html)
         if (blocos.isEmpty()) {
             avisar("Nao achei texto de leitura nesta pagina")
@@ -2821,11 +3710,13 @@ class MainActivity : Activity() {
         }
         val nome = Extracao.nomeArquivo(foto.titulo, "md")
         val texto = Extracao.blocosParaMarkdown(blocos, foto.url)
+        mostrarEtapaFerramenta("Salvando em Downloads")
         salvarTextoEmDownloads(nome, "text/markdown", texto)
         registrar("Sandro salvou o texto da pagina")
     }
 
     private fun salvarHtml(foto: Instantaneo) {
+        mostrarEtapaFerramenta("Salvando em Downloads")
         val nome = Extracao.nomeArquivo(foto.titulo, "html")
         salvarTextoEmDownloads(nome, "text/html", foto.html)
         registrar("Sandro salvou o HTML da pagina")
@@ -2859,6 +3750,7 @@ class MainActivity : Activity() {
     }
 
     private fun copiarLinks(foto: Instantaneo) {
+        mostrarEtapaFerramenta("Juntando os links da pagina")
         val links = Extracao.linksDaPagina(foto.html, foto.url)
         if (links.isEmpty()) {
             avisar("Nenhum link http/https nesta pagina")
@@ -2883,6 +3775,7 @@ class MainActivity : Activity() {
     // nada disto, e o clique remoto nao alcanca a interface nativa.
 
     private fun extrairTabelasCsv(foto: Instantaneo) {
+        mostrarEtapaFerramenta("Procurando tabelas na pagina")
         val tabelas = Extracao.tabelasDaPagina(foto.html)
         if (tabelas.isEmpty()) {
             avisar("Nenhuma tabela nesta pagina")
@@ -2892,6 +3785,10 @@ class MainActivity : Activity() {
         var salvas = 0
         var falhas = 0
         tabelas.forEachIndexed { i, tabela ->
+            // Contagem real, nao percentual inventado.
+            mostrarEtapaFerramenta(
+                "Gerando CSV da tabela ${i + 1} de ${tabelas.size}",
+            )
             // Uma tabela vira "-tabela.csv"; varias, "-tabela-1.csv"...
             val nome = if (tabelas.size == 1) {
                 "$base-tabela.csv"
@@ -2920,13 +3817,16 @@ class MainActivity : Activity() {
     }
 
     private fun extrairDadosJson(foto: Instantaneo) {
+        mostrarEtapaFerramenta("Montando os dados da pagina")
         val nome = Extracao.nomeArquivo(foto.titulo, "json")
         val json = Extracao.dadosDaPaginaJson(foto.html, foto.url)
+        mostrarEtapaFerramenta("Salvando em Downloads")
         salvarTextoEmDownloads(nome, "application/json", json)
         registrar("Sandro extraiu os dados da pagina em JSON")
     }
 
     private fun listarImagens(foto: Instantaneo) {
+        mostrarEtapaFerramenta("Listando as imagens da pagina")
         val imagens = Extracao.imagensDaPagina(foto.html, foto.url)
         if (imagens.isEmpty()) {
             avisar("Nenhuma imagem nesta pagina")
@@ -2946,7 +3846,28 @@ class MainActivity : Activity() {
         registrar("Sandro listou ${imagens.size} imagens da pagina")
     }
 
+    private fun seletorPareceSensivel(seletor: String): Boolean {
+        val baixo = seletor.lowercase()
+        if (baixo.replace("author", "").contains("auth")) return true
+        if (Regex("(?<![a-z])pin(?![a-z])").containsMatchIn(baixo)) return true
+        return listOf(
+            "token", "senha", "password", "secret", "csrf", "otp",
+            "private", "chave", "pwd",
+            "api_key", "apikey", "session", "cookie",
+        ).any { baixo.contains(it) }
+    }
+
     private fun pedirSeletorCss() {
+        // Efeito do padrao: ultimo seletor e ultimo formato vem
+        // pre-marcados; ele troca se quiser.
+        val prefs = getSharedPreferences("ginga", MODE_PRIVATE)
+        var ultimoSeletor = prefs.getString("ultimo_seletor_css", "") ?: ""
+        // Padrao antigo com cara de segredo nao reaparece: apaga.
+        if (seletorPareceSensivel(ultimoSeletor)) {
+            prefs.edit().remove("ultimo_seletor_css").apply()
+            ultimoSeletor = ""
+        }
+        val ultimoJson = prefs.getBoolean("ultimo_seletor_json", false)
         val entrada = EditText(this).apply {
             hint = "Ex.: .preco, article p, table td"
             contentDescription = "Seletor CSS"
@@ -2957,14 +3878,33 @@ class MainActivity : Activity() {
             background = fundoArredondado(corFundo, 14, corBorda)
             setPadding(dp(16), dp(14), dp(16), dp(14))
             minHeight = dp(48)
+            setText(ultimoSeletor)
+            setSelection(text.length)
         }
+        val avisoSeletor = textoEstilo("", 13f, corSuave).apply {
+            setPadding(dp(4), dp(10), 0, 0)
+        }
+        fun validarSeletorNaHora() {
+            val estado = Logic.validarSeletorCss(entrada.text.toString())
+            avisoSeletor.text = estado.mensagem
+            avisoSeletor.setTextColor(
+                if (estado.valido) corDestaque else 0xFFC0392B.toInt(),
+            )
+            entrada.background = fundoArredondado(
+                corFundo, 14,
+                if (estado.valido) corBorda else 0xFFC0392B.toInt(),
+            )
+        }
+        aoDigitar(entrada) { validarSeletorNaHora() }
         val caixa = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(textoEstilo("Seletor CSS", 13f, corSuave, negrito = true).apply {
                 setPadding(dp(4), 0, 0, dp(6))
             })
             addView(entrada)
+            addView(avisoSeletor)
         }
+        validarSeletorNaHora()
         dialogoPadrao(
             titulo = "Extrair por seletor CSS",
             mensagem = "Seletor CSS dos elementos da pagina aberta. " +
@@ -2973,13 +3913,17 @@ class MainActivity : Activity() {
             conteudo = caixa,
             botoes = listOf(
                 Triple("Cancelar", false) { },
-                Triple("Salvar JSON", false) {
+                Triple("Salvar JSON", ultimoJson) {
                     executarSeletorCss(entrada.text.toString().trim(), json = true)
                 },
-                Triple("Salvar texto", true) {
+                Triple("Salvar texto", !ultimoJson) {
                     executarSeletorCss(entrada.text.toString().trim(), json = false)
                 },
             ),
+            podeConfirmar = { rotulo ->
+                rotulo == "Cancelar" ||
+                    Logic.validarSeletorCss(entrada.text.toString()).valido
+            },
         ).also { mostrarDialogo(it) }
     }
 
@@ -2995,10 +3939,13 @@ class MainActivity : Activity() {
             avisar("Seletor vazio ou longo demais (maximo 500 caracteres)")
             return
         }
-        if (ferramentaRodando.get()) {
+        if (!ferramentaRodando.compareAndSet(false, true)) {
             avisar("Ja tem uma ferramenta rodando; espera terminar")
             return
         }
+        val geracaoFerramenta = ferramentaGeracao.incrementAndGet()
+        vigiarFerramenta(geracaoFerramenta)
+        mostrarEtapaFerramenta("Procurando elementos na pagina")
         // Foto de titulo/URL no inicio, na UI thread.
         val tituloFoto = tituloAtual
         val urlFoto = urlAtual
@@ -3035,20 +3982,30 @@ class MainActivity : Activity() {
               return JSON.stringify({total: lista.length, resultados: resultados});
             })()
         """.trimIndent()
-        webView.evaluateJavascript(script) { valor ->
+        try {
+            webView.evaluateJavascript(script) { valor ->
+            if (geracaoFerramenta != ferramentaGeracao.get()) {
+                return@evaluateJavascript // callback tardio do watchdog
+            }
             // Teto antes de desembrulhar (200 resultados de ate
             // 2 mil caracteres + href/src ficam muito abaixo).
             if (Logic.respostaJsGrandeDemais(valor?.length, 2_000_000)) {
+                ferramentaRodando.set(false)
+                esconderBannerFerramenta()
                 avisar("Nao consegui ler o resultado do seletor")
                 return@evaluateJavascript
             }
             val resposta = try {
                 JSONObject(desembrulharJs(valor))
             } catch (e: Exception) {
+                ferramentaRodando.set(false)
+                esconderBannerFerramenta()
                 avisar("Nao consegui ler o resultado do seletor")
                 return@evaluateJavascript
             }
             if (resposta.optString("erro").isNotBlank()) {
+                ferramentaRodando.set(false)
+                esconderBannerFerramenta()
                 avisar("Seletor CSS invalido. Confira a sintaxe e tente de novo.")
                 return@evaluateJavascript
             }
@@ -3071,12 +4028,27 @@ class MainActivity : Activity() {
                 }
             }
             if (resultados.isEmpty()) {
+                ferramentaRodando.set(false)
+                esconderBannerFerramenta()
                 avisar("Nenhum elemento visivel casa com esse seletor")
                 return@evaluateJavascript
             }
-            executarFerramenta("seletor CSS") {
+            // Padrao so depois de funcionar, e nunca com cara de
+            // segredo (token/senha/chave no seletor).
+            if (!seletorPareceSensivel(seletor) && seletor.length <= 120) {
+                getSharedPreferences("ginga", MODE_PRIVATE).edit()
+                    .putString("ultimo_seletor_css", seletor)
+                    .putBoolean("ultimo_seletor_json", json)
+                    .apply()
+            }
+            executarFerramenta("seletor CSS", jaTravada = true) {
+                mostrarEtapaFerramenta(
+                    "Salvando ${resultados.size} elemento(s) em Downloads",
+                )
+                // Seletor nao entra no nome do arquivo (pode conter
+                // dado sensivel); nome vem do titulo da pagina.
                 val base = Extracao.nomeArquivo(
-                    "$tituloFoto-$seletor", ""
+                    "$tituloFoto-seletor", ""
                 ).removeSuffix(".")
                 if (json) {
                     salvarTextoEmDownloads(
@@ -3100,6 +4072,12 @@ class MainActivity : Activity() {
                 }
                 registrar("Sandro extraiu por seletor CSS (${resultados.size} elementos)")
             }
+            }
+        } catch (e: Exception) {
+            ferramentaGeracao.incrementAndGet()
+            ferramentaRodando.set(false)
+            esconderBannerFerramenta()
+            avisar("Nao consegui ler o resultado do seletor")
         }
     }
 
@@ -3622,6 +4600,10 @@ class MainActivity : Activity() {
                     }
                     antesDePerguntar?.invoke()
                     val mostrar = Runnable {
+                        // Confirmacao nunca sobre esqueleto: revela
+                        // no instante do dialogo (inclusive com
+                        // atraso, esqueleto pode surgir no meio).
+                        esconderEsqueleto()
                         try {
                             if (pendente.encerrada || encerrada ||
                                 isFinishing || isDestroyed ||
@@ -3795,6 +4777,7 @@ class MainActivity : Activity() {
                 "rolar" -> rolar(pedido, geracao, deadlineMs)
                 "captura" -> captura(geracao, deadlineMs)
                 "tocar" -> tocar(pedido, geracao, deadlineMs)
+                "arrastar" -> arrastar(pedido, geracao, deadlineMs)
                 "esperar" -> esperar(pedido, geracao, deadlineMs)
                 "enviar" -> enviarFormulario(geracao, deadlineMs = deadlineMs)
                 else -> JSONObject().put("ok", false).put("erro", "comando desconhecido")
@@ -3813,6 +4796,81 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Enderecos IP das interfaces locais de pe, ou null se nao
+     * deu para enumerar (o checklist diz "nao deu para saber"
+     * em vez de afirmar Tailscale desligado). So leitura local;
+     * o status remoto devolve so o booleano de presenca do
+     * 100.x, nunca a lista de enderecos do aparelho.
+     */
+    private fun enumerarEnderecosLocais(): List<String>? = try {
+        val enderecos = mutableListOf<String>()
+        val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+        while (interfaces.hasMoreElements()) {
+            val rede = interfaces.nextElement()
+            if (!rede.isUp) continue
+            val ips = rede.inetAddresses
+            while (ips.hasMoreElements()) {
+                ips.nextElement().hostAddress?.let {
+                    enderecos.add(it.substringBefore('%'))
+                }
+            }
+        }
+        enderecos
+    } catch (e: Exception) {
+        null
+    }
+
+    // Presenca do 100.x com cache curto: status e chamado com
+    // frequencia e enumerar interfaces a cada chamada e custo
+    // a toa; 10 s de atraso no diagnostico nao muda decisao.
+    // Falha de enumeracao NAO vira false cacheado: devolve null
+    // (desconhecido) e nao atualiza o cache, para a proxima
+    // chamada tentar de novo em vez de afirmar Tailscale fora.
+    @Volatile private var ipTailnetCache: Boolean? = null
+    @Volatile private var ipTailnetCacheEmMs: Long = 0L
+
+    private fun ipTailnetPresente(): Boolean? {
+        val agora = SystemClock.elapsedRealtime()
+        val cache = ipTailnetCache
+        if (cache != null && ipTailnetCacheEmMs > 0 &&
+            agora - ipTailnetCacheEmMs < 10_000
+        ) {
+            return cache
+        }
+        val presente = enumerarEnderecosLocais()?.let {
+            Logic.temIpTailnetV4(it)
+        } ?: return null
+        ipTailnetCache = presente
+        ipTailnetCacheEmMs = agora
+        return presente
+    }
+
+    /**
+     * Estado detectavel da notificacao do servico: permissao
+     * do app (POST_NOTIFICATIONS nunca pedida em runtime; sem
+     * ela, no Android 13+ o aviso fica so em "Apps ativos") E
+     * importancia do canal (canal bloqueado nas configuracoes
+     * esconde o aviso mesmo com permissao). Canal ainda nao
+     * criado = nao bloqueado (nasce com importancia baixa ao
+     * subir o servico). DESCONHECIDO se nao deu para ler.
+     */
+    private fun estadoNotificacao(): Logic.EstadoNotificacao = try {
+        val gerente =
+            getSystemService(android.app.NotificationManager::class.java)
+        when {
+            !gerente.areNotificationsEnabled() ->
+                Logic.EstadoNotificacao.SEM_PERMISSAO
+            gerente.getNotificationChannel(SessaoService.CANAL)
+                ?.importance ==
+                android.app.NotificationManager.IMPORTANCE_NONE ->
+                Logic.EstadoNotificacao.CANAL_BLOQUEADO
+            else -> Logic.EstadoNotificacao.VISIVEL
+        }
+    } catch (e: Exception) {
+        Logic.EstadoNotificacao.DESCONHECIDO
+    }
+
     private fun status(): JSONObject {
         val restanteMs = sessao.restanteMs(SystemClock.elapsedRealtime())
         return JSONObject()
@@ -3829,10 +4887,28 @@ class MainActivity : Activity() {
                 "toques_incorporados_sem_confirmacao",
                 sessao.toquesIncorporadosPermitidos,
             )
+            // Nome do escopo novo (0.3.5); o campo acima fica
+            // por compatibilidade, mesmo valor.
+            .put(
+                "delegacao_sem_confirmacao",
+                sessao.toquesIncorporadosPermitidos,
+            )
+            .put("servico_ativo", SessaoService.ativo)
+            .apply {
+                // Desconhecido (falha ao enumerar interfaces) e
+                // null + ip_tailnet_conhecido=false, nunca false
+                // afirmando Tailscale desligado.
+                val ipTailnet = ipTailnetPresente()
+                put(
+                    "ip_tailnet_presente",
+                    ipTailnet ?: JSONObject.NULL,
+                )
+                put("ip_tailnet_conhecido", ipTailnet != null)
+            }
     }
 
     private fun abrir(pedido: JSONObject, geracao: Long, deadlineMs: Long): JSONObject {
-        val url = Logic.normalizarEndereco(pedido.optString("url"))
+        val url = Logic.normalizarEndereco(pedido.optString("url"), postel = false)
         if (!Logic.urlPermitida(url) || !dnsPublicoComCache(url)) {
             // Tentativa bloqueada antes de carregar: invalida a
             // segurada da aba ativa, como no endereco manual.
@@ -3910,7 +4986,7 @@ class MainActivity : Activity() {
     private fun extrairComEscalada(
         pedido: JSONObject, geracao: Long, deadlineMs: Long,
     ): JSONObject {
-        val url = Logic.normalizarEndereco(pedido.optString("url"))
+        val url = Logic.normalizarEndereco(pedido.optString("url"), postel = false)
         val max = Logic.limitarMax(pedido.optInt("max", 6000))
         if (!Logic.urlPermitida(url)) {
             return JSONObject().put("ok", false).put("modo", 1)
@@ -3944,7 +5020,7 @@ class MainActivity : Activity() {
     private fun lerRapidoComEscalada(
         pedido: JSONObject, geracao: Long, deadlineMs: Long,
     ): JSONObject {
-        val url = Logic.normalizarEndereco(pedido.optString("url"))
+        val url = Logic.normalizarEndereco(pedido.optString("url"), postel = false)
         val max = Logic.limitarMax(pedido.optInt("max", 6000))
         if (!Logic.urlPermitida(url)) {
             // Tentativa bloqueada antes de carregar no modo 2:
@@ -4388,7 +5464,10 @@ class MainActivity : Activity() {
      *    candidatos de rotulo, id/name/class e o destino efetivo
      *    do form se for submit;
      * 2) se sensivel (inclui rotulo vazio e genericos), confirma
-     *    sobre o elemento real, mostrando divergencia de formAction;
+     *    sobre o elemento real, mostrando divergencia de
+     *    formAction — exceto com a delegacao da sessao ligada
+     *    (0.3.5), que libera clique sensivel dentro da pagina
+     *    sem confirmar cada um; botao submit confirma sempre;
      * 3) clica no mesmo elemento revalidando rotulo e destino.
      * Limite honesto: pagina hostil pode adulterar o que a
      * confirmacao mostra (o JS le o DOM que ela controla).
@@ -4426,7 +5505,7 @@ class MainActivity : Activity() {
                     .put(
                         "dica",
                         "se o elemento esta numa janela incorporada, " +
-                            "use captura para ver e tocar (x/y 0-1000)",
+                            "use captura para ver, tocar ou arrastar (x/y 0-1000)",
                     )
             }
             return resposta
@@ -4445,23 +5524,47 @@ class MainActivity : Activity() {
         }
         val hrefReal = alvo.optString("href").take(2_048)
         val tipoReal = alvo.optString("tipo").take(30)
-        val candidatos = mutableListOf<String>()
+        val rotulosReais = mutableListOf<String>()
         alvo.optJSONArray("rotulos")?.let { lista ->
             for (i in 0 until minOf(lista.length(), 20)) {
-                candidatos.add(lista.optString(i).take(120))
+                rotulosReais.add(lista.optString(i).take(120))
             }
         }
-        if (candidatos.isEmpty()) candidatos.add(rotuloReal)
         val acaoEfetiva = alvo.optString("form_acao_efetiva").take(2_048)
         val metodoEfetivo = alvo.optString("form_metodo_efetivo").take(10)
         val acaoForm = alvo.optString("form_acao").take(2_048)
-        val sensivel = candidatos.any { Logic.cliqueSensivel(it) } ||
-            (alvo.optString("identidade").isNotBlank() &&
-                Logic.cliqueSensivel(alvo.optString("identidade"))) ||
-            Logic.cliqueSensivel(Logic.destinoParaConfirmacao(hrefReal)) ||
-            Logic.cliqueSensivel(Logic.destinoParaConfirmacao(acaoEfetiva)) ||
-            tipoReal == "submit"
-        if (sensivel) {
+        // Retrato completo da resolucao: o JS do clique
+        // recalcula todos estes campos no instante do clique e
+        // aborta se algo mudou (mutacao button->submit,
+        // aria-label/href virando sensivel), inclusive no
+        // caminho delegado — interruptor nao libera submit
+        // mutado, ele nem clica.
+        val retrato = Logic.RetratoClique(
+            rotulos = rotulosReais,
+            href = hrefReal,
+            tipo = tipoReal,
+            identidade = alvo.optString("identidade").take(200),
+            acaoEfetiva = acaoEfetiva,
+            metodoEfetivo = metodoEfetivo,
+        )
+        // Botao submit (e input de imagem, que tambem envia) e
+        // enviar formulario disfarcado de clique: confirma
+        // sempre, mesmo com a delegacao ligada. form_acao_
+        // efetiva so vem preenchida para submit, entao ela
+        // tambem marca submit se o tipo vier estranho.
+        val ehSubmit = Logic.ehSubmitClique(tipoReal, acaoEfetiva)
+        val sensivel = Logic.cliqueSensivelRetrato(retrato)
+        // 0.3.5: com o interruptor da sessao ligado, clique
+        // sensivel dentro da pagina (Obter/Adicionar/Aceito...)
+        // nao pede confirmacao individual — a autorizacao e a
+        // sessao + interruptor. Submit continua confirmando
+        // sempre (Logic.cliquePrecisaConfirmacao).
+        val liberadoPelaDelegacao = sensivel && !ehSubmit &&
+            sessao.toquesIncorporadosPermitidos
+        if (Logic.cliquePrecisaConfirmacao(
+                sensivel, ehSubmit, sessao.toquesIncorporadosPermitidos,
+            )
+        ) {
             val destino = when {
                 acaoEfetiva.isNotBlank() -> {
                     val divergencia = if (acaoForm.isNotBlank() &&
@@ -4504,21 +5607,44 @@ class MainActivity : Activity() {
                 .put("erro", "aba trocou durante o clique; nada clicado")
                 .put("erro_tipo", "aba_trocou")
         }
+        // Delegacao desligada entre a decisao e o clique: a base
+        // da liberacao caiu, nao clica sem confirmar. (JS ja
+        // submetido ao motor nao se recolhe; a trava cobre tudo
+        // que ainda nao foi submetido, como no tocar.)
+        if (liberadoPelaDelegacao &&
+            !sessao.toquesIncorporadosPermitidos
+        ) {
+            registrar(
+                "Clique sensivel recusado: delegacao desligada " +
+                    "durante o clique"
+            )
+            return JSONObject().put("ok", false)
+                .put(
+                    "erro",
+                    "delegacao desligada durante o clique; nada clicado",
+                )
+                .put("erro_tipo", "sessao_encerrada")
+        }
         val resultado = sanearResultadoAcao(
             avaliarJs(
                 viewAlvo,
-                JS_CLICAR_CONFIRMADO(id, texto, rotuloReal, acaoEfetiva, metodoEfetivo),
+                JS_CLICAR_CONFIRMADO(id, texto, retrato),
                 geracao, deadlineMs,
                 aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
             ),
             "clicou",
         )
         registrar(
-            if (resultado.optBoolean("ok")) {
-                "Ginga clicou num elemento da pagina"
-            } else {
-                "Clique nao confirmado (" +
-                    resultado.optString("erro_tipo", "falha") + ")"
+            when {
+                resultado.optBoolean("ok") && liberadoPelaDelegacao ->
+                    "Clique sensivel executado sem confirmar " +
+                        "(delegacao da sessao) em " +
+                        (Logic.hostDaUrl(abaAlvo.url) ?: "sem site")
+                resultado.optBoolean("ok") ->
+                    "Ginga clicou num elemento da pagina"
+                else ->
+                    "Clique nao confirmado (" +
+                        resultado.optString("erro_tipo", "falha") + ")"
             }
         )
         esperarCarregar(8_000, deadlineMs)
@@ -4580,13 +5706,21 @@ class MainActivity : Activity() {
             return JSONObject().put("ok", false)
                 .put("erro", "campo mudou desde a leitura rapida; releia a pagina")
         }
-        val dicaCampo = listOf(
-            campo.optString("rotulo").take(80),
-            campo.optString("placeholder").take(80),
-            campo.optString("aria").take(80),
-            campo.optString("label").take(80),
-        ).joinToString(" ")
-        if (Logic.campoSensivel(tipo, autocomplete, nomeCampo, dicaCampo)) {
+        // Retrato completo do campo: o JS da digitacao
+        // recalcula tipo/autocomplete/nome/dicas no instante de
+        // digitar e aborta se algo mudou (campo virando
+        // sensivel entre resolver e digitar nao recebe valor
+        // sem confirmacao).
+        val retratoCampo = Logic.RetratoCampo(
+            tipo = tipo,
+            autocomplete = autocomplete,
+            nome = nomeCampo,
+            placeholder = campo.optString("placeholder").take(80),
+            aria = campo.optString("aria").take(80),
+            label = campo.optString("label").take(80),
+            rotulo = campo.optString("rotulo").take(80),
+        )
+        if (Logic.campoSensivelRetrato(retratoCampo)) {
             val confirmacao = confirmarNaTela(
                 "O Ginga quer digitar no campo sensivel \"$rotuloCampo\" " +
                     "(${tipo.ifBlank { "campo" }}) da pagina " +
@@ -4613,7 +5747,7 @@ class MainActivity : Activity() {
         }
         val resultado = sanearResultadoAcao(
             avaliarJs(
-                viewAlvo, JS_DIGITAR_CONFIRMADO(id, rotulo, tipo, valor),
+                viewAlvo, JS_DIGITAR_CONFIRMADO(id, rotulo, retratoCampo, valor),
                 geracao, deadlineMs,
                 aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
             ),
@@ -4954,11 +6088,16 @@ class MainActivity : Activity() {
         fun erroToque(erro: String, tipo: String): JSONObject = JSONObject()
             .put("ok", false).put("erro", erro).put("erro_tipo", tipo)
 
-        // Dialogo nativo aberto, Activity pausada, tela cheia ou
-        // ponto sob o teclado: recusa antes de confirmar, com
-        // erro_tipo proprio. A checagem se repete dentro do
-        // runnable de despacho (a tela pode mudar no meio).
-        fun recusaAgora(): Logic.RecusaToque? {
+        // Dialogo nativo aberto, Activity pausada, tela cheia,
+        // esqueleto cobrindo a pagina ou ponto sob o teclado:
+        // recusa com erro_tipo proprio. Na entrada, esqueleto
+        // so barra o gesto delegado (o confirmado esconde o
+        // esqueleto antes de perguntar, revelando a pagina);
+        // no despacho e antes do UP barra qualquer um — gesto
+        // nao atravessa a cobertura as cegas.
+        fun recusaAgora(
+            incluirEsqueleto: Boolean = true,
+        ): Logic.RecusaToque? {
             val py = Logic.toqueParaPixel(y, viewAlvo.height.coerceAtLeast(1))
             return Logic.recusaToque(
                 dialogoAberto = synchronized(dialogosAbertos) {
@@ -4969,9 +6108,13 @@ class MainActivity : Activity() {
                     py, topoRecipientePx, alturaJanelaPx, alturaTecladoPx,
                 ),
                 telaCheia = vistaTelaCheia != null,
+                esqueletoVisivel = incluirEsqueleto &&
+                    esqueleto?.visibility == View.VISIBLE,
             )
         }
-        recusaAgora()?.let { recusa ->
+        recusaAgora(
+            incluirEsqueleto = decisao == Logic.DecisaoToque.EXECUTAR,
+        )?.let { recusa ->
             registrarToque("recusado (${recusa.erroTipo})")
             return erroToque(recusa.erro, recusa.erroTipo)
         }
@@ -5195,6 +6338,408 @@ class MainActivity : Activity() {
             .put("tocou", true)
             .put("x", xInt)
             .put("y", yInt)
+            .put("host", host)
+            .put("confirmado_na_tela", confirmadoNaTela)
+            .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
+            .put("titulo", tituloAtual.take(300))
+    }
+
+    /** Move o marcador do gesto para o ponto (so UI thread). */
+    private fun moverMarcadorToque(marcador: View?, x: Double, y: Double) {
+        if (marcador == null) return
+        val largura = recipienteWebView.width
+        val altura = recipienteWebView.height
+        if (largura <= 0 || altura <= 0) return
+        val tamanho = dp(44)
+        val params = marcador.layoutParams as? FrameLayout.LayoutParams
+            ?: return
+        params.leftMargin = Logic.margemMarcadorToque(
+            Logic.toqueParaPixel(x, largura), tamanho,
+        )
+        params.topMargin = Logic.margemMarcadorToque(
+            Logic.toqueParaPixel(y, altura), tamanho,
+        )
+        marcador.layoutParams = params
+    }
+
+    /**
+     * Arrastar por coordenadas normalizadas (x1/y1 -> x2/y2, 0 a
+     * 1000 relativos a area visivel do WebView da aba ativa,
+     * duracao_ms de 100 a 2000, padrao 350): rola DENTRO de
+     * janela incorporada que o `rolar` (JS da pagina principal)
+     * nao alcanca — episodio Epic de 29/12/2026, botao abaixo
+     * da area visivel do modal. Mesmo regime do tocar: gesto
+     * (DOWN/MOVE interpolado/UP) despachado SOMENTE no WebView
+     * da aba capturada, nunca na interface nativa; interruptor
+     * da sessao desligado confirma na tela com a descricao,
+     * ligado executa sem confirmar cada um, com registro de
+     * coordenadas, duracao e host. Base caindo no meio (sessao,
+     * interruptor, pagina, aba, dialogo, app fora da tela)
+     * encerra com ACTION_CANCEL, nao UP. Nao conta como toque
+     * fisico (nao abre a janela de midia com som).
+     */
+    private fun arrastar(
+        pedido: JSONObject,
+        geracao: Long,
+        deadlineMs: Long,
+    ): JSONObject {
+        val x1 = pedido.optDouble("x1", pedido.optDouble("x", Double.NaN))
+        val y1 = pedido.optDouble("y1", pedido.optDouble("y", Double.NaN))
+        val x2 = pedido.optDouble("x2", Double.NaN)
+        val y2 = pedido.optDouble("y2", Double.NaN)
+        val duracaoMs = pedido.optLong(
+            "duracao_ms", Logic.ARRASTAR_DURACAO_PADRAO_MS,
+        )
+        val decisao = Logic.decidirArrastar(
+            sessaoValida = sessaoOk(geracao),
+            interruptorLigado = sessao.toquesIncorporadosPermitidos,
+            x1 = x1, y1 = y1, x2 = x2, y2 = y2,
+            duracaoMs = duracaoMs,
+        )
+        when (decisao) {
+            Logic.DecisaoArrastar.RECUSAR_COORDENADA -> {
+                registrar(
+                    "Arrastar recusado (coordenada_invalida) em " +
+                        (Logic.hostDaUrl(abaAtiva.url) ?: "sem site")
+                )
+                return JSONObject()
+                    .put("ok", false)
+                    .put(
+                        "erro",
+                        "coordenadas fora de 0 a 1000 ou deslocamento " +
+                            "menor que " +
+                            "${Logic.ARRASTAR_DISTANCIA_MINIMA.toInt()} " +
+                            "(pressao longa disfarcada; use tocar ou " +
+                            "arraste mais); nada foi arrastado",
+                    )
+                    .put("erro_tipo", "coordenada_invalida")
+            }
+            Logic.DecisaoArrastar.RECUSAR_DURACAO -> {
+                registrar(
+                    "Arrastar recusado (duracao_invalida) em " +
+                        (Logic.hostDaUrl(abaAtiva.url) ?: "sem site")
+                )
+                return JSONObject()
+                    .put("ok", false)
+                    .put(
+                        "erro",
+                        "duracao_ms fora de " +
+                            "${Logic.ARRASTAR_DURACAO_MIN_MS} a " +
+                            "${Logic.ARRASTAR_DURACAO_MAX_MS}; " +
+                            "nada foi arrastado",
+                    )
+                    .put("erro_tipo", "duracao_invalida")
+            }
+            Logic.DecisaoArrastar.RECUSAR_SESSAO -> {
+                registrar(
+                    "Arrastar recusado (sessao_encerrada) em " +
+                        (Logic.hostDaUrl(abaAtiva.url) ?: "sem site")
+                )
+                return erroSessao()
+            }
+            else -> Unit
+        }
+        val abaAlvo = abaAtiva
+        val viewAlvo = abaAlvo.view
+        val urlAlvo = abaAlvo.url
+        val host = Logic.hostDaUrl(urlAlvo) ?: "sem site"
+        val x1Int = Math.round(x1).toInt()
+        val y1Int = Math.round(y1).toInt()
+        val x2Int = Math.round(x2).toInt()
+        val y2Int = Math.round(y2).toInt()
+        fun registrarArrastar(desfecho: String) {
+            registrar(
+                "Arrastar x=$x1Int,y=$y1Int -> x=$x2Int,y=$y2Int " +
+                    "em $duracaoMs ms ($host): $desfecho"
+            )
+        }
+        fun erroArrastar(erro: String, tipo: String): JSONObject = JSONObject()
+            .put("ok", false).put("erro", erro).put("erro_tipo", tipo)
+
+        // Mesmas recusas do tocar (esqueleto inclusive: na
+        // entrada so barra o delegado, no despacho/cada passo
+        // barra qualquer um); teclado cobre inicio OU fim sob
+        // ele. Recheca dentro do despacho e a cada passo.
+        fun recusaAgora(
+            incluirEsqueleto: Boolean = true,
+        ): Logic.RecusaToque? {
+            val altura = viewAlvo.height.coerceAtLeast(1)
+            val sobTeclado = Logic.pontoSobTeclado(
+                Logic.toqueParaPixel(y1, altura),
+                topoRecipientePx, alturaJanelaPx, alturaTecladoPx,
+            ) || Logic.pontoSobTeclado(
+                Logic.toqueParaPixel(y2, altura),
+                topoRecipientePx, alturaJanelaPx, alturaTecladoPx,
+            )
+            return Logic.recusaToque(
+                dialogoAberto = synchronized(dialogosAbertos) {
+                    dialogosAbertos.any { it.isShowing }
+                },
+                activityPausada = activityPausada || encerrada,
+                pontoSobTeclado = sobTeclado,
+                telaCheia = vistaTelaCheia != null,
+                esqueletoVisivel = incluirEsqueleto &&
+                    esqueleto?.visibility == View.VISIBLE,
+            )
+        }
+        recusaAgora(
+            incluirEsqueleto =
+                decisao == Logic.DecisaoArrastar.EXECUTAR,
+        )?.let { recusa ->
+            registrarArrastar("recusado (${recusa.erroTipo})")
+            return erroArrastar(recusa.erro, recusa.erroTipo)
+        }
+        // Gesto inteiro + margem tem que caber no prazo util:
+        // comecar para o cliente ver 504 convida a repetir.
+        if (!Logic.arrastarCabeNoPrazo(
+                duracaoMs, deadlineMs, System.currentTimeMillis(),
+            )
+        ) {
+            registrarArrastar("recusado (prazo do comando esgotado)")
+            return erroArrastar(
+                "prazo do comando esgotado para o arrastar inteiro; " +
+                    "nada foi arrastado",
+                "prazo_esgotado",
+            )
+        }
+        var confirmadoNaTela = false
+        if (decisao == Logic.DecisaoArrastar.CONFIRMAR) {
+            var marcadorConfirmacao: View? = null
+            val resultado = confirmarNaTela(
+                "O Ginga quer arrastar na pagina " +
+                    "\"${abaAlvo.titulo.take(120)}\" ($host), de " +
+                    "x=$x1Int, y=$y1Int ate x=$x2Int, y=$y2Int " +
+                    "(0 a 1000) em $duracaoMs ms. O anel na tela " +
+                    "marca o inicio. E assim que ele rola dentro " +
+                    "de janela incorporada que a leitura nao " +
+                    "enxerga.\n\nArrastar?",
+                geracao, deadlineMs,
+                antesDePerguntar = {
+                    marcadorConfirmacao = mostrarMarcadorToque(x1, y1)
+                },
+                atrasoDialogoMs = 900,
+                aoTerminar = { esconderMarcadorToque(marcadorConfirmacao) },
+            )
+            if (resultado != Logic.ResultadoConfirmacao.APROVADO) {
+                registrarArrastar("nao aprovado ($resultado)")
+                return erroConfirmacao(resultado, "arrastar negado na tela")
+            }
+            confirmadoNaTela = true
+            registrarArrastar("confirmado na tela")
+        }
+        val trava = CountDownLatch(1)
+        val desfecho = AtomicReference<String>("")
+        val cancelado = AtomicBoolean(false)
+        fun autorizacaoVale(): Boolean = Logic.autorizacaoToqueAindaVale(
+            sessaoValida = sessaoOk(geracao),
+            confirmadoNaTela = confirmadoNaTela,
+            interruptorLigado = sessao.toquesIncorporadosPermitidos,
+            mesmaPagina = abaAlvo.url == urlAlvo,
+        )
+        runOnUiThread {
+            try {
+                if (cancelado.get()) {
+                    desfecho.set("cancelado")
+                    trava.countDown()
+                    return@runOnUiThread
+                }
+                val recusa = recusaAgora()
+                when {
+                    !Logic.arrastarCabeNoPrazo(
+                        duracaoMs, deadlineMs, System.currentTimeMillis(),
+                    ) -> desfecho.set("prazo")
+                    encerrada || abaAlvo.id != estadoAbas.ativaId ||
+                        abaAlvo !in abas || abaAlvo.view !== viewAlvo ->
+                        desfecho.set("aba_trocou")
+                    !autorizacaoVale() -> desfecho.set("autorizacao_caiu")
+                    recusa != null -> desfecho.set("recusa:" + recusa.erroTipo)
+                    viewAlvo.width <= 0 || viewAlvo.height <= 0 ->
+                        desfecho.set("sem_area")
+                    else -> {
+                        val marcador = mostrarMarcadorToque(x1, y1)
+                        val inicio = SystemClock.uptimeMillis()
+                        val gestoEncerrado = AtomicBoolean(false)
+                        fun despachar(acao: Int, x: Double, y: Double) {
+                            val evento = MotionEvent.obtain(
+                                inicio, SystemClock.uptimeMillis(), acao,
+                                Logic.toqueParaPixel(x, viewAlvo.width),
+                                Logic.toqueParaPixel(y, viewAlvo.height),
+                                0,
+                            )
+                            try {
+                                viewAlvo.dispatchTouchEvent(evento)
+                            } finally {
+                                evento.recycle()
+                            }
+                        }
+                        fun encerrarGesto(completar: Boolean, x: Double, y: Double) {
+                            if (!gestoEncerrado.compareAndSet(false, true)) {
+                                return
+                            }
+                            try {
+                                despachar(
+                                    if (completar) {
+                                        MotionEvent.ACTION_UP
+                                    } else {
+                                        MotionEvent.ACTION_CANCEL
+                                    },
+                                    x, y,
+                                )
+                            } catch (e: Exception) {
+                                // WebView morreu no meio.
+                            } finally {
+                                toqueRemotoEmAndamento.set(false)
+                                relogio.postDelayed(
+                                    { esconderMarcadorToque(marcador) }, 700,
+                                )
+                                desfecho.set(
+                                    if (completar) "ok" else "cancelado"
+                                )
+                                trava.countDown()
+                            }
+                        }
+                        toqueRemotoEmAndamento.set(true)
+                        try {
+                            despachar(MotionEvent.ACTION_DOWN, x1, y1)
+                        } catch (e: Exception) {
+                            toqueRemotoEmAndamento.set(false)
+                            esconderMarcadorToque(marcador)
+                            desfecho.set("falha")
+                            trava.countDown()
+                            return@runOnUiThread
+                        }
+                        val passos = Logic.passosArrastar(
+                            x1, y1, x2, y2, duracaoMs,
+                        )
+                        for ((indice, passo) in passos.withIndex()) {
+                            val ultimo = indice == passos.lastIndex
+                            relogio.postDelayed({
+                                if (gestoEncerrado.get()) {
+                                    return@postDelayed
+                                }
+                                val baseVale = !cancelado.get() &&
+                                    autorizacaoVale() &&
+                                    abaAlvo.id == estadoAbas.ativaId &&
+                                    abaAlvo in abas &&
+                                    abaAlvo.view === viewAlvo &&
+                                    recusaAgora() == null
+                                if (!baseVale) {
+                                    // Base caiu no meio: CANCEL no
+                                    // ponto atual, nao UP — a pagina
+                                    // nao completa o gesto.
+                                    encerrarGesto(false, passo.x, passo.y)
+                                    return@postDelayed
+                                }
+                                try {
+                                    despachar(
+                                        MotionEvent.ACTION_MOVE,
+                                        passo.x, passo.y,
+                                    )
+                                } catch (e: Exception) {
+                                    encerrarGesto(false, passo.x, passo.y)
+                                    return@postDelayed
+                                }
+                                moverMarcadorToque(marcador, passo.x, passo.y)
+                                if (ultimo) {
+                                    encerrarGesto(true, x2, y2)
+                                }
+                            }, passo.atrasoMs)
+                        }
+                        return@runOnUiThread
+                    }
+                }
+                trava.countDown()
+            } catch (e: Exception) {
+                desfecho.set("falha")
+                trava.countDown()
+            }
+        }
+        val respondeu = trava.await(duracaoMs + 5_000, TimeUnit.MILLISECONDS)
+        if (!respondeu) {
+            cancelado.set(true)
+            registrarArrastar(
+                "falha: despacho nao respondeu; arrastar cancelado"
+            )
+            return erroArrastar(
+                "arrastar nao despachado dentro do prazo; cancelado, " +
+                    "resultado desconhecido",
+                "falha_interna",
+            )
+        }
+        when (val resultado = desfecho.get()) {
+            "ok" -> Unit
+            "aba_trocou" -> {
+                registrarArrastar("recusado: aba trocou durante o arrastar")
+                return erroArrastar(
+                    "aba trocou durante o arrastar; nada arrastado",
+                    "aba_trocou",
+                )
+            }
+            "autorizacao_caiu" -> {
+                registrarArrastar(
+                    "recusado: sessao/interruptor/pagina mudou",
+                )
+                return erroArrastar(
+                    "sessao, interruptor ou pagina mudou durante o " +
+                        "arrastar; nada arrastado",
+                    "sessao_encerrada",
+                )
+            }
+            "sem_area" -> {
+                registrarArrastar("recusado: pagina ainda nao desenhada")
+                return erroArrastar(
+                    "pagina ainda nao desenhada; nada arrastado",
+                    "sem_area_visivel",
+                )
+            }
+            "prazo" -> {
+                registrarArrastar("recusado no despacho (prazo esgotado)")
+                return erroArrastar(
+                    "prazo do comando esgotado; nada foi arrastado",
+                    "prazo_esgotado",
+                )
+            }
+            "cancelado" -> {
+                registrarArrastar("cancelado antes de completar o gesto")
+                return erroArrastar(
+                    "arrastar cancelado antes de completar; " +
+                        "resultado desconhecido",
+                    "arrastar_cancelado",
+                )
+            }
+            else -> {
+                if (resultado.startsWith("recusa:")) {
+                    val tipo = resultado.removePrefix("recusa:")
+                    registrarArrastar("recusado no despacho ($tipo)")
+                    val recusa = Logic.RecusaToque.values()
+                        .firstOrNull { it.erroTipo == tipo }
+                    return erroArrastar(
+                        recusa?.erro ?: "arrastar recusado; nada arrastado",
+                        tipo,
+                    )
+                }
+                registrarArrastar("falha no despacho; resultado desconhecido")
+                return erroArrastar(
+                    "arrastar falhou; resultado desconhecido",
+                    "falha_interna",
+                )
+            }
+        }
+        registrarArrastar(
+            if (confirmadoNaTela) {
+                "executado (confirmado na tela)"
+            } else {
+                "executado (interruptor da sessao)"
+            }
+        )
+        esperarCarregar(3_000, deadlineMs)
+        return JSONObject().put("ok", true)
+            .put("arrastou", true)
+            .put("x1", x1Int)
+            .put("y1", y1Int)
+            .put("x2", x2Int)
+            .put("y2", y2Int)
+            .put("duracao_ms", duracaoMs)
             .put("host", host)
             .put("confirmado_na_tela", confirmadoNaTela)
             .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
@@ -5620,7 +7165,8 @@ class MainActivity : Activity() {
                 }
                 return {
                   acao: acao.slice(0,2048),
-                  metodo: (metodoAttr||form.method||'get').toLowerCase()
+                  metodo: (metodoAttr||form.method||'get')
+                    .toLowerCase().slice(0,10)
                 };
               }
               function botaoSubmit(form){
@@ -5634,6 +7180,62 @@ class MainActivity : Activity() {
               function hrefOk(el){
                 var h=el.href||'';
                 return /^https?:\/\//i.test(h) ? h.slice(0,2048) : '';
+              }
+              function identidade(el){
+                return (((el.id||'')+' '+(el.name||'')+' '+
+                  (typeof el.className==='string'?el.className:''))
+                  .replace(/\s+/g,' ').trim()).slice(0,200);
+              }
+              function ehSubmitEl(el){
+                var t=(el.type||'').toLowerCase();
+                return !!el.form && (t==='submit' || t==='image' ||
+                  (el.tagName==='BUTTON' && !(el.type||'')));
+              }
+              // Retrato completo do clique: mesmos campos que a
+              // resolucao devolve e que a classificacao usa. O
+              // clique confirmado recalcula e compara exato —
+              // mutacao entre resolver e clicar aborta.
+              function retratoClique(el){
+                var acao='', metodo='';
+                if(ehSubmitEl(el)){
+                  var efetivo=destinoEfetivo(el, el.form);
+                  acao=efetivo.acao; metodo=efetivo.metodo;
+                }
+                return {rotulos:rotulos(el), href:hrefOk(el),
+                  tipo:(el.type||'').toLowerCase().slice(0,30),
+                  identidade:identidade(el),
+                  acao:acao, metodo:metodo};
+              }
+              function rotuloLabelCampo(el){
+                var rotuloLabel='';
+                if(el.id){
+                  var lab=document.querySelector(
+                    'label[for="'+CSS.escape(el.id)+'"]');
+                  if(lab) rotuloLabel=(lab.innerText||'')
+                    .replace(/\s+/g,' ').trim();
+                }
+                if(!rotuloLabel && el.closest){
+                  var lab2=el.closest('label');
+                  if(lab2) rotuloLabel=(lab2.innerText||'')
+                    .replace(/\s+/g,' ').trim();
+                }
+                return rotuloLabel;
+              }
+              // Retrato completo do campo: tipo, autocomplete,
+              // nome e todas as dicas da classificacao sensivel.
+              function retratoCampo(el){
+                var lab=rotuloLabelCampo(el);
+                return {
+                  tipo:(el.type||el.tagName).toLowerCase(),
+                  autocomplete:(el.getAttribute('autocomplete')||'')
+                    .slice(0,60),
+                  nome:((el.name||'')+' '+(el.id||'')).trim().slice(0,80),
+                  placeholder:(el.placeholder||'').slice(0,80),
+                  aria:(el.getAttribute('aria-label')||'').slice(0,80),
+                  label:lab.slice(0,80),
+                  rotulo:((el.getAttribute('aria-label')||
+                    el.placeholder||lab||'')
+                    .replace(/\s+/g,' ').trim()).slice(0,80)};
               }
               function resolverClique(id, texto){
                 if(id){
@@ -5726,18 +7328,15 @@ class MainActivity : Activity() {
               var r=resolverClique(${JSONObject.quote(id)}, ${JSONObject.quote(texto)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
               var el=r.el;
-              var saida={ok:true, rotulo:rotulo(el), rotulos:rotulos(el),
-                href:hrefOk(el), tipo:(el.type||'').toLowerCase(),
-                tag:el.tagName.toLowerCase(),
-                identidade:(((el.id||'')+' '+(el.name||'')+' '+
-                  (typeof el.className==='string'?el.className:''))
-                  .replace(/\s+/g,' ').trim()).slice(0,200)};
+              var retrato=retratoClique(el);
+              var saida={ok:true, rotulo:rotulo(el),
+                rotulos:retrato.rotulos, href:retrato.href,
+                tipo:retrato.tipo, tag:el.tagName.toLowerCase(),
+                identidade:retrato.identidade};
               // Submit: destino efetivo do botao, nao so o do form.
-              if(el.form && ((el.type||'').toLowerCase()==='submit' ||
-                 (el.tagName==='BUTTON' && !(el.type||'')))){
-                var efetivo=destinoEfetivo(el, el.form);
-                saida.form_acao_efetiva=efetivo.acao;
-                saida.form_metodo_efetivo=efetivo.metodo;
+              if(ehSubmitEl(el)){
+                saida.form_acao_efetiva=retrato.acao;
+                saida.form_metodo_efetivo=retrato.metodo;
                 saida.form_acao=(el.form.action||location.href).slice(0,2048);
                 saida.form_metodo=(el.form.method||'get').toLowerCase();
               }
@@ -5745,28 +7344,39 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
 
+        /**
+         * Clique com retrato revalidado no mesmo instante:
+         * recalcula ehSubmit/tipo/href/rotulos/identidade e o
+         * destino efetivo e aborta se qualquer campo mudou
+         * desde a resolucao — mutacao entre resolver e clicar
+         * (button virando submit+formaction, aria-label/href
+         * virando sensivel) nao executa, nem com a delegacao
+         * ligada; a proxima tentativa classifica o elemento
+         * novo (submit confirma sempre).
+         */
         fun JS_CLICAR_CONFIRMADO(
             id: String,
             texto: String,
-            rotuloEsperado: String,
-            acaoEsperada: String = "",
-            metodoEsperado: String = "",
+            esperado: Logic.RetratoClique,
         ): String = """
             (function(){
               $JS_COMUM
               var r=resolverClique(${JSONObject.quote(id)}, ${JSONObject.quote(texto)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
-              if(norm(rotulo(r.el))!==norm(${JSONObject.quote(rotuloEsperado)})){
-                return JSON.stringify({ok:false,erro:'elemento mudou desde a confirmacao; releia a pagina'});
+              var atual=retratoClique(r.el);
+              var rotulosEsperados=${org.json.JSONArray(esperado.rotulos)};
+              function conjunto(lista){
+                return JSON.stringify(lista.slice().sort());
               }
-              // Submit revalidado: destino efetivo nao pode ter
-              // mudado entre a confirmacao e o clique.
-              if(${JSONObject.quote(acaoEsperada)} && r.el.form){
-                var efetivo=destinoEfetivo(r.el, r.el.form);
-                if(efetivo.acao!==${JSONObject.quote(acaoEsperada)} ||
-                   efetivo.metodo!==${JSONObject.quote(metodoEsperado)}){
-                  return JSON.stringify({ok:false,erro:'destino do envio mudou desde a confirmacao'});
-                }
+              if(atual.acao!==${JSONObject.quote(esperado.acaoEfetiva)} ||
+                 atual.metodo!==${JSONObject.quote(esperado.metodoEfetivo)}){
+                return JSON.stringify({ok:false,erro:'destino do envio mudou desde a resolucao; releia a pagina'});
+              }
+              if(conjunto(atual.rotulos)!==conjunto(rotulosEsperados) ||
+                 atual.href!==${JSONObject.quote(esperado.href)} ||
+                 atual.tipo!==${JSONObject.quote(esperado.tipo)} ||
+                 atual.identidade!==${JSONObject.quote(esperado.identidade)}){
+                return JSON.stringify({ok:false,erro:'elemento mudou desde a resolucao; releia a pagina'});
               }
               r.el.scrollIntoView({block:'center'});
               r.el.click();
@@ -5779,33 +7389,23 @@ class MainActivity : Activity() {
               $JS_COMUM
               var r=resolverCampo(${JSONObject.quote(id)}, ${JSONObject.quote(texto)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
-              var el=r.el;
-              var rotuloLabel='';
-              if(el.id){
-                var lab=document.querySelector(
-                  'label[for="'+CSS.escape(el.id)+'"]');
-                if(lab) rotuloLabel=(lab.innerText||'').replace(/\s+/g,' ').trim();
-              }
-              if(!rotuloLabel && el.closest){
-                var lab2=el.closest('label');
-                if(lab2) rotuloLabel=(lab2.innerText||'').replace(/\s+/g,' ').trim();
-              }
-              return JSON.stringify({ok:true,
-                tipo:(el.type||el.tagName).toLowerCase(),
-                autocomplete:(el.getAttribute('autocomplete')||'').slice(0,60),
-                nome:((el.name||'')+' '+(el.id||'')).trim().slice(0,80),
-                placeholder:(el.placeholder||'').slice(0,80),
-                aria:(el.getAttribute('aria-label')||'').slice(0,80),
-                label:rotuloLabel.slice(0,80),
-                rotulo:((el.getAttribute('aria-label')||el.placeholder||
-                  rotuloLabel||'').replace(/\s+/g,' ').trim()).slice(0,80)});
+              var retrato=retratoCampo(r.el);
+              retrato.ok=true;
+              return JSON.stringify(retrato);
             })()
         """.trimIndent()
 
+        /**
+         * Digitacao com retrato revalidado no mesmo instante:
+         * tipo, autocomplete, nome e todas as dicas
+         * (placeholder/aria/label/rotulo) exatos como na
+         * resolucao; campo que virou sensivel no meio aborta
+         * sem receber o valor.
+         */
         fun JS_DIGITAR_CONFIRMADO(
             id: String,
             texto: String,
-            tipoEsperado: String,
+            esperado: Logic.RetratoCampo,
             valor: String,
         ): String = """
             (function(){
@@ -5813,7 +7413,14 @@ class MainActivity : Activity() {
               var r=resolverCampo(${JSONObject.quote(id)}, ${JSONObject.quote(texto)});
               if(r.erro) return JSON.stringify({ok:false,erro:r.erro});
               var alvo=r.el;
-              if((alvo.type||alvo.tagName).toLowerCase()!==${JSONObject.quote(tipoEsperado)}){
+              var atual=retratoCampo(alvo);
+              if(atual.tipo!==${JSONObject.quote(esperado.tipo)} ||
+                 atual.autocomplete!==${JSONObject.quote(esperado.autocomplete)} ||
+                 atual.nome!==${JSONObject.quote(esperado.nome)} ||
+                 atual.placeholder!==${JSONObject.quote(esperado.placeholder)} ||
+                 atual.aria!==${JSONObject.quote(esperado.aria)} ||
+                 atual.label!==${JSONObject.quote(esperado.label)} ||
+                 atual.rotulo!==${JSONObject.quote(esperado.rotulo)}){
                 return JSON.stringify({ok:false,erro:'campo mudou desde a resolucao; releia a pagina'});
               }
               alvo.focus();
