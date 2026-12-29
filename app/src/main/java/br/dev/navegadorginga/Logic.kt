@@ -274,9 +274,35 @@ object Logic {
         @Volatile var geracao: Long = 0L
             private set
 
+        /**
+         * Interruptor "Permitir toques em janelas incorporadas sem
+         * confirmar cada um", escolhido pelo Sandro na tela.
+         * Desligado por padrao, vale so nesta sessao: fechar ou
+         * vencer desliga, e sessao nova comeca desligada (nunca
+         * persiste entre sessoes nem em disco). Ligar nao libera
+         * enviar formulario, download, digitacao sensivel nem
+         * ferramenta manual: essas confirmacoes continuam.
+         */
+        @Volatile var toquesIncorporadosPermitidos: Boolean = false
+            private set
+
+        /** So o toque fisico dele na tela chama isto, com a sessao viva. */
+        @Synchronized
+        fun definirToquesIncorporados(ligado: Boolean, agoraMs: Long): Boolean {
+            if (!ativaInterna(agoraMs)) {
+                toquesIncorporadosPermitidos = false
+                return false
+            }
+            toquesIncorporadosPermitidos = ligado
+            return true
+        }
+
         @Synchronized
         fun abrir(agoraMs: Long) {
-            if (!ativaInterna(agoraMs)) geracao++
+            if (!ativaInterna(agoraMs)) {
+                geracao++
+                toquesIncorporadosPermitidos = false
+            }
             semPrazo = false
             expiraEmMs = agoraMs + duracaoMs
         }
@@ -284,10 +310,14 @@ object Logic {
         /** Abre (ou muda) a sessao para a duracao escolhida, a partir de agora. */
         @Synchronized
         fun definirDuracao(minutos: Int, agoraMs: Long) {
-            // Sessao nova (estava fechada/vencida) = geracao nova.
-            // Trocar o tempo com a sessao aberta mantem a geracao:
+            // Sessao nova (estava fechada/vencida) = geracao nova e
+            // interruptor de toques desligado de novo. Trocar o
+            // tempo com a sessao aberta mantem geracao e interruptor:
             // comando em andamento nao morre por ajuste de prazo.
-            if (!ativaInterna(agoraMs)) geracao++
+            if (!ativaInterna(agoraMs)) {
+                geracao++
+                toquesIncorporadosPermitidos = false
+            }
             duracaoMin = minutos
             if (minutos == SESSAO_SEM_PRAZO) {
                 semPrazo = true
@@ -318,6 +348,7 @@ object Logic {
         fun fechar() {
             expiraEmMs = 0L
             semPrazo = false
+            toquesIncorporadosPermitidos = false
             geracao++
         }
 
@@ -616,6 +647,59 @@ object Logic {
         }
     }
 
+    /**
+     * Vagas de conexao por geracao de sessao. Conexao da sessao
+     * anterior que ainda esta terminando (entregando o JSON dela,
+     * como deve) nao bloqueia a sessao nova com "fila cheia": o
+     * teto vale por geracao, com um teto duro global (o dobro) so
+     * para o numero de threads nao crescer sem limite se ele
+     * fechar e reabrir varias vezes com conexoes presas no
+     * watchdog.
+     */
+    class LimitadorConexoes(
+        private val tetoPorGeracao: Int = 4,
+        private val tetoPorIp: Int = 2,
+        private val tetoGlobal: Int = 8,
+    ) {
+        private class Balde {
+            var total: Int = 0
+            val porIp = mutableMapOf<String, Int>()
+        }
+
+        private val baldes = mutableMapOf<Long, Balde>()
+        private var totalGlobal: Int = 0
+        private val trava = Any()
+
+        fun adquirir(ip: String, geracao: Long): Boolean = synchronized(trava) {
+            val balde = baldes.getOrPut(geracao) { Balde() }
+            val doIp = balde.porIp[ip] ?: 0
+            if (balde.total >= tetoPorGeracao || doIp >= tetoPorIp ||
+                totalGlobal >= tetoGlobal
+            ) {
+                if (balde.total == 0) baldes.remove(geracao)
+                false
+            } else {
+                balde.total++
+                balde.porIp[ip] = doIp + 1
+                totalGlobal++
+                true
+            }
+        }
+
+        fun liberar(ip: String, geracao: Long) = synchronized(trava) {
+            val balde = baldes[geracao] ?: return@synchronized
+            if (balde.total <= 0) {
+                baldes.remove(geracao)
+                return@synchronized
+            }
+            balde.total--
+            totalGlobal = maxOf(0, totalGlobal - 1)
+            val doIp = (balde.porIp[ip] ?: 1) - 1
+            if (doIp <= 0) balde.porIp.remove(ip) else balde.porIp[ip] = doIp
+            if (balde.total == 0) baldes.remove(geracao)
+        }
+    }
+
     /** Deadline de comando ja estourou (esperou na fila alem do teto). */
     fun prazoEstourado(deadlineMs: Long, agoraMs: Long): Boolean =
         agoraMs >= deadlineMs
@@ -630,8 +714,528 @@ object Logic {
     val comandosPermitidos = setOf(
         "status", "abrir", "voltar", "avancar", "recarregar", "ler",
         "extrair", "ler_rapido", "clicar", "digitar", "rolar",
-        "captura", "esperar", "enviar",
+        "captura", "esperar", "enviar", "tocar",
     )
+
+    // ---------------------------------------------------------- toque
+
+    /**
+     * Toque por coordenadas normalizadas (0-1000 nos dois eixos,
+     * relativos a area visivel do WebView da aba ativa). Nasceu do
+     * episodio Epic (28/12/2026): o modal de checkout R$ 0,00 vive
+     * num iframe cross-origin que a leitura nao enxerga e o clique
+     * por texto nao alcanca ("elemento nao encontrado"). O toque e
+     * despachado SOMENTE no WebView (dispatchTouchEvent dele),
+     * nunca na interface nativa: barra, menu e ferramentas manuais
+     * ficam fora do alcance por construcao.
+     */
+    fun coordenadaToqueValida(x: Double, y: Double): Boolean =
+        x.isFinite() && y.isFinite() && x in 0.0..1000.0 && y in 0.0..1000.0
+
+    /**
+     * Normalizado -> pixel dentro do WebView. 1000 cai no ultimo
+     * pixel (tamanho-1), nunca fora: o toque nao vaza para a
+     * interface nativa nem nas bordas.
+     */
+    fun toqueParaPixel(normalizado: Double, tamanhoPx: Int): Float {
+        if (tamanhoPx <= 0) return 0f
+        val fracao = (normalizado / 1000.0).coerceIn(0.0, 1.0)
+        return (fracao * (tamanhoPx - 1)).toFloat()
+            .coerceIn(0f, (tamanhoPx - 1).toFloat())
+    }
+
+    enum class DecisaoToque { EXECUTAR, CONFIRMAR, RECUSAR_SESSAO, RECUSAR_COORDENADA }
+
+    /**
+     * Interruptor da sessao desligado (padrao): cada toque pede
+     * confirmacao na tela. Ligado pelo Sandro nesta sessao: executa
+     * sem confirmacao individual, com registro. Sessao invalida ou
+     * coordenada fora recusam sempre, interruptor nao salva.
+     */
+    fun decidirToque(
+        sessaoValida: Boolean,
+        interruptorLigado: Boolean,
+        x: Double,
+        y: Double,
+    ): DecisaoToque = when {
+        !coordenadaToqueValida(x, y) -> DecisaoToque.RECUSAR_COORDENADA
+        !sessaoValida -> DecisaoToque.RECUSAR_SESSAO
+        interruptorLigado -> DecisaoToque.EXECUTAR
+        else -> DecisaoToque.CONFIRMAR
+    }
+
+    /**
+     * Motivo para nao tocar agora mesmo com a decisao tomada:
+     * dialogo nativo aberto (menu, abas, tempo) cobre a pagina e o
+     * toque cairia as cegas atras dele; Activity pausada nao esta
+     * na tela do Sandro; ponto sob o teclado acertaria o teclado
+     * ou a pagina deslocada por ele; video em tela cheia nao e a
+     * pagina. Cada motivo vira erro_tipo proprio no JSON.
+     */
+    enum class RecusaToque(val erroTipo: String, val erro: String) {
+        DIALOGO_ABERTO(
+            "dialogo_aberto",
+            "dialogo do app aberto sobre a pagina; nada tocado",
+        ),
+        ACTIVITY_PAUSADA(
+            "activity_pausada",
+            "app fora da tela (Activity pausada); nada tocado",
+        ),
+        TECLADO_ABERTO(
+            "teclado_aberto",
+            "ponto sob o teclado aberto; feche o teclado e tente de novo",
+        ),
+        TELA_CHEIA(
+            "tela_cheia",
+            "video em tela cheia; saia da tela cheia para tocar na pagina",
+        ),
+    }
+
+    fun recusaToque(
+        dialogoAberto: Boolean,
+        activityPausada: Boolean,
+        pontoSobTeclado: Boolean,
+        telaCheia: Boolean,
+    ): RecusaToque? = when {
+        telaCheia -> RecusaToque.TELA_CHEIA
+        dialogoAberto -> RecusaToque.DIALOGO_ABERTO
+        activityPausada -> RecusaToque.ACTIVITY_PAUSADA
+        pontoSobTeclado -> RecusaToque.TECLADO_ABERTO
+        else -> null
+    }
+
+    /**
+     * O ponto (em pixels do WebView) cai na faixa que o teclado
+     * ocupa na janela? Com adjustResize + insets o WebView
+     * encolhe e o ponto nao alcanca o teclado; a checagem cobre
+     * aparelho/teclado que sobrepoe sem encolher. Sem teclado
+     * (altura 0) nunca recusa.
+     */
+    fun pontoSobTeclado(
+        pyPx: Float,
+        topoWebViewPx: Int,
+        alturaJanelaPx: Int,
+        alturaTecladoPx: Int,
+    ): Boolean {
+        if (alturaTecladoPx <= 0 || alturaJanelaPx <= 0) return false
+        val topoTeclado = alturaJanelaPx - alturaTecladoPx
+        return topoWebViewPx + pyPx >= topoTeclado
+    }
+
+    /**
+     * A autorizacao do toque continua valendo no instante do
+     * despacho (e de novo antes do UP)? Sessao da mesma geracao
+     * viva, pagina a mesma (URL nao trocou desde a decisao/
+     * confirmacao) e a base da autorizacao de pe: ou ele
+     * confirmou este toque na tela, ou o interruptor da sessao
+     * continua ligado. Desligou o interruptor, fechou a sessao
+     * ou a pagina navegou no meio: nao toca (e, se o DOWN ja
+     * desceu, sobe ACTION_CANCEL em vez de UP).
+     */
+    fun autorizacaoToqueAindaVale(
+        sessaoValida: Boolean,
+        confirmadoNaTela: Boolean,
+        interruptorLigado: Boolean,
+        mesmaPagina: Boolean,
+    ): Boolean =
+        sessaoValida && mesmaPagina && (confirmadoNaTela || interruptorLigado)
+
+    /**
+     * Margem do marcador do toque: centro do anel exatamente no
+     * ponto, mesmo nas bordas — margem negativa e permitida, sem
+     * empurrar o centro para dentro (anel deslocado marcaria o
+     * lugar errado justamente onde o toque e mais duvidoso).
+     */
+    fun margemMarcadorToque(px: Float, tamanhoPx: Int): Int =
+        Math.round(px - tamanhoPx / 2f)
+
+    // ---------------------------------------------- confirmacao na tela
+
+    /**
+     * Desfecho da confirmacao, sem colapsar tudo em "nao": quem
+     * chamou devolve JSON legivel distinguindo negado, fila cheia,
+     * prazo esgotado sem resposta e sessao encerrada. Resposta
+     * vazia (curl 52) nao e desfecho aceitavel.
+     */
+    enum class ResultadoConfirmacao {
+        APROVADO, NEGADO, FILA_CHEIA, PRAZO_ESGOTADO, SESSAO_ENCERRADA,
+    }
+
+    /** (erro, erro_tipo) para o JSON; null se aprovado. */
+    fun erroConfirmacao(
+        resultado: ResultadoConfirmacao,
+        acaoNegada: String,
+    ): Pair<String, String>? = when (resultado) {
+        ResultadoConfirmacao.APROVADO -> null
+        ResultadoConfirmacao.NEGADO ->
+            acaoNegada to "confirmacao_negada"
+        ResultadoConfirmacao.FILA_CHEIA ->
+            "fila de confirmacao cheia; nada foi executado" to
+                "fila_confirmacao_cheia"
+        ResultadoConfirmacao.PRAZO_ESGOTADO ->
+            ("confirmacao nao respondida dentro do prazo; " +
+                "dialogo dispensado e nada foi executado") to
+                "aguardando_confirmacao"
+        ResultadoConfirmacao.SESSAO_ENCERRADA ->
+            "sessao de controle encerrada ou trocada" to "sessao_encerrada"
+    }
+
+    const val CONFIRMACAO_MAX_MS = 60_000L
+    // Margem para a resposta JSON sair antes do watchdog fechar.
+    const val CONFIRMACAO_MARGEM_MS = 5_000L
+
+    /**
+     * Quanto a confirmacao pode esperar: no maximo 60 s e nunca
+     * alem do deadline do comando menos a margem de resposta.
+     * Zero = nao pergunta, devolve prazo esgotado na hora.
+     */
+    fun esperaConfirmacaoMs(deadlineMs: Long, agoraMs: Long): Long =
+        minOf(CONFIRMACAO_MAX_MS, deadlineMs - CONFIRMACAO_MARGEM_MS - agoraMs)
+            .coerceAtLeast(0L)
+
+    /**
+     * Espera pos-acao (ex.: pagina carregar depois do toque) sem
+     * cruzar o deadline do comando menos a margem de resposta:
+     * o cliente nao pode receber 504 de um toque que ja
+     * aconteceu — ele tentaria de novo e tocaria duas vezes.
+     * Deadline Long.MAX_VALUE = sem deadline, vale o timeout.
+     */
+    fun esperaAteDeadlineMs(
+        timeoutMs: Long,
+        deadlineMs: Long,
+        agoraMs: Long,
+        margemMs: Long = CONFIRMACAO_MARGEM_MS,
+    ): Long {
+        if (deadlineMs == Long.MAX_VALUE) return timeoutMs.coerceAtLeast(0L)
+        return minOf(timeoutMs, deadlineMs - margemMs - agoraMs)
+            .coerceAtLeast(0L)
+    }
+
+    /** Deadline util (com margem de resposta) ja estourou? */
+    fun deadlineUtilEstourado(
+        deadlineMs: Long,
+        agoraMs: Long,
+        margemMs: Long = CONFIRMACAO_MARGEM_MS,
+    ): Boolean =
+        deadlineMs != Long.MAX_VALUE && agoraMs >= deadlineMs - margemMs
+
+    // ------------------------------------- efeito postado na UI thread
+
+    /**
+     * Motivo para um efeito postado na UI thread (evaluateJavascript
+     * de clique/digitacao/envio/leitura, loadUrl de abrir/navegar/
+     * transferir, captura) NAO executar quando o runnable finalmente
+     * roda: a espera de quem postou estourou e ele ja respondeu
+     * falha (cancelado), a sessao da geracao fechou/trocou, ou o
+     * prazo util do comando passou. Sem esta rechecagem dentro do
+     * runnable, o efeito acontecia orfao depois da resposta de
+     * falha/sessao encerrada — e um retry do cliente duplicava
+     * clique sensivel, digitacao ou envio. Null = pode executar.
+     * Limite: JS ja submetido ao renderer (evaluateJavascript ja
+     * chamado) nao tem como ser recolhido; a trava cobre tudo que
+     * ainda nao foi submetido.
+     */
+    enum class RecusaEfeito {
+        CANCELADO, SESSAO_ENCERRADA, PRAZO_ESGOTADO, ABA_TROCOU,
+    }
+
+    fun recusaEfeito(
+        cancelado: Boolean,
+        sessaoValida: Boolean,
+        deadlineMs: Long,
+        agoraMs: Long,
+        abaVale: Boolean = true,
+    ): RecusaEfeito? = when {
+        cancelado -> RecusaEfeito.CANCELADO
+        !sessaoValida -> RecusaEfeito.SESSAO_ENCERRADA
+        deadlineUtilEstourado(deadlineMs, agoraMs) ->
+            RecusaEfeito.PRAZO_ESGOTADO
+        // A aba capturada na decisao nao e mais a ativa (trocou,
+        // fechou ou o WebView foi recriado): submeter o JS nela
+        // executaria clique/digitacao/envio numa pagina que o
+        // Sandro nao esta vendo, orfao da confirmacao.
+        !abaVale -> RecusaEfeito.ABA_TROCOU
+        else -> null
+    }
+
+    /**
+     * A aba capturada ainda e a mesma da decisao? Mesma aba ativa,
+     * ainda na lista de abas e com o mesmo WebView (processo de
+     * renderizacao morto recria o WebView da aba: view nova nao e
+     * a pagina que foi lida/confirmada).
+     */
+    fun abaAindaVale(
+        idCapturado: Long,
+        idAtiva: Long,
+        emAbas: Boolean,
+        mesmoView: Boolean,
+    ): Boolean = idCapturado == idAtiva && emAbas && mesmoView
+
+    // --------------------------------- navegacao segurada por DNS
+
+    /**
+     * Geracao de navegacao de um alvo (aba visivel ou WebView
+     * rapido do modo 2): toda navegacao nova incrementa e cancela
+     * a segurada anterior que ainda espera o DNS aprovar para
+     * carregar. Sem incrementar em TODA navegacao nova — link com
+     * host ja no cache positivo, loadUrl direto de comando,
+     * limpar o modo 2, fechar a sessao — a segurada antiga
+     * carregava depois, orfa, por cima da pagina nova. Quem
+     * segura captura a geracao que incrementou e recheca antes de
+     * carregar, em todos os caminhos (DNS assincrono e cache
+     * positivo postado na UI thread). Voltar/avancar/recarregar
+     * manuais (barra, sistema/preditivo, menu) incrementam
+     * sincronamente antes de goBack/goForward/reload, e tentativa
+     * bloqueada antes de carregar (endereco digitado, comando
+     * abrir, ler_rapido, link externo) invalida a segurada do
+     * alvo: intencao de ir para outro lugar nao deixa a antiga
+     * carregar depois. Limite da API do WebView, declarado:
+     * submit POST e history.back()/navegacao SPA da propria
+     * pagina nao passam por shouldOverrideUrlLoading nem sao
+     * expostos ao app, entao essas navegacoes nao incrementam a
+     * geracao e uma segurada anterior ainda pode carregar depois
+     * delas.
+     */
+    class GeracaoNavegacao {
+        private val atual = java.util.concurrent.atomic.AtomicInteger(0)
+
+        /** Navegacao nova: cancela a segurada e devolve a geracao dela. */
+        fun novaNavegacao(): Int = atual.incrementAndGet()
+
+        /** Invalida a segurada sem navegar (limpar/fechar sessao). */
+        fun invalidar() {
+            atual.incrementAndGet()
+        }
+
+        /** A geracao capturada ainda e a vigente (ninguem navegou depois)? */
+        fun aindaVale(geracao: Int): Boolean = atual.get() == geracao
+    }
+
+    /**
+     * Descarga do contador agregado de eventos da pagina: agenda
+     * SO no primeiro evento suprimido da janela (pendentes == 1).
+     * Agendar tambem no segundo (o teto antigo era > 2) deixava
+     * dois runnables por chave/janela; o segundo acordava com o
+     * mapa ja descarregado, mas era trabalho e retencao a toa.
+     */
+    fun deveAgendarDescargaEventos(pendentes: Int): Boolean =
+        pendentes == 1
+
+    // ------------------------------------------- tetos da leitura
+
+    // Teto de elementos da leitura (o JS ja para em 80; pagina
+    // hostil que adultera JSON.stringify/slice pode devolver mais,
+    // e quem saneia e o Kotlin, sinalizando o truncamento).
+    const val MAX_ELEMENTOS_PAGINA = 80
+
+    // Teto da resposta crua do JS de comando: acima disso a pagina
+    // adulterou a propria serializacao; a resposta e recusada em
+    // vez de parseada sem teto. Leitura legitima (texto ate
+    // 30 mil + 80 elementos) fica muito abaixo.
+    const val MAX_RESPOSTA_JS_CHARS = 512_000
+
+    /**
+     * Resposta crua do JS (a string ainda embrulhada que o
+     * evaluateJavascript entrega) grande demais para desembrulhar?
+     * O teto e conferido no tamanho ANTES de desembrulhar/parsear:
+     * pagina hostil que adultera a serializacao nao faz o app
+     * copiar e parsear uma string gigante so para recusar depois.
+     * Vale para avaliarJs e avaliarJsTexto (o mesmo callback).
+     */
+    fun respostaJsGrandeDemais(
+        tamanho: Int?,
+        teto: Int = MAX_RESPOSTA_JS_CHARS,
+    ): Boolean = tamanho != null && tamanho > teto
+
+    // ------------------------------ resultado de acao (lista fechada)
+
+    /**
+     * Resultado de acao (clicar/digitar/enviar/rolar) saneado em
+     * lista fechada: o JSON que o JS da pagina devolve nao volta
+     * ao cliente como veio — pagina hostil podia pendurar campo
+     * desconhecido enorme ou dado qualquer na resposta do comando.
+     * So ok, erro/erro_tipo tetados, truncado e UM detalhe
+     * conhecido da acao (clicou/campo/via, ou y da rolagem).
+     */
+    data class ResultadoAcaoSaneado(
+        val ok: Boolean,
+        val erro: String?,
+        val erroTipo: String?,
+        val truncado: Boolean,
+        val detalheChave: String?,
+        val detalhe: String?,
+        val y: Long?,
+    )
+
+    private val detalhesAcaoPermitidos = setOf("clicou", "campo", "via")
+
+    fun sanearResultadoAcao(
+        campos: Map<String, Any?>,
+        chaveDetalhe: String?,
+    ): ResultadoAcaoSaneado {
+        val erro = (campos["erro"] as? String)?.take(300)
+            ?.takeIf { it.isNotBlank() }
+        // erro_tipo so no formato conhecido (minusculas e _):
+        // texto livre da pagina nao vira tipo de erro do protocolo.
+        val erroTipo = (campos["erro_tipo"] as? String)
+            ?.takeIf { it.matches(Regex("[a-z][a-z0-9_]{0,59}")) }
+        val detalhe = if (chaveDetalhe in detalhesAcaoPermitidos) {
+            (campos[chaveDetalhe] as? String)?.take(80)
+                ?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        val yBruto = (campos["y"] as? Number)?.toDouble()
+        val y = if (chaveDetalhe == "y" && yBruto != null &&
+            yBruto.isFinite()
+        ) {
+            yBruto.toLong().coerceIn(0L, 10_000_000L)
+        } else {
+            null
+        }
+        return ResultadoAcaoSaneado(
+            ok = campos["ok"] == true,
+            erro = erro,
+            erroTipo = erroTipo,
+            truncado = campos["truncado"] == true,
+            detalheChave = if (detalhe != null) chaveDetalhe else null,
+            detalhe = detalhe,
+            y = y,
+        )
+    }
+
+    // -------------------------------------- eventos da pagina (teto)
+
+    // Teto de chaves (tipo|host) dos mapas de agregacao de eventos
+    // da pagina: host variado em massa nao faz o mapa crescer sem
+    // limite na memoria do app.
+    const val MAX_EVENTOS_PAGINA_CHAVES = 256
+
+    /**
+     * Garante espaco para [chaveNova] num mapa tetado, despejando
+     * as chaves mais antigas (ordem de insercao) ate caber. Chave
+     * que ja esta no mapa nao despeja ninguem.
+     */
+    fun <K, V> garantirEspacoMapaTetado(
+        mapa: MutableMap<K, V>,
+        chaveNova: K,
+        teto: Int = MAX_EVENTOS_PAGINA_CHAVES,
+    ) {
+        if (chaveNova in mapa) return
+        while (mapa.size >= teto && mapa.isNotEmpty()) {
+            mapa.remove(mapa.keys.first())
+        }
+    }
+
+    /** Texto da pagina com teto; segundo valor = truncou aqui. */
+    fun limitarTextoPagina(texto: String, max: Int): Pair<String, Boolean> {
+        val teto = max.coerceAtLeast(0)
+        return if (texto.length > teto) {
+            texto.take(teto) to true
+        } else {
+            texto to false
+        }
+    }
+
+    /** Elementos truncados no saneamento ou ja no JS? */
+    fun elementosPaginaTruncados(
+        totalRecebido: Int,
+        jaTruncadoNoJs: Boolean,
+    ): Boolean = jaTruncadoNoJs || totalRecebido > MAX_ELEMENTOS_PAGINA
+
+    // ------------------------------------------- janelas incorporadas
+
+    /** Contagem vinda do JS, saneada: nunca negativa nem absurda. */
+    fun limitarContagemJanelas(valor: Int): Int = valor.coerceIn(0, 10_000)
+
+    /**
+     * Dica da leitura quando ha iframe/janela incorporada visivel:
+     * o conteudo dela nao entra na leitura (sem acesso: outra
+     * origem, janela isolada por sandbox, ou ainda sem documento
+     * acessivel), entao o caminho e captura + tocar. No modo 2
+     * (leitura fora da tela) a dica nao pode mandar tocar nesta
+     * leitura: captura e tocar sao sempre da aba visivel, entao
+     * ela diz para abrir a pagina na aba visivel antes. Null
+     * quando nao ha janela visivel E a contagem foi completa:
+     * contagem truncada com zero visiveis ate o teto de varredura
+     * ainda gera dica, porque pode haver janela visivel alem do
+     * teto que a leitura nao viu.
+     */
+    fun dicaJanelasIncorporadas(
+        visiveis: Int,
+        semAcesso: Int,
+        modoRapido: Boolean = false,
+        contagemTruncada: Boolean = false,
+    ): String? {
+        val v = limitarContagemJanelas(visiveis)
+        if (v == 0) {
+            if (!contagemTruncada) return null
+            val caminhoTruncada = if (modoRapido) {
+                "Esta leitura e fora da tela: captura e tocar sao da aba " +
+                    "visivel, nao desta pagina. Abra a pagina na aba visivel " +
+                    "(abrir) e so entao use captura + tocar (x/y de 0 a 1000)."
+            } else {
+                "Use captura para ver e tocar (x/y de 0 a 1000) para tocar nela."
+            }
+            return "A contagem de janelas incorporadas parou no teto de " +
+                "varredura e nenhuma visivel foi vista ate ali; pode haver " +
+                "janela visivel alem do teto que a leitura nao enxerga. " +
+                caminhoTruncada
+        }
+        val sem = limitarContagemJanelas(semAcesso).coerceAtMost(v)
+        val detalhe = if (sem > 0) {
+            " ($sem sem acesso ao conteudo: outra origem ou janela isolada)"
+        } else {
+            ""
+        }
+        val truncada = if (contagemTruncada) {
+            " A contagem parou no teto de varredura e pode haver mais."
+        } else {
+            ""
+        }
+        val caminho = if (modoRapido) {
+            "Esta leitura e fora da tela: captura e tocar sao da aba " +
+                "visivel, nao desta pagina. Abra a pagina na aba visivel " +
+                "(abrir) e so entao use captura + tocar (x/y de 0 a 1000)."
+        } else {
+            "Use captura para ver e tocar (x/y de 0 a 1000) para tocar nela."
+        }
+        return "Ha $v janela(s) incorporada(s) visivel(is)$detalhe que a " +
+            "leitura nao enxerga por dentro.$truncada $caminho"
+    }
+
+    // ---------------------------------------------------- erro JSON
+
+    /**
+     * Corpo de erro sempre JSON, mesmo sem org.json (accept lotado,
+     * watchdog, excecao): {"ok":false,"erro":...} com escape.
+     * Nenhum caminho conhecido fecha a conexao sem corpo para o
+     * cliente legitimo.
+     */
+    fun corpoErroJson(erro: String, erroTipo: String? = null): String {
+        fun escapar(texto: String): String = buildString {
+            for (c in texto) {
+                when (c) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> if (c.code < 0x20) {
+                        append("\\u%04x".format(c.code))
+                    } else {
+                        append(c)
+                    }
+                }
+            }
+        }
+        val tipo = if (erroTipo.isNullOrBlank()) {
+            ""
+        } else {
+            ",\"erro_tipo\":\"${escapar(erroTipo)}\""
+        }
+        return "{\"ok\":false,\"erro\":\"${escapar(erro)}\"$tipo}"
+    }
 
     fun comandoPermitido(comando: String): Boolean = comando in comandosPermitidos
 

@@ -626,3 +626,569 @@ Gradle local nao sobrevive neste ambiente), unica permissao
 INTERNET, mesma chave fixa, zipalign conferido. Limite honesto:
 a ponta no botao real do S22 so o aparelho prova; a previa e
 fiel a geometria do vetor, nao e screenshot.
+
+## Rodada 0.3.3 — toque em janela incorporada, interruptor por sessao, JSON sempre (29/12/2026)
+
+Origem: teste Epic no S22 (28/12/2026, noite). O Ginga clicou em
+"Obter", o modal de checkout R$ 0,00 abriu num iframe cross-origin,
+a leitura nao listava o modal, clicar por texto voltava "elemento
+nao encontrado", e o Sandro tocou em "Adicionar a biblioteca" e
+"Continuar navegando" ele mesmo. Varias chamadas voltaram curl 52
+(Empty reply), sem JSON de confirmacao/fila. Ele perguntou por que
+precisa permitir acoes. Incremento implementado localmente, sem
+push e sem instalar no aparelho, para auditoria independente.
+
+Desenho:
+
+- Comando novo `tocar` (x/y normalizados 0-1000, relativos a area
+  visivel do WebView da aba ativa). Fora da faixa, NaN ou ausente:
+  JSON `coordenada_invalida`, nada tocado. O MotionEvent
+  (DOWN+UP) e despachado SOMENTE no WebView da aba capturada
+  (`dispatchTouchEvent` dele): barra, menu e ferramentas manuais
+  sao inalcancaveis por construcao, e 1000 mapeia para o ultimo
+  pixel, nunca fora. Aba trocada/fechada, WebView recriado ou
+  video em tela cheia abortam antes do despacho, com rechecagem
+  dentro da UI thread. Registro anota toque+coordenadas+host, sem
+  conteudo. Toque remoto nao conta como toque fisico: nao abre a
+  janela de midia com som (flag no listener de toque).
+  (Auditoria independente apontou que a rechecagem era parcial —
+  sessao/interruptor/pagina nao eram reconferidos no despacho
+  nem antes do UP, e nem todo desfecho registrava coordenadas;
+  corrigido na rodada de correcao abaixo.)
+- Interruptor por sessao "Permitir toques em janelas incorporadas
+  sem confirmar cada um": desligado por padrao, nunca persistido,
+  resetado ao fechar ou vencer (sessao nova comeca desligada,
+  inclusive se o dialogo de tempo estava aberto quando venceu).
+  Fica no dialogo de tempo (abrir/trocar) e no menu Controle, com
+  texto explicando que libera so toques dentro da pagina/janelas
+  incorporadas — nao libera enviar formulario, download, digitacao
+  sensivel nem ferramenta manual, que mantem confirmacao. Linha da
+  sessao e `status` mostram o estado. Desligado: cada toque pede
+  confirmacao com coordenadas, pagina/host e anel marcador do
+  ponto (nao clicavel, dentro do recipiente do WebView, visivel
+  900 ms antes do dialogo). Ligado: executa sem confirmar cada um,
+  com registro.
+- `ler` e `ler_rapido` sinalizam `janelas_incorporadas`
+  (total/visiveis/outra_origem/mesma_origem + dica captura+tocar
+  quando ha janela visivel), sem vazar conteudo cross-origin
+  (so contagem; `contentDocument` nulo = outra origem). Modo 1
+  (Rust, sem DOM) nao traz o campo. `clicar` com "elemento nao
+  encontrado" ganha `erro_tipo` e a mesma dica.
+- Resposta em JSON nos caminhos conhecidos do cliente legitimo
+  (a auditoria independente achou caminhos restantes de RST e de
+  fechamento pelo watchdog; ver rodada de correcao abaixo, e o
+  limite honesto: cliente que some, rede que cai ou processo
+  morto pelo Android ainda podem deixar chamada sem corpo).
+  Causas do curl 52 encontradas e corrigidas: (1) watchdog fechava o socket
+  no teto sem corpo — agora responde 504 JSON `prazo_esgotado` e
+  so entao fecha; (2) `parar()` fechava os sockets conectados no
+  meio do comando (sessao vencida/fechada) — nao fecha mais; quem
+  ja conectou termina com JSON, a geracao nova impede efeito novo
+  e o watchdog limita a espera; (3) sem vaga (fila cheia por IP
+  ou total) fechava sem corpo — agora 503 JSON `fila_cheia`;
+  (4) excecoes/Error fora do catch de Exception fechavam sem
+  corpo — catch Throwable nas rotas, no lote (por item, sem apagar
+  resultados anteriores) e nos catches externos, sempre JSON;
+  (5) confirmacao colapsava negado/fila/prazo/sessao em "nao" —
+  desfecho tipado (`confirmacao_negada`, `fila_confirmacao_cheia`,
+  `aguardando_confirmacao` no prazo sem resposta, com dialogo
+  dispensado e nada executado, `sessao_encerrada`), espera bounded
+  por 60 s e pelo deadline do comando menos margem de resposta;
+  dialogo que nao abre (Activity morrendo) nao espera o prazo
+  inteiro, e dialogo atrasado do marcador nao abre orfao depois
+  do desfecho. Lote interrompido diz o motivo; lote vazio tem
+  erro proprio. Excecao deliberada mantida: conexao fora da faixa
+  Tailscale ou do proprio aparelho fecha em silencio no accept.
+- ic_recarregar nao foi redesenhado (fora do escopo, como pedido).
+
+Provas locais da implementacao (antes da auditoria independente):
+Kotlin 78 testes (63 antigos + 15 novos em
+ToqueTest: coordenada fora/bordas, pixel sempre dentro do WebView,
+interruptor desligado confirma/ligado executa, sessao vencida
+recusa e reseta, desfechos de confirmacao, corpo de erro JSON com
+escape, dica/contagem de janelas); Rust 15/15; harness de
+integracao do ControlServer em loopback (servidor real, cliente
+Python, stub de org.json so em /tmp): 14/14 — status, excecao e
+Error viram 500 JSON sem vazar interno, sem cabecalho 403, rota
+404, JSON invalido 400, lote com item explodindo mantem
+resultados, lote vazio, lote com sessao caindo no meio, sessao
+fechada 403, fila cheia 503 imediato, parar() no meio entrega o
+JSON. Compilacao contra android.jar API 36 (aapt2 + kotlinc + d8
++ zipalign + apksigner, mesma chave fixa, unica permissao
+INTERNET, nao-depuravel). Limites honestos: toque, marcador e
+interruptor na tela so o S22 prova; watchdog de 180/300 s nao foi
+exercitado no harness (mesmo mecanismo de resposta unica dos
+caminhos provados, conferido por inspecao); um teste antigo de
+HTML hostil (atributo gigante) e flaky sob contencao de CPU desta
+maquina (prazo de regex da Extracao, arquivo nao tocado nesta
+rodada) — passou e falhou em rodadas seguidas sem mudanca de
+codigo; toque por coordenada acerta o ponto da captura, pagina
+que rola/muda entre captura e toque desloca o alvo.
+
+## Correcao pos-auditoria 0.3.3 (29/12/2026)
+
+Auditoria independente sobre o incremento acima: base solida, sem
+furo grave, mas nao aprovar push como estava. Todos os itens
+"corrigir agora" aplicados localmente, sem push e sem instalar no
+aparelho, mesma versao 0.3.3 e mesma chave. ic_recarregar nao foi
+redesenhado.
+
+### Media
+
+1. **Toque rechecado no despacho e antes do UP.** O runnable de
+   despacho e o UP reconferem sessao/geracao, base da autorizacao
+   (confirmacao deste toque ou interruptor ainda ligado) e mesma
+   aba/WebView/pagina (URL/host capturados na decisao). Base caiu
+   entre DOWN e UP: sobe `ACTION_CANCEL`, nao UP, e a pagina nao
+   completa o clique. Espera do despacho estourada marca
+   cancelamento: runnable atrasado nao desce, e DOWN ja descido
+   vira CANCEL — toque nao executa depois da resposta de falha.
+   Espera pos-toque (e pos-clique/envio) nao cruza o deadline do
+   comando menos a margem de resposta: cliente nao recebe 504 de
+   acao que aconteceu (convite a repetir). Prazo util ja estourado
+   recusa antes de tocar.
+2. **Servidor sem RST e watchdog que nao corta escrita.** Recusa
+   com pedido nao lido (fila cheia no accept, sessao fechada,
+   cabecalho grande, sem cabecalho de controle) escreve o JSON,
+   desliga o lado de escrita e drena a entrada com teto curto
+   (~600 ms/512 KB) antes de fechar: fechar com dado nao lido
+   gerava RST e o cliente perdia ate o JSON da recusa. O watchdog
+   so fecha o socket se foi ele quem venceu a corrida de resposta
+   e escreveu o 504; se a rota ja venceu e esta escrevendo, ele
+   nao fecha nada.
+3. **Toque nao acontece as cegas.** Dialogo nativo mostrando
+   (menu, abas, tempo), Activity pausada, video em tela cheia ou
+   ponto sob o teclado recusam antes de confirmar e de novo no
+   despacho, cada um com `erro_tipo` proprio (`dialogo_aberto`,
+   `activity_pausada`, `tela_cheia`, `teclado_aberto`). Teclado
+   detectado pela altura do inset do IME (API 30+) contra a
+   geometria da janela/WebView; com adjustResize o WebView
+   encolhe e o ponto nao alcanca o teclado, a checagem cobre
+   teclado que sobrepoe sem encolher. Limite: API 26-29 ou
+   teclado sem inset reportado nao e detectado.
+
+### Media/baixa e baixa
+
+4. **Download com geracao e registro honesto.** Confirmacao de
+   download captura a geracao se havia sessao aberta: fechar/
+   vencer cancela a pendente e a enfileirada (espera na fila
+   confere a geracao em fatias de 250 ms) e nada e enfileirado
+   depois; sem sessao (navegacao manual), confirma como antes.
+   Registro distingue aprovado, negado na tela, fila cheia, sem
+   resposta no prazo e sessao encerrada — nao falseia mais tudo
+   como "negado".
+5. **Marcador fiel e dono unico.** Centro do anel exatamente no
+   ponto tambem nas bordas (margem negativa, recipiente sem
+   clip, sem empurrar o centro para dentro); quem agendou
+   esconder esconde so o seu marcador, nunca o do toque seguinte.
+6. **Leitura mais fiel e que nao cai.** Loop de frames e de
+   elementos com try/catch por item (pagina hostil nao derruba o
+   `ler`); visivel considera opacidade (propria e de ancestral),
+   `pointer-events:none` e, para janela incorporada, intersecao
+   com a viewport; elemento ganha `na_tela`. Truncamentos
+   sinalizados: `contagem_truncada` (varredura de frames para em
+   200, `total` e o real), `elementos_truncado`. Rotulo honesto
+   `sem_acesso` (outra origem, sandbox ou documento inacessivel;
+   `outra_origem` vira apelido do mesmo numero). Dica do
+   `ler_rapido` nao manda tocar fora da tela: diz que captura e
+   tocar sao da aba visivel e manda abrir nela antes.
+7. **Registro do toque completo.** Todo desfecho pos-decisao
+   registra coordenadas, host e resultado: confirmado, nao
+   aprovado, recusado (dialogo/pausada/teclado/tela cheia/prazo),
+   aba trocou, autorizacao caiu, cancelado, falha e executado.
+8. **Geracao no accept e vagas por geracao.** A geracao e
+   capturada no accept, nao na thread que atende (conexao de uma
+   sessao nao entra na seguinte). Vagas sao por geracao (4, 2 por
+   IP, teto duro global de 8): conexao da sessao anterior ainda
+   entregando o JSON dela nao bloqueia a reabertura com 503
+   indevido.
+9. **Docs coerentes com o codigo.** README: clique remoto nao e
+   "so JS" (tocar existe, despachado so no WebView), abas nao
+   estao mais "fora de escopo", menu Controle inclui o
+   interruptor de toques, afirmacoes absolutas qualificadas
+   (resposta em JSON nos caminhos conhecidos, nao promessa
+   absoluta), Tailscale atualizado (ligado e provado em
+   28/12/2026, ACL da porta 8770) e estado datado de 29/12/2026.
+   Comentario das ferramentas manuais no MainActivity idem.
+   Afirmacoes fortes da secao 0.3.3 acima ajustadas com nota.
+
+### Decisoes e limites registrados (sem implementar decisao dele)
+
+- **Teto de toques por sessao**: nao ha; so confirmacao/
+  interruptor e registro de todo desfecho. Teto (ex.: voltar a
+  confirmar apos N toques com o interruptor ligado) e decisao do
+  Sandro, registrada no README.
+- **Gesto sintetico**: DOWN+UP curto despachado no WebView, sem
+  pressao real, arrastar, pinca ou toque longo, duracao fixa.
+  Pagina que distinga gesto sintetico pode nao responder como ao
+  dedo; so aparelho e site provam.
+- **Titulo controlado pela pagina**: confirmacoes mostram o
+  titulo que a pagina escolheu; o host ao lado e a parte
+  confiavel. Idem DOM que leitura/confirmacao de clique leem.
+- **Teclado**: deteccao por inset do IME em API 30+; abaixo
+  disso, ou teclado que nao reporta inset, nao detecta.
+
+### Provas desta rodada
+
+- Kotlin: 90 testes (78 anteriores + 12 novos em
+  Correcao033Test: autorizacao que cai, recusas do toque, ponto
+  sob teclado, espera sem cruzar deadline, marcador nas bordas,
+  vagas por geracao e teto global, dica honesta/modo
+  rapido/truncada), todos passando em JUnit standalone.
+- Rust: 15/15 (`cargo test --locked`), sem mudanca no nucleo.
+- Harness de integracao do ControlServer em loopback (servidor
+  real, cliente Python, stub de org.json so em /tmp): 10/10 —
+  status, sem cabecalho 403 com corpo nao lido sem RST, JSON
+  invalido, excecao sem vazar, lote mantendo resultados, fila
+  cheia 503 com pedido nao lido sem RST, sessao nova sem 503 das
+  vagas antigas, lentos da sessao antiga entregando JSON, sessao
+  fechada 403 sem RST, parar() no meio entregando JSON.
+- Compilacao contra android.jar API 36 (aapt2 + kotlinc + d8 +
+  zipalign + apksigner, mesma chave fixa, versao 0.3.3/
+  versionCode 12, nao-depuravel). Watchdog de 180/300 s e o
+  fechamento so-quem-respondeu nao foram exercitados no harness
+  (prazo longo demais para o harness; conferidos por inspecao e
+  pela logica pura da corrida de resposta unica). Toque,
+  marcador, teclado e dialogo na tela so o S22 prova; nada foi
+  instalado nem houve push nesta rodada.
+
+## Segunda correcao pos-re-auditoria 0.3.3 (29/12/2026)
+
+Re-auditoria sobre a rodada de correcao acima: o toque ja nao
+executava orfao, mas o mesmo defeito continuava fora dele.
+Todos os itens aplicados localmente, sem push e sem instalar no
+aparelho, mesma versao 0.3.3/versionCode 12 e mesma chave.
+ic_recarregar nao foi redesenhado.
+
+### Media
+
+1. **Efeito orfao apos await, fora do tocar.** `avaliarJsTexto`
+   postava `evaluateJavascript` sem cancelamento nem rechecagem:
+   clique sensivel, digitacao e envio podiam executar depois da
+   resposta de falha ou da sessao fechada, e o retry duplicava.
+   O mesmo valia para `loadUrl` postado de abrir/navegar/
+   transferencia do modo 2, e ler/extrair/ler_rapido/captura/
+   esperar/rolar nao carregavam deadline; a escalada modo 2->3
+   abria com deadline `MAX_VALUE`. Correcao: geracao+deadline
+   propagados a todos os comandos (sem default sem deadline);
+   o runnable recheca cancelamento, sessao da geracao, prazo
+   util (deadline menos margem) e mesma aba/WebView antes de
+   submeter JS ou carregar URL; espera estourada marca
+   cancelamento e o runnable atrasado nao executa. Recusa antes
+   de submeter devolve erro tipado "nada foi executado"
+   (`prazo_esgotado`/`sessao_encerrada`/`aba_trocou`). Limite
+   declarado: JS ja submetido ao renderer nao pode ser
+   recolhido; se a resposta nao voltar, o desfecho e "resultado
+   desconhecido, nao repita sem conferir". Chamada do modo 1 ja
+   em curso tambem nao e interrompida no meio, mas nao escala
+   para o modo 2 depois do prazo/sessao.
+
+### Media/baixa e baixa
+
+2. **Escrita de resposta com graca.** Rota que venceu a corrida
+   de resposta e cliente que para de ler bloqueava a vaga no
+   `write` sem teto. Agora a escrita tem graca de 10 s: nao
+   terminou, o socket e fechado a forca, a escrita acorda com
+   erro e a vaga libera. Vale tambem para a recusa 503.
+3. **Leitura saneada com tetos no Kotlin.** `sanitizarPagina`
+   nao tetava texto nem quantidade de elementos: pagina hostil
+   que adultera `JSON.stringify`/`slice` devolvia resposta sem
+   teto. Agora lista fechada de campos, texto ate o `max`
+   pedido, ate 80 elementos com campos tetados, truncamento
+   sinalizado (`truncado`/`elementos_truncado`), saneamento
+   antes de guardar o mapa de IDs e teto de 512 mil caracteres
+   na resposta crua do JS (acima, recusada). Modo 1 idem: texto
+   tetado e sinalizado, varredura de links tetada.
+4. **Janela incorporada visivel de verdade.** Frame visivel usa
+   o mesmo `visivel()` dos elementos (ancestral com opacidade
+   zero, `display`/`visibility`, `pointer-events` herdado,
+   `aria-hidden`/`hidden` de ancestral) mais intersecao com a
+   viewport. Contagem truncada com zero visiveis ate o teto de
+   varredura agora gera a dica captura+tocar mesmo assim.
+5. **Registro e docs honestos.** Recusas iniciais do `tocar`
+   (`coordenada_invalida`, `sessao_encerrada`) registram como
+   todo desfecho. README: vagas por geracao com teto global de
+   8, desfecho da confirmacao sem resposta (maximo 60 s, nunca
+   alem do prazo do comando menos margem; `aguardando_confirmacao`,
+   nao e "nao" nem silencio) e escopo dos dialogos. Dialogo do
+   sistema do WebView coberto onde era barato: `beforeunload`
+   abre no dialogo do app (rastreado, tocar recusa com
+   `dialogo_aberto`, voltar = ficar); login basico HTTP e
+   certificado de cliente cancelados sem dialogo, com registro.
+   Limite declarado: dialogo do sistema Android fora do app nao
+   e rastreado (em geral pausa o app; o que nao pausar pode nao
+   ser detectado).
+6. **Vazamentos e filas tetadas.** `ConfirmacaoPendente.cancelar`
+   remove o dialogo de `dialogosAbertos` (o listener de dismiss
+   era anulado e o dialogo vazava a cada sessao encerrada com
+   confirmacao pendente). `executorNavegacao` com fila tetada
+   (16) e recusa registrada: download/navegacao em massa nao
+   acumula tarefas; confirmacao assincrona de download roda em
+   executor proprio (1+2, mesmo teto da fila de confirmacao),
+   sem thread nova por download. Recusa 503 nao escreve nem
+   drena mais na thread do accept: executor de recusas com fila
+   tetada (2 threads, fila 16; cheia, fecha direto).
+7. **Marcador, download e mesma URL.** Raiz da interface com
+   `clipChildren=false` (o anel do marcador nao e cortado ao
+   passar da borda do recipiente). `baixar` devolve se
+   enfileirou: download aprovado que falha ao enfileirar nao
+   registra mais "aprovado". Limite declarado: mesma URL nao
+   prova mesmo conteudo entre leitura e acao (SPA/sessao/A/B);
+   rotulo igual nao prova mesmo elemento/destino, a confirmacao
+   sobre o elemento real cobre a acao sensivel.
+
+### Provas desta rodada
+
+- Kotlin: 101 testes (90 anteriores + 11 novos em
+  SegundaCorrecao033Test: recusa de efeito por cancelamento/
+  sessao/prazo util, espera sem cruzar deadline, tetos de
+  texto/elementos/resposta JS, dica truncada com zero visiveis
+  nos modos 2 e 3; teste anterior da dica atualizado), todos
+  passando em JUnit standalone.
+- Rust: 15/15 (`cargo test --locked`), sem mudanca no nucleo.
+- Harness de integracao do ControlServer em loopback (servidor
+  real, cliente Python, stub de org.json so em /tmp; tetos de
+  graca/watchdog injetados curtos so no harness): 12/12 —
+  status, sem cabecalho 403 sem RST, JSON invalido, excecao sem
+  vazar, lote mantendo resultados, watchdog 504 JSON, vagas
+  presas na escrita dando 503 e liberando apos a graca, accept
+  nao travando na recusa (sessao nova rapida com cliente
+  recusado mandando corpo sem parar), fila cheia 503 sem RST,
+  sessao fechada 403 sem RST, parar() no meio entregando JSON.
+- Compilacao contra android.jar API 36 (aapt2 + kotlinc + d8 +
+  zipalign + apksigner, mesma chave fixa, versao 0.3.3/
+  versionCode 12, nao-depuravel) e APK 0.3.3 recompilado com
+  SHA atualizado nos arquivos entregues. Toque, marcador,
+  dialogo de `beforeunload` e graca de escrita na tailnet real
+  so o S22 prova; nada foi instalado nem houve push nesta
+  rodada, e nenhum acesso ao celular/tailnet foi feito.
+
+## Terceira correcao pos-re-auditoria 0.3.3 (29/12/2026)
+
+Re-auditoria sobre a segunda correcao: o efeito postado ja nao
+executava orfao, mas a navegacao segurada por DNS e a troca de
+aba ainda tinham buracos. Todos os itens aplicados localmente,
+sem push, sem instalar no aparelho e sem acesso ao celular/
+tailnet, mesma versao 0.3.3/versionCode 12 e mesma chave.
+ic_recarregar nao foi redesenhado.
+
+### Media
+
+1. **Navegacao segurada por DNS orfa (modo 2 e aba visivel).** A
+   geracao rapida nunca era incrementada: link/redirect segurado
+   do modo 2 carregava depois da leitura seguinte, da limpeza ou
+   do fechamento da sessao. Na aba visivel, navegacao nova com
+   host ja no cache positivo nao cancelava a segurada, o caminho
+   de cache positivo postado nao rechecava a geracao ao executar
+   e loadUrl direto de comando (abrir, transferencia do modo 2)
+   nao incrementava a geracao da aba. Correcao: geracao de
+   navegacao extraida para logica pura (`Logic.GeracaoNavegacao`);
+   toda navegacao nova incrementa a do alvo — decisao de frame
+   principal em todos os desfechos (cache positivo, about:blank,
+   bloqueio, segurada), carregar com DNS validado, loadUrl direto
+   de comando, voltar/avancar/recarregar e loadUrl do modo 2 — e
+   `limparWebViewRapido`/`fecharSessao` (e recriar o WebView da
+   aba) invalidam a segurada. Quem segura recheca a geracao no
+   instante de carregar, no caminho assincrono de DNS e no
+   caminho de cache positivo postado na UI thread.
+2. **avaliarJs recheca a aba dentro do runnable.** Clique,
+   digitacao, envio, rolagem, espera e leitura visivel capturam
+   aba+WebView na decisao e o runnable confere, antes de submeter
+   o JS, que e a mesma aba ativa, ainda em abas e com o mesmo
+   WebView (`aindaVale`); trocou, devolve `aba_trocou` e nada
+   executa na pagina que ele nao esta vendo. `lerVisivel` guarda
+   o mapa de IDs vinculado a aba e a URL capturadas na leitura
+   (modo 2 guarda sem aba, -1), nao as que estiverem ativas
+   quando a resposta voltar; `limparMapa` limpa tambem a aba do
+   mapa.
+
+### Media/baixa e baixa
+
+3. **visivel() com checkVisibility e reserva corrigida.** Quando
+   o WebView tem `checkVisibility`, ele resolve a cadeia de
+   ancestrais (opacidade e visibility herdados) sem teto de
+   profundidade, sem `contentVisibilityAuto` (elemento abaixo da
+   dobra continua na leitura, `na_tela` diz onde esta). Reserva
+   sem o teto antigo de 30 ancestrais e sem rejeitar por
+   `visibility` de ancestral: filho com `visibility:visible`
+   dentro de pai oculto aparece de verdade, e o estilo computado
+   do proprio elemento ja diz o resultado.
+4. **Teto da resposta JS antes de desembrulhar.** O callback do
+   `evaluateJavascript` confere `valor.length` contra o teto
+   antes de desembrulhar/parsear, para `avaliarJs` e
+   `avaliarJsTexto` (antes o texto nao tinha teto nenhum e o
+   JSON so era recusado depois de desembrulhado). Ferramentas
+   manuais (HTML, seletor CSS) ganharam o mesmo teto previo, com
+   folga para o tamanho legitimo delas.
+5. **Resultado de acao em lista fechada.** Clicar, digitar,
+   enviar e rolar nao devolvem mais o JSON do JS como veio:
+   `Logic.sanearResultadoAcao` mantem so ok, erro/erro_tipo
+   tetados (erro_tipo so no formato conhecido), truncado e o
+   detalhe conhecido da acao (clicou/campo/via/y tetado).
+   Campos internos dos resolvedores (erro, candidatos, href,
+   destino, tipo) tambem ganharam teto.
+6. **Vazamentos e tetos.** Agendador de fechamento e executor de
+   recusas do servidor nascem no `iniciar()` e desligam no
+   `parar()` (e na morte inesperada), recriados na sessao
+   seguinte; tarefa ja agendada/enfileirada ainda termina.
+   Mapas de eventos da pagina (ultima emissao e pendentes) tem
+   teto de 256 chaves com despejo do mais antigo/expirado, e o
+   contador agregado tem teto. DNS do Rust: semaforo de 4
+   resolucoes em voo (a thread bloqueada no resolvedor alem do
+   timeout de espera nao acumula thread a cada tentativa; sem
+   vaga, recusa sem criar thread) e cache poda o expirado antes
+   de limpar tudo. Limite declarado: as 4 threads travadas so
+   liberam vaga quando o resolvedor do sistema voltar; ate la o
+   modo 1 recusa host novo em vez de criar thread. Comentario da
+   vaga do watchdog corrigido: ele libera o cliente com o 504,
+   a vaga so libera quando a thread do atender retorna.
+7. **Recusas registradas com toast tetado; dialogo que nao
+   vaza.** `onShowFileChooser` e `onCreateWindow` (sem gesto,
+   aba atras, limite de abas) registram a recusa agregada por
+   host e avisam com o teto de toast, so na aba visivel.
+   `mostrarDialogo`: se `show()` lanca, o dialogo sai de
+   `dialogosAbertos` em vez de vazar e travar o tocar com
+   `dialogo_aberto` eterno. README qualifica o "nada orfao":
+   efeito ja submetido (JS entregue ao motor, navegacao entregue
+   ao WebView, DOWN ja descido, download enfileirado) pode
+   concluir; o que nao acontece e efeito novo comecar depois da
+   falha/sessao fechada/aba trocada.
+
+### Provas desta rodada
+
+- Kotlin: 111 testes (101 anteriores + 10 novos em
+  TerceiraCorrecao033Test: geracao de navegacao cancelando a
+  segurada, invalidacao por limpar/fechar, rechecagem do caminho
+  de cache, recusa por aba trocada, aba ainda vale, saneamento
+  de resultado de acao com campo desconhecido/gigante, teto do
+  mapa de eventos; o teste oco que so conferia a faixa da
+  constante do teto JS virou prova da logica de recusa pelo
+  tamanho), todos passando em JUnit standalone.
+- Rust: 16/16 (`cargo test --locked`, +1 da vaga de DNS com
+  teto e devolucao), nucleo recompilado para arm64 com
+  cargo-ndk e `.so` atualizado em `app/src/main/jniLibs`.
+- Harness de ciclo de vida do ControlServer (servidor real, sem
+  cliente TCP): 7/7 — iniciar, parar desliga, pools sem thread
+  vazada apos o parar, reiniciar recria os pools, parar de novo
+  desliga de novo, iniciar duplicado mantem. O harness completo
+  de integracao das rodadas anteriores nao rodou nesta rodada: o
+  ambiente bloqueou a conexao TCP de cliente Java em loopback
+  (politica other_tcp), entao status/fila cheia/watchdog nao
+  foram reprovados aqui — os caminhos nao mudaram nesta rodada,
+  so o ciclo de vida dos pools, provado acima.
+- Compilacao contra android.jar API 36 (aapt2 com
+  minSdk 26/targetSdk 36 no manifesto do APK local, igual ao
+  Gradle + kotlinc + d8 + zipalign + apksigner, mesma chave
+  fixa, versao 0.3.3/versionCode 12, unica permissao INTERNET,
+  nao-depuravel) e APK 0.3.3 recompilado:
+  `navegador-ginga-0.3.3.apk`, 4.889.359 bytes, SHA-256
+  `03aeed6d15d7cbfed81c8cae1104102ac4c3156b0ea593b2f033c17f461aed15`
+  (o mesmo em `navegador-ginga.apk` e no `SHA256SUMS.txt`
+  entregues). Navegacao segurada, troca de aba no meio do
+  comando, checkVisibility, toast de upload/janela e dialogo no
+  aparelho so o S22 prova; nada foi instalado nem houve push
+  nesta rodada, e nenhum acesso ao celular/tailnet foi feito.
+
+## Quarta correcao pos-re-auditoria 0.3.3 (29/12/2026)
+
+Re-auditoria sobre a terceira correcao: a navegacao segurada por
+DNS ja era cancelada por navegacao nova que o app enxerga, mas
+voltar/avancar/recarregar manuais e tentativa bloqueada ainda
+deixavam a segurada carregar depois. Todos os itens aplicados
+localmente, sem push, sem instalar no aparelho e sem acesso ao
+celular/tailnet, mesma versao 0.3.3/versionCode 12 e mesma
+chave. ic_recarregar nao foi redesenhado nem tocado.
+
+1. **Voltar/avancar/recarregar manuais cancelam a segurada.**
+   Barra, voltar do sistema/preditivo (API 33+ e onBackPressed
+   26-32) e recarregar do menu chamavam
+   goBack/goForward/reload direto, sem incrementar a geracao da
+   aba: segurada esperando DNS carregava depois por cima da
+   pagina para a qual o Sandro voltou/avancou/recarregou.
+   Agora os tres caminhos passam por helpers manuais que
+   incrementam `geracaoNavegacao` da aba ativa sincronamente,
+   na UI thread e antes de goBack/goForward/reload (sem
+   historico na direcao pedida nao ha navegacao e nao
+   incrementa). O comando remoto ja incrementava dentro do
+   runnable, antes da acao. Limite declarado no codigo e no
+   README: submit POST e history.back()/navegacao SPA da
+   propria pagina nao passam por shouldOverrideUrlLoading nem
+   sao expostos pela API do WebView, entao nao incrementam a
+   geracao e uma segurada anterior ainda pode carregar depois
+   dessas navegacoes — o "cancelada por qualquer navegacao
+   nova" do README virou "por navegacao nova que o app
+   enxerga".
+2. **Tentativa bloqueada antes de carregar invalida a
+   segurada.** Endereco digitado bloqueado, comando `abrir`
+   bloqueado (URL fora do permitido ou DNS interno) e link
+   externo bloqueado (inclusive limite de abas e texto
+   compartilhado sem link) retornavam antes de
+   carregarComDnsValidado sem invalidar nada: a segurada antiga
+   carregava depois, como se a intencao de ir para outro lugar
+   nao tivesse existido. Agora invalidam a segurada da aba
+   ativa; `ler_rapido` bloqueado (na escalada e na leitura)
+   invalida a rapida. Comando cuja sessao morreu durante a
+   checagem de DNS nao cancela segurada manual do Sandro.
+3. **desligarPools inteiro sob a trava do servidor.** Conferir
+   `rodando` fora de `travaServidor` era corrida: parar()/morte
+   inesperada via rodando falso, iniciar() abria sessao nova e
+   criava pools novos, e o desligar atrasado desligava/anulava
+   os pools da sessao nova. O corpo inteiro (conferencia,
+   shutdown e anulacao) roda agora sincronizado na mesma trava
+   do iniciar()/parar().
+4. **Descarga de eventos agregados com um agendamento e
+   onDestroy sem callback orfao.** registrarPagina agendava a
+   descarga com pendentes 1 e 2 (teto antigo `> 2`): dois
+   runnables por chave/janela. Agora agenda so no primeiro
+   suprimido (`pendentes == 1`, logica pura
+   `Logic.deveAgendarDescargaEventos`). onDestroy limpa todos
+   os callbacks do relogio (`removeCallbacksAndMessages`):
+   tique da sessao, descarga de eventos, restaurar midia,
+   dialogo atrasado e atualizar voltar nao rodam nem seguram a
+   activity depois do destroy.
+5. **Extras frageis citados.** onTrimMemory invalida a geracao
+   rapida antes de destruir o WebView do modo 2, e
+   carregarComDnsValidado captura a view na decisao (rapida e
+   da aba) e so carrega nela, rechecando que continua sendo a
+   view vigente: segurada nao carrega num WebView recriado
+   depois (pressao de memoria ou processo de renderizacao
+   morto). Limite do visivel() declarado no codigo e no
+   README: clip-path/clip de ancestral e transform que
+   desloca/encolhe visualmente sem zerar o retangulo nao sao
+   conferidos (nem pelo checkVisibility); elemento
+   cortado/deslocado pode contar como visivel na leitura, e o
+   na_tela so pega deslocamento para fora da tela.
+
+### Provas desta rodada
+
+- Kotlin: 117 testes (111 anteriores + 6 novos em
+  QuartaCorrecao033Test: manual cancela a segurada e a proxima
+  vale, tentativa bloqueada invalida o alvo sem tocar no outro,
+  descarga agenda so no primeiro suprimido, trim invalida a
+  rapida sem tocar na aba), todos passando em JUnit standalone.
+  Uma execucao da suite teve 1 falha no teste de tempo do HTML
+  hostil (atributo gigante, teto de 8 s) sob carga da maquina;
+  isolado e na reexecucao da suite inteira passou (117/117) —
+  flake de tempo, fora do escopo desta rodada.
+- Rust: 16/16 (`cargo test --locked`), sem mudanca no nucleo.
+- Harness de ciclo de vida do ControlServer (servidor real, sem
+  cliente TCP): 7/7 — iniciar, parar desliga, pools sem thread
+  vazada, estresse de parar/iniciar concorrentes (4 threads,
+  3 s) sem desligar os pools da sessao nova nem vazar thread,
+  reiniciar apos o estresse, iniciar duplicado mantem, parar
+  final limpo. Cliente TCP em loopback continua bloqueado pelo
+  ambiente (politica other_tcp das rodadas anteriores), entao
+  status/fila/watchdog nao foram reprovados aqui; os caminhos
+  nao mudaram, so o desligarPools, provado acima.
+- Compilacao contra android.jar API 36 (aapt2 com
+  minSdk 26/targetSdk 36 no manifesto do APK local, igual ao
+  Gradle + kotlinc + d8 + zipalign + apksigner, mesma chave
+  fixa, versao 0.3.3/versionCode 12, unica permissao INTERNET,
+  nao-depuravel) e APK 0.3.3 recompilado:
+  `navegador-ginga-0.3.3.apk`, 4.909.911 bytes, SHA-256
+  `7e3055801b70c15d2531f07acf6b55bcb80cb70cc6b0c636c47ff2420e2508ad`
+  (o mesmo em `navegador-ginga.apk` e no `SHA256SUMS.txt`
+  entregues). Voltar manual com segurada
+  pendente, pressao de memoria e destroy no aparelho so o S22
+  prova; nada foi instalado nem houve push nesta rodada, e
+  nenhum acesso ao celular/tailnet foi feito.

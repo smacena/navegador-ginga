@@ -26,6 +26,7 @@ import android.os.Looper
 import android.util.Base64
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
@@ -33,6 +34,7 @@ import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
+import android.webkit.HttpAuthHandler
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
@@ -74,7 +76,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -93,7 +97,7 @@ class MainActivity : Activity() {
         var url: String = ""
         var titulo: String = ""
         var carregando: Boolean = false
-        val geracaoNavegacao = AtomicInteger(0)
+        val geracaoNavegacao = Logic.GeracaoNavegacao()
         var restaurarMidia: Runnable? = null
     }
 
@@ -117,6 +121,9 @@ class MainActivity : Activity() {
 
     // Ultimo toque fisico na pagina (janela de midia com som).
     @Volatile private var ultimoToqueMs: Long = 0
+    // Toque remoto (comando tocar) despachado no WebView: nao e
+    // toque fisico, nao abre a janela de midia com som.
+    private val toqueRemotoEmAndamento = AtomicBoolean(false)
     private lateinit var barraEndereco: EditText
     private lateinit var progresso: ProgressBar
     private lateinit var interruptor: Switch
@@ -135,6 +142,15 @@ class MainActivity : Activity() {
 
     // Activity encerrada: dialogo nenhum abre depois (orfao).
     @Volatile private var encerrada = false
+    // Activity fora da tela: toque remoto nao acontece as cegas.
+    // Nasce pausada; onResume libera, onPause trava de novo.
+    @Volatile private var activityPausada = true
+    // Teclado (IME) pela altura do inset e geometria da janela,
+    // para recusar toque no ponto sob o teclado. Atualizado no
+    // listener de insets (UI thread); lido pela thread do comando.
+    @Volatile private var alturaTecladoPx = 0
+    @Volatile private var topoRecipientePx = 0
+    @Volatile private var alturaJanelaPx = 0
     // Dialogos abertos: voltar fecha o dialogo, nao navega atras dele.
     private val dialogosAbertos =
         java.util.Collections.synchronizedSet(mutableSetOf<Dialog>())
@@ -147,11 +163,34 @@ class MainActivity : Activity() {
     private val botoesIcone = mutableListOf<ImageButton>()
     // Navegacao segurada esperando DNS (frame principal): so a
     // ultima pedida carrega quando a validacao aprova.
-    private val geracaoNavegacaoSegurada = AtomicInteger(0)
-    private val geracaoNavegacaoRapida = AtomicInteger(0)
-    private val executorNavegacao = Executors.newFixedThreadPool(2) { fio ->
-        Thread(fio, "ginga-navegacao").apply { isDaemon = true }
+    private val geracaoNavegacaoSegurada = Logic.GeracaoNavegacao()
+    private val geracaoNavegacaoRapida = Logic.GeracaoNavegacao()
+    // Fila tetada: pagina que dispara download/navegacao em massa
+    // nao acumula tarefas (nem threads de confirmacao) sem limite.
+    // Fila cheia recusa a tarefa nova com registro, nao enfileira.
+    private val executorNavegacao = ThreadPoolExecutor(
+        2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(16),
+        { fio -> Thread(fio, "ginga-navegacao").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy(),
+    )
+
+    /** Enfileira validacao DNS/download; false = fila cheia. */
+    private fun executarNavegacao(tarefa: () -> Unit): Boolean = try {
+        executorNavegacao.execute(tarefa)
+        true
+    } catch (e: RejectedExecutionException) {
+        false
     }
+
+    // Confirmacoes assincronas (download): 1 rodando + 2 na fila,
+    // o mesmo teto de 3 da fila de confirmacao. Antes cada
+    // download criava uma thread nova esperando; em massa, eram
+    // threads sem teto. Rejeitado = desfecho FILA_CHEIA.
+    private val executorConfirmacoes = ThreadPoolExecutor(
+        1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(2),
+        { fio -> Thread(fio, "ginga-confirmacao").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy(),
+    )
 
     // Cache da pagina visivel, atualizado so nos callbacks (UI
     // thread): comando e ferramenta nunca leem webView.url/title
@@ -163,10 +202,14 @@ class MainActivity : Activity() {
     // le o cache e nao espera na fila.
     private val travaComandos = ReentrantLock()
 
-    // Ferramentas manuais: executor unico com trava "ja rodando".
-    private val executorFerramentas = Executors.newSingleThreadExecutor { fio ->
-        Thread(fio, "ginga-ferramentas").apply { isDaemon = true }
-    }
+    // Ferramentas manuais: executor unico com fila tetada e
+    // trava "ja rodando" (a trava ja limitava a 1; a fila tetada
+    // e o cinto).
+    private val executorFerramentas = ThreadPoolExecutor(
+        1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(1),
+        { fio -> Thread(fio, "ginga-ferramentas").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy(),
+    )
     private val ferramentaRodando = AtomicBoolean(false)
 
     // Cache curto de DNS conferido (anti DNS-rebinding nos modos
@@ -211,8 +254,24 @@ class MainActivity : Activity() {
     private fun sessaoOk(geracao: Long): Boolean =
         sessao.valida(geracao, SystemClock.elapsedRealtime())
 
+    /**
+     * A aba capturada na decisao ainda vale no instante do efeito?
+     * Mesma aba ativa, ainda em abas e mesmo WebView. Rechecado
+     * dentro do runnable postado (avaliarJs, loadUrl, captura):
+     * trocar/fechar aba ou recriar o WebView entre a decisao e o
+     * despacho nao executa o efeito numa pagina que ele nao ve.
+     */
+    private fun abaAindaVale(aba: Aba, view: WebView): Boolean =
+        Logic.abaAindaVale(
+            idCapturado = aba.id,
+            idAtiva = estadoAbas.ativaId,
+            emAbas = aba in abas,
+            mesmoView = aba.view === view,
+        )
+
     private fun erroSessao(): JSONObject = JSONObject().put("ok", false)
         .put("erro", "sessao de controle encerrada ou trocada")
+        .put("erro_tipo", "sessao_encerrada")
 
     // ------------------------------------------------------------ UI
 
@@ -386,7 +445,16 @@ class MainActivity : Activity() {
     private fun mostrarDialogo(dialogo: Dialog) {
         if (encerrada || isFinishing || isDestroyed) return
         dialogosAbertos.add(dialogo)
-        dialogo.show()
+        try {
+            dialogo.show()
+        } catch (e: Exception) {
+            // show() lancou (Activity morrendo/token invalido): sem
+            // tirar daqui, o dialogo vazava em dialogosAbertos para
+            // sempre e o tocar recusava dialogo_aberto eterno.
+            // Quem chamou confere isShowing e trata o nao-abriu.
+            dialogosAbertos.remove(dialogo)
+            return
+        }
         atualizarCallbackVoltar()
     }
 
@@ -402,6 +470,23 @@ class MainActivity : Activity() {
                     android.view.WindowInsets.Type.ime()
                 val barras = insets.getInsets(tipos)
                 view.setPadding(barras.left, barras.top, barras.right, barras.bottom)
+                // Altura do teclado a parte (sem somar a barra de
+                // navegacao): e ela que diz onde o teclado comeca.
+                alturaTecladoPx = if (
+                    insets.isVisible(android.view.WindowInsets.Type.ime())
+                ) {
+                    insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                } else {
+                    0
+                }
+                view.post {
+                    alturaJanelaPx = window.decorView.height
+                    if (::recipienteWebView.isInitialized) {
+                        val local = IntArray(2)
+                        recipienteWebView.getLocationInWindow(local)
+                        topoRecipientePx = local[1]
+                    }
+                }
             } else {
                 @Suppress("DEPRECATION")
                 view.setPadding(
@@ -474,6 +559,11 @@ class MainActivity : Activity() {
         val raiz = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(corFundo)
+            // Marcador do toque nas bordas do recipiente: o anel
+            // pode passar da borda dele sem a raiz cortar o
+            // pedaco que sobra (centro fiel ao ponto).
+            clipChildren = false
+            clipToPadding = false
         }
         raizView = raiz
         aplicarInsets(raiz)
@@ -487,13 +577,13 @@ class MainActivity : Activity() {
             setPadding(dp(4), dp(6), dp(4), dp(6))
         }
         barra.addView(botaoIcone(R.drawable.ic_voltar, "Voltar") {
-            if (webView.canGoBack()) webView.goBack()
+            voltarManual()
         })
         barra.addView(botaoIcone(R.drawable.ic_avancar, "Avancar") {
-            if (webView.canGoForward()) webView.goForward()
+            avancarManual()
         })
         barra.addView(botaoIcone(R.drawable.ic_recarregar, "Recarregar") {
-            webView.reload()
+            recarregarManual()
         })
         barraEndereco = EditText(this).apply {
             hint = "Endereco ou busca"
@@ -599,6 +689,11 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
+            // Marcador do toque nas bordas: o anel pode passar da
+            // borda do recipiente para o centro ficar fiel ao
+            // ponto, em vez de ser cortado/deslocado.
+            clipChildren = false
+            clipToPadding = false
         }
         raiz.addView(recipienteWebView)
         setContentView(raiz)
@@ -689,40 +784,131 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Aba alvo da navegacao: indicada, ou a ativa (modo rapido: nenhuma). */
+    private fun alvoNavegacao(rapido: Boolean, aba: Aba?): Aba? =
+        if (rapido) {
+            null
+        } else {
+            aba ?: if (::webView.isInitialized && abas.isNotEmpty()) {
+                abaAtiva
+            } else {
+                null
+            }
+        }
+
+    /** Geracao que cancela a navegacao segurada deste alvo. */
+    private fun geracaoDoAlvo(
+        rapido: Boolean, alvo: Aba?,
+    ): Logic.GeracaoNavegacao =
+        if (rapido) {
+            geracaoNavegacaoRapida
+        } else {
+            alvo?.geracaoNavegacao ?: geracaoNavegacaoSegurada
+        }
+
+    /**
+     * Voltar/avancar/recarregar MANUAIS (barra, voltar do
+     * sistema/preditivo, menu): incrementam a geracao da aba
+     * ativa sincronamente, na UI thread e ANTES de
+     * goBack/goForward/reload. Sem isso, navegacao segurada
+     * esperando DNS carregava depois por cima da pagina para a
+     * qual o Sandro voltou/avancou/recarregou. Sem historico na
+     * direcao pedida nao ha navegacao: nao incrementa nem cancela
+     * a segurada a toa.
+     */
+    private fun voltarManual() {
+        if (!::webView.isInitialized || !webView.canGoBack()) return
+        abaAtiva.geracaoNavegacao.novaNavegacao()
+        webView.goBack()
+    }
+
+    private fun avancarManual() {
+        if (!::webView.isInitialized || !webView.canGoForward()) return
+        abaAtiva.geracaoNavegacao.novaNavegacao()
+        webView.goForward()
+    }
+
+    private fun recarregarManual() {
+        if (!::webView.isInitialized) return
+        abaAtiva.geracaoNavegacao.novaNavegacao()
+        webView.reload()
+    }
+
+    /**
+     * Tentativa de navegacao bloqueada ANTES de
+     * carregarComDnsValidado (endereco digitado, comando abrir,
+     * link externo): invalida a segurada da aba ativa. A
+     * intencao era ir para outro lugar; a segurada antiga nao
+     * carrega depois como se nada tivesse sido pedido. No
+     * ler_rapido o alvo e a geracao rapida, invalidada no
+     * proprio caminho bloqueado.
+     */
+    private fun invalidarSeguradaAtiva() {
+        abas.firstOrNull { it.id == estadoAbas.ativaId }
+            ?.geracaoNavegacao?.invalidar()
+    }
+
     /**
      * Carrega so depois de validar o DNS do host (fora da UI
      * thread), quando ele ainda nao esta no cache positivo. O
      * loadUrl programatico nao passa por shouldOverrideUrlLoading
      * e, se passasse, o host ja estaria no cache: sem loop.
-     * Navegacao mais nova cancela a segurada anterior.
+     *
+     * Toda navegacao nova incrementa a geracao do alvo (aba
+     * visivel ou WebView rapido do modo 2) e cancela a segurada
+     * anterior: quem espera o DNS captura a geracao e recheca
+     * antes de carregar, no caminho assincrono E no caminho de
+     * cache positivo postado na UI thread. Sem isso, a segurada
+     * antiga carregava orfa por cima da pagina nova — no modo 2
+     * inclusive, onde a geracao rapida nunca era incrementada.
+     * [geracaoJaIncrementada]: decidirNavegacaoPrincipal ja
+     * incrementou ao decidir (o caminho de cache dela nao passa
+     * por aqui); aqui so captura, sem incrementar de novo.
      */
     private fun carregarComDnsValidado(
         url: String, rapido: Boolean, aba: Aba? = null,
+        geracaoJaIncrementada: Int? = null,
     ) {
-        // Alvo: modo rapido, aba indicada ou aba ativa. A aba e
-        // capturada agora: trocar de aba no meio nao desvia a
+        // Alvo capturado agora: trocar de aba no meio nao desvia a
         // navegacao segurada para a aba errada.
-        val alvo = aba ?: if (::webView.isInitialized && abas.isNotEmpty()) {
-            abaAtiva
-        } else {
-            null
-        }
-        // Toda navegacao nova cancela a segurada anterior da aba.
-        if (!rapido) alvo?.geracaoNavegacao?.incrementAndGet()
+        val alvo = alvoNavegacao(rapido, aba)
+        val contador = geracaoDoAlvo(rapido, alvo)
+        val geracao = geracaoJaIncrementada ?: contador.novaNavegacao()
+        // View capturada na decisao: segurada nao carrega num
+        // WebView recriado depois (pressao de memoria destroi o
+        // rapido e a leitura seguinte cria outro; processo de
+        // renderizacao morto recria o da aba). View trocada =
+        // pagina que pediu a navegacao ja nao existe.
+        val viewRapidaCapturada = if (rapido) webViewRapido else null
+        val viewAlvoCapturada = alvo?.view
         fun carregar() {
             if (rapido) {
-                webViewRapido?.loadUrl(url)
-            } else if (alvo != null) {
+                viewRapidaCapturada?.loadUrl(url)
+            } else if (alvo != null && viewAlvoCapturada != null) {
                 // Carregar atras nao pode herdar a janela de midia
                 // do toque que clicou o link: sem autoplay com som.
                 if (alvo.id != estadoAbas.ativaId) {
-                    alvo.view.settings.mediaPlaybackRequiresUserGesture = true
+                    viewAlvoCapturada.settings
+                        .mediaPlaybackRequiresUserGesture = true
                 }
-                alvo.view.loadUrl(url)
+                viewAlvoCapturada.loadUrl(url)
             }
         }
+        // Recheca a geracao (e a aba ainda existir, com a mesma
+        // view capturada) no instante de carregar, em qualquer
+        // caminho postado.
+        fun carregarSeAindaVale() {
+            if (encerrada || !contador.aindaVale(geracao)) return
+            if (rapido && webViewRapido !== viewRapidaCapturada) return
+            if (!rapido && alvo != null &&
+                (alvo !in abas || alvo.view !== viewAlvoCapturada)
+            ) {
+                return
+            }
+            carregar()
+        }
         if (url == "about:blank") {
-            runOnUiThread { carregar() }
+            runOnUiThread { carregarSeAindaVale() }
             return
         }
         if (!Logic.urlPermitida(url)) {
@@ -730,28 +916,28 @@ class MainActivity : Activity() {
             return
         }
         if (hostEmCachePositivo(url)) {
-            runOnUiThread { carregar() }
+            // Postado nao e executado: navegacao mais nova entre a
+            // postagem e a UI thread cancela esta tambem.
+            runOnUiThread { carregarSeAindaVale() }
             return
         }
-        val contador = if (rapido) {
-            geracaoNavegacaoRapida
-        } else {
-            alvo?.geracaoNavegacao ?: geracaoNavegacaoSegurada
-        }
-        val geracao = contador.get()
-        executorNavegacao.execute {
+        val enfileirou = executarNavegacao {
             val aprovado = dnsPublicoComCache(url)
             runOnUiThread {
-                if (encerrada || geracao != contador.get()) {
+                if (encerrada || !contador.aindaVale(geracao)) {
                     return@runOnUiThread
                 }
                 if (aprovado) {
-                    // Aba fechada no meio: nao carrega em view morta.
-                    if (rapido || alvo == null || alvo in abas) carregar()
+                    carregarSeAindaVale()
                 } else {
                     bloquearNavegacao(url, rapido, aba)
                 }
             }
+        }
+        if (!enfileirou) {
+            // Fila de validacao cheia (navegacao/download em
+            // massa): bloqueia esta em vez de acumular tarefa.
+            bloquearNavegacao(url, rapido, aba)
         }
     }
 
@@ -760,21 +946,32 @@ class MainActivity : Activity() {
      * nao basta. Fora do cache DNS positivo, a navegacao e segurada
      * (retorna true), o DNS e validado fora da UI thread e so
      * carrega se aprovar; reprovado bloqueia, registra e avisa.
-     * Limite da API: redirect de subrecurso nao passa por aqui nem
-     * e interceptavel; a barreira e a interceptacao do pedido
-     * inicial (shouldInterceptRequest) e o servidor de controle
-     * recusar conexao do proprio aparelho.
+     * Toda decisao aqui e uma navegacao nova: incrementa a geracao
+     * do alvo mesmo nos caminhos em que o proprio WebView carrega
+     * (cache positivo, about:blank) ou bloqueia — senao a segurada
+     * anterior, ainda esperando DNS, carregava depois por cima
+     * desta. Limite da API: redirect de subrecurso nao passa por
+     * aqui nem e interceptavel; a barreira e a interceptacao do
+     * pedido inicial (shouldInterceptRequest) e o servidor de
+     * controle recusar conexao do proprio aparelho. Outro
+     * limite, declarado: submit POST e history.back()/navegacao
+     * SPA da propria pagina nao passam por
+     * shouldOverrideUrlLoading nem sao expostos ao app, entao
+     * nao incrementam a geracao — segurada anterior ainda pode
+     * carregar depois dessas navegacoes.
      */
     private fun decidirNavegacaoPrincipal(
         url: String, rapido: Boolean, aba: Aba? = null,
     ): Boolean {
+        val contador = geracaoDoAlvo(rapido, alvoNavegacao(rapido, aba))
+        val geracao = contador.novaNavegacao()
         if (url == "about:blank") return false
         if (!Logic.urlPermitida(url)) {
             bloquearNavegacao(url, rapido, aba)
             return true
         }
         if (hostEmCachePositivo(url)) return false
-        carregarComDnsValidado(url, rapido, aba)
+        carregarComDnsValidado(url, rapido, aba, geracao)
         return true
     }
 
@@ -789,7 +986,9 @@ class MainActivity : Activity() {
         // Toque fisico abre a janela de midia com som (ver
         // Logic.midiaLiberada); comando remoto nao e toque.
         view.setOnTouchListener { _, evento ->
-            if (evento.action == android.view.MotionEvent.ACTION_DOWN) {
+            if (evento.action == MotionEvent.ACTION_DOWN &&
+                !toqueRemotoEmAndamento.get()
+            ) {
                 ultimoToqueMs = SystemClock.elapsedRealtime()
                 view.settings.mediaPlaybackRequiresUserGesture = false
                 aba.restaurarMidia?.let { relogio.removeCallbacks(it) }
@@ -830,6 +1029,27 @@ class MainActivity : Activity() {
                 if (aba.id == estadoAbas.ativaId) {
                     avisarCurto("Erro de certificado; pagina bloqueada")
                 }
+            }
+
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?,
+                handler: HttpAuthHandler?,
+                host: String?,
+                realm: String?,
+            ) {
+                // Sem dialogo do sistema de login basico (nao
+                // rastreado, toque as cegas atras dele): cancela
+                // e registra. Login basico HTTP nao e suportado.
+                handler?.cancel()
+                registrarPagina("Login basico HTTP cancelado", aba.url)
+            }
+
+            override fun onReceivedClientCertRequest(
+                view: WebView?,
+                pedido: android.webkit.ClientCertRequest?,
+            ) {
+                pedido?.cancel()
+                registrarPagina("Certificado de cliente cancelado", aba.url)
             }
 
             override fun shouldInterceptRequest(
@@ -924,30 +1144,95 @@ class MainActivity : Activity() {
             // DNS conferido antes de confirmar/enfileirar, fora da
             // UI thread. Redirect que o DownloadManager seguir
             // depois nao e conferido (dito na confirmacao).
-            executorNavegacao.execute {
+            // Geracao capturada se havia sessao aberta quando o
+            // download foi pedido: fechar/vencer a sessao cancela
+            // a confirmacao (inclusive a enfileirada) e nada e
+            // enfileirado depois. Sem sessao (navegacao manual do
+            // Sandro), confirma como sempre, sem geracao.
+            val geracaoDownload = if (
+                sessao.ativa(SystemClock.elapsedRealtime())
+            ) {
+                sessao.geracao
+            } else {
+                null
+            }
+            val enfileirouDownload = executarNavegacao {
                 if (!dnsPublicoComCache(url)) {
                     registrarPagina("Download bloqueado (DNS interno)", url)
                     if (aba.id == estadoAbas.ativaId) {
                         avisarCurto("Download bloqueado: destino interno")
                     }
-                    return@execute
+                    return@executarNavegacao
                 }
                 threadConfirmacao(
                     "Baixar o arquivo \"$nome\"\n\nOrigem: $origem\n\n" +
                         "O Android baixa pelo DownloadManager; se ele " +
                         "seguir um redirect, esse salto nao e conferido." +
-                        "\n\nBaixar?"
-                ) { aprovado ->
-                    if (aprovado) baixar(url, nome, agente)
-                    registrar(
-                        "Download de $origem " + if (aprovado) "aprovado" else "negado"
-                    )
+                        "\n\nBaixar?",
+                    geracaoDownload,
+                ) { resultado ->
+                    // Registro honesto: fila cheia, prazo e sessao
+                    // encerrada nao sao "negado" pelo Sandro.
+                    when (resultado) {
+                        Logic.ResultadoConfirmacao.APROVADO -> {
+                            if (geracaoDownload == null ||
+                                sessaoOk(geracaoDownload)
+                            ) {
+                                // Aprovado so registra depois de
+                                // enfileirar de verdade: baixar
+                                // falhando nao vira "aprovado".
+                                if (baixar(url, nome, agente)) {
+                                    registrar(
+                                        "Download de $origem aprovado e enfileirado"
+                                    )
+                                } else {
+                                    registrar(
+                                        "Download de $origem aprovado, " +
+                                            "mas falhou ao enfileirar"
+                                    )
+                                }
+                            } else {
+                                registrar(
+                                    "Download de $origem cancelado: " +
+                                        "sessao encerrada antes de baixar"
+                                )
+                            }
+                        }
+                        Logic.ResultadoConfirmacao.NEGADO ->
+                            registrar("Download de $origem negado na tela")
+                        Logic.ResultadoConfirmacao.FILA_CHEIA ->
+                            registrar(
+                                "Download de $origem nao confirmado: " +
+                                    "fila de confirmacao cheia"
+                            )
+                        Logic.ResultadoConfirmacao.PRAZO_ESGOTADO ->
+                            registrar(
+                                "Download de $origem nao confirmado: " +
+                                    "sem resposta dentro do prazo"
+                            )
+                        Logic.ResultadoConfirmacao.SESSAO_ENCERRADA ->
+                            registrar(
+                                "Download de $origem cancelado: " +
+                                    "sessao encerrada"
+                            )
+                    }
+                }
+            }
+            if (!enfileirouDownload) {
+                registrarPagina(
+                    "Download recusado (fila de validacao cheia)", url,
+                )
+                if (aba.id == estadoAbas.ativaId) {
+                    avisarCurto("Download recusado: muitos pedidos de uma vez")
                 }
             }
         }
     }
 
     private fun recriarWebView(aba: Aba) {
+        // Navegacao segurada da pagina morta nao carrega no
+        // WebView novo.
+        aba.geracaoNavegacao.invalidar()
         val eraAtiva = aba.id == estadoAbas.ativaId
         try {
             recipienteWebView.removeView(aba.view)
@@ -966,9 +1251,7 @@ class MainActivity : Activity() {
             urlAtual = ""
             tituloAtual = ""
             carregando = false
-            mapaElementos = emptyMap()
-            urlMapa = ""
-            abaMapa = -1L
+            limparMapa()
             barraEndereco.setText("")
             progresso.visibility = View.GONE
             recipienteWebView.addView(aba.view)
@@ -1328,15 +1611,30 @@ class MainActivity : Activity() {
             resultMsg: android.os.Message?,
         ): Boolean {
             // Popup sem gesto ou de aba atras nao rouba o foco.
+            // Recusa registrada (agregada por host) e aviso com teto
+            // de toast so na aba visivel: pagina que tenta abrir
+            // janela em loop nao vira metralhadora de toast nem some
+            // sem deixar rastro no registro.
             if (aba == null || !isUserGesture ||
                 aba.id != estadoAbas.ativaId
             ) {
+                registrarPagina(
+                    "Janela nova recusada (sem gesto ou aba atras)",
+                    aba?.url ?: view?.url,
+                )
+                if (aba != null && aba.id == estadoAbas.ativaId) {
+                    avisarCurto("Janela nova recusada: sem toque seu")
+                }
                 return false
             }
             val transporte = resultMsg?.obj as? WebView.WebViewTransport
-                ?: return false
+                ?: run {
+                    registrarPagina("Janela nova recusada", aba.url)
+                    return false
+                }
             val nova = criarAba(ativar = true) ?: run {
-                avisar("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
+                registrarPagina("Janela nova recusada (limite de abas)", aba.url)
+                avisarCurto("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
                 return false
             }
             transporte.webView = nova.view
@@ -1446,24 +1744,66 @@ class MainActivity : Activity() {
             return true
         }
 
+        override fun onJsBeforeUnload(
+            view: WebView?,
+            url: String?,
+            mensagem: String?,
+            resultado: JsResult?,
+        ): Boolean {
+            // Sem isto, o WebView mostra o dialogo do sistema
+            // ("sair da pagina?"), que nao entra em
+            // dialogosAbertos: o toque remoto nao recusaria e
+            // tocaria as cegas atras dele. Agora e dialogo do
+            // app, rastreado (tocar recusa com dialogo_aberto) e
+            // voltar = ficar. Aba atras/modo rapido: fica, sem
+            // dialogo orfao.
+            registrarPagina("Pagina pediu confirmacao para sair", url)
+            if (aba == null || aba.id != estadoAbas.ativaId ||
+                encerrada || isFinishing || isDestroyed
+            ) {
+                resultado?.cancel()
+                return true
+            }
+            val dialogo = dialogoPadrao(
+                titulo = "Sair da pagina?",
+                mensagem = "A pagina pediu confirmacao para sair" +
+                    (mensagem?.take(200)?.takeIf { it.isNotBlank() }
+                        ?.let { ": $it" } ?: "."),
+                botoes = listOf(
+                    Triple("Ficar", false) { resultado?.cancel() },
+                    Triple("Sair", true) { resultado?.confirm() },
+                ),
+                aoCancelar = { resultado?.cancel() },
+            )
+            mostrarDialogo(dialogo)
+            if (!dialogo.isShowing) resultado?.cancel()
+            return true
+        }
+
         override fun onShowFileChooser(
             view: WebView?,
             caminho: ValueCallback<Array<Uri>>?,
             parametros: FileChooserParams?,
         ): Boolean {
-            // Upload esta fora do prototipo.
+            // Upload esta fora do prototipo. Registrado (agregado
+            // por host) e aviso com teto de toast, so na aba
+            // visivel: pagina que dispara o seletor em loop nao
+            // metralha toast, e a recusa nao some sem rastro.
             caminho?.onReceiveValue(null)
-            Toast.makeText(
-                this@MainActivity,
-                "Upload de arquivo ainda nao e suportado",
-                Toast.LENGTH_SHORT,
-            ).show()
+            registrarPagina(
+                "Upload de arquivo recusado (nao suportado)",
+                aba?.url ?: view?.url,
+            )
+            if (aba != null && aba.id == estadoAbas.ativaId) {
+                avisarCurto("Upload de arquivo ainda nao e suportado")
+            }
             return true
         }
     }
 
-    private fun baixar(url: String, nome: String, agente: String?) {
-        try {
+    /** Enfileira no DownloadManager; false = nao enfileirou. */
+    private fun baixar(url: String, nome: String, agente: String?): Boolean {
+        return try {
             val pedido = DownloadManager.Request(Uri.parse(url))
                 .setTitle(nome)
                 .setNotificationVisibility(
@@ -1479,14 +1819,18 @@ class MainActivity : Activity() {
                 if (!cookies.isNullOrBlank()) pedido.addRequestHeader("Cookie", cookies)
             }
             (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(pedido)
+            true
         } catch (e: Exception) {
-            registrar("Download falhou")
+            false
         }
     }
 
     private fun abrirEndereco(entrada: String) {
         val url = Logic.normalizarEndereco(entrada)
         if (url != "about:blank" && !Logic.urlPermitida(url)) {
+            // Tentativa bloqueada antes de carregar: a segurada
+            // antiga da aba nao carrega depois.
+            invalidarSeguradaAtiva()
             avisarCurto("Endereco bloqueado: so http/https publico")
             registrarPagina("Endereco bloqueado", url)
             return
@@ -1525,11 +1869,17 @@ class MainActivity : Activity() {
         when (intent.action) {
             Intent.ACTION_VIEW -> intent.dataString?.let { url ->
                 if (Logic.urlPermitida(url)) {
-                    abaParaLinkExterno()?.let { destino ->
+                    val destino = abaParaLinkExterno()
+                    if (destino != null) {
                         intentTratado = true
                         carregarComDnsValidado(url, rapido = false, aba = destino)
+                    } else {
+                        // Limite de abas: link nao abriu, tentativa
+                        // bloqueada invalida a segurada da ativa.
+                        invalidarSeguradaAtiva()
                     }
                 } else {
+                    invalidarSeguradaAtiva()
                     registrarPagina("Link externo bloqueado", url)
                     avisarCurto("Link bloqueado: so http/https publico")
                 }
@@ -1539,11 +1889,15 @@ class MainActivity : Activity() {
                 // comum compartilhado nao vira busca nem navegacao.
                 val url = Logic.extrairUrlHttpDoTexto(texto)
                 if (url != null) {
-                    abaParaLinkExterno()?.let { destino ->
+                    val destino = abaParaLinkExterno()
+                    if (destino != null) {
                         intentTratado = true
                         carregarComDnsValidado(url, rapido = false, aba = destino)
+                    } else {
+                        invalidarSeguradaAtiva()
                     }
                 } else {
+                    invalidarSeguradaAtiva()
                     avisar("Texto compartilhado sem link http/https; nada aberto")
                     registrarPagina("Texto compartilhado sem link", null)
                 }
@@ -1583,7 +1937,7 @@ class MainActivity : Activity() {
                     dialogo.cancel()
                     relogio.post { atualizarCallbackVoltar() }
                 } else if (::webView.isInitialized && webView.canGoBack()) {
-                    webView.goBack()
+                    voltarManual()
                     // Historico muda de forma assincrona; confere de
                     // novo para desregistrar se chegou ao inicio.
                     relogio.post { atualizarCallbackVoltar() }
@@ -1621,7 +1975,7 @@ class MainActivity : Activity() {
         if (dialogo != null) {
             dialogo.cancel()
         } else if (webView.canGoBack()) {
-            webView.goBack()
+            voltarManual()
         } else {
             super.onBackPressed()
         }
@@ -1632,6 +1986,11 @@ class MainActivity : Activity() {
         // Pressao de memoria: aba atras ja esta pausada; o WebView
         // rapido (modo 2) e descartavel.
         if (nivel >= TRIM_MEMORY_RUNNING_LOW) {
+            // Invalida antes de destruir: segurada do modo 2
+            // esperando DNS nao carrega no WebView rapido novo
+            // que a proxima leitura criar (a view capturada no
+            // carregarComDnsValidado e o segundo cinto).
+            geracaoNavegacaoRapida.invalidar()
             webViewRapido?.destroy()
             webViewRapido = null
             carregandoRapido = false
@@ -1640,21 +1999,29 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        activityPausada = true
         if (::webView.isInitialized) webView.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        activityPausada = false
         if (::webView.isInitialized) webView.onResume()
     }
 
     override fun onDestroy() {
         encerrada = true
+        // Nenhum callback do relogio sobrevive a activity:
+        // tique da sessao, descarga de eventos agregados,
+        // restaurar midia, dialogo atrasado e atualizar voltar
+        // nao rodam (nem seguram a activity) depois do destroy.
+        relogio.removeCallbacksAndMessages(null)
         cancelarConfirmacaoPendente()
         servidor.parar()
         sessao.fechar()
         executorFerramentas.shutdownNow()
         executorNavegacao.shutdownNow()
+        executorConfirmacoes.shutdownNow()
         sairTelaCheia(avisarWebView = false)
         webViewRapido?.destroy()
         for (aba in abas) {
@@ -1676,6 +2043,73 @@ class MainActivity : Activity() {
     private fun salvarPreferenciaDuracao(minutos: Int) {
         getSharedPreferences("ginga", MODE_PRIVATE).edit()
             .putInt("duracao_sessao_min", minutos).apply()
+    }
+
+
+    /**
+     * Interruptor dos toques em janelas incorporadas, com a
+     * explicacao do que ele libera e do que nao libera. Usado no
+     * dialogo de tempo e no menu Controle; quem aplica o valor e
+     * quem chama (dialogo: ao confirmar; menu: na hora).
+     */
+    private fun caixaInterruptorToques(
+        ligadoInicial: Boolean,
+        aoMudar: ((Boolean) -> Unit)? = null,
+    ): Pair<LinearLayout, Switch> {
+        val interruptorToques = Switch(this).apply {
+            text = "Permitir toques em janelas incorporadas " +
+                "sem confirmar cada um"
+            minHeight = dp(48)
+            textSize = 15f
+            setTextColor(corTexto)
+            isChecked = ligadoInicial
+            if (aoMudar != null) {
+                setOnCheckedChangeListener { _, ligado -> aoMudar(ligado) }
+            }
+        }
+        val caixa = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+            addView(interruptorToques)
+            addView(textoEstilo(
+                "Libera so toques dentro da pagina e das janelas " +
+                    "incorporadas (ex.: a janela de compra que a " +
+                    "leitura nao enxerga). Nao libera enviar " +
+                    "formulario, baixar arquivo, digitar em campo " +
+                    "sensivel nem as ferramentas manuais: isso " +
+                    "continua pedindo confirmacao. Vale so nesta " +
+                    "sessao; ao fechar ou vencer, desliga sozinho. " +
+                    "Todo toque fica no registro.",
+                13f, corSuave,
+            ).apply {
+                setPadding(0, dp(4), 0, 0)
+                setLineSpacing(0f, 1.25f)
+            })
+        }
+        return caixa to interruptorToques
+    }
+
+    /** Aplica a escolha do interruptor, com registro da mudanca. */
+    private fun aplicarInterruptorToques(querLigado: Boolean) {
+        val antes = sessao.toquesIncorporadosPermitidos
+        if (!sessao.definirToquesIncorporados(
+                querLigado, SystemClock.elapsedRealtime(),
+            )
+        ) {
+            return
+        }
+        if (antes != querLigado) {
+            registrar(
+                if (querLigado) {
+                    "Sandro permitiu toques em janelas incorporadas " +
+                        "sem confirmar cada um (so nesta sessao)"
+                } else {
+                    "Sandro desligou a permissao de toques em " +
+                        "janelas incorporadas"
+                }
+            )
+        }
+        atualizarTextoSessao()
     }
 
     /**
@@ -1752,10 +2186,16 @@ class MainActivity : Activity() {
             isChecked = salvo == Logic.SESSAO_SEM_PRAZO
             setPadding(0, dp(14), 0, 0)
         }
+        // Interruptor dos toques: sessao nova comeca desligado;
+        // trocando o tempo, mostra a escolha atual da sessao.
+        val (caixaToques, interruptorToques) = caixaInterruptorToques(
+            ligadoInicial = !abrir && sessao.toquesIncorporadosPermitidos,
+        )
         val caixa = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(linhaTempo)
             addView(semPrazo)
+            addView(caixaToques)
         }
 
         fun minutosDigitados(): Int? {
@@ -1808,6 +2248,16 @@ class MainActivity : Activity() {
                     atualizarTextoSessao()
                 }
             }
+            // Interruptor vale ao confirmar o dialogo. Sessao que
+            // venceu com o dialogo aberto nao herda a escolha
+            // antiga: sessao nova comeca desligada, e so o dialogo
+            // de abertura (escolha explicita para a sessao nova)
+            // pode ligar.
+            if (sessao.ativa(SystemClock.elapsedRealtime())) {
+                aplicarInterruptorToques(
+                    interruptorToques.isChecked && (abrir || sessaoViva)
+                )
+            }
         }
 
         val botoes = mutableListOf<Triple<String, Boolean, () -> Unit>>()
@@ -1830,7 +2280,7 @@ class MainActivity : Activity() {
             titulo = if (abrir) "Tempo da sessao de controle" else "Trocar o tempo",
             mensagem = "Digite o tempo exato que voce quer. " +
                 "A ultima escolha vem preenchida, mas quem decide e voce.",
-            conteudo = caixa,
+            conteudo = ScrollView(this).apply { addView(caixa) },
             botoes = botoes,
             aoCancelar = {
                 if (abrir) {
@@ -1869,6 +2319,9 @@ class MainActivity : Activity() {
         sessao.fechar() // geracao nova: lote/dialogo antigos morrem
         cancelarConfirmacaoPendente()
         servidor.parar()
+        // Navegacao segurada do modo 2 esperando DNS nao carrega
+        // orfa depois da sessao fechada (limpar tambem invalida).
+        geracaoNavegacaoRapida.invalidar()
         limparWebViewRapido()
         relogio.removeCallbacks(tiqueSessao)
         runOnUiThread {
@@ -1899,6 +2352,10 @@ class MainActivity : Activity() {
 
     /** Modo 2 nao guarda pagina carregada depois da leitura/sessao. */
     private fun limparWebViewRapido() {
+        // Invalida ja, de qualquer thread e mesmo sem WebView
+        // rapido criado: navegacao segurada esperando DNS (link/
+        // redirect do modo 2) nao carrega depois da limpeza.
+        geracaoNavegacaoRapida.invalidar()
         val rapido = webViewRapido ?: return
         runOnUiThread {
             try {
@@ -1924,11 +2381,17 @@ class MainActivity : Activity() {
 
     private fun atualizarTextoSessao() {
         if (!::textoSessao.isInitialized) return
+        val toques = if (sessao.toquesIncorporadosPermitidos) {
+            " · toques em janelas liberados"
+        } else {
+            ""
+        }
         textoSessao.text = if (sessao.semPrazo) {
-            "ligado — sem prazo, ate desligar (porta ${ControlServer.PORTA})"
+            "ligado — sem prazo, ate desligar (porta ${ControlServer.PORTA})$toques"
         } else {
             val restante = sessao.restanteMs(SystemClock.elapsedRealtime()) / 1000
-            "ligado — restam ${formatarRestante(restante)} (porta ${ControlServer.PORTA})"
+            "ligado — restam ${formatarRestante(restante)} " +
+                "(porta ${ControlServer.PORTA})$toques"
         }
     }
 
@@ -1937,11 +2400,13 @@ class MainActivity : Activity() {
     // Menu manual dele: salvar a pagina em PDF (imprimir comum ou
     // limpo de leitura), texto, HTML e links. So o toque fisico
     // dele nestes itens dispara qualquer uma delas. O servidor de
-    // controle nao tem comando para isso, e o clique remoto so
-    // clica em elemento da pagina via JS, nunca na interface
-    // nativa (sem clique por coordenadas). Um elemento da pagina
-    // com texto parecido ainda cai na confirmacao de clique
-    // sensivel (Logic.cliqueSensivel).
+    // controle nao tem comando para isso: o clique remoto clica
+    // em elemento da pagina via JS e o toque por coordenadas e
+    // despachado so dentro do WebView da aba ativa, nunca na
+    // interface nativa — barra, menu e ferramentas nao sao
+    // alcancaveis por nenhum dos dois. Um elemento da pagina com
+    // texto parecido ainda cai na confirmacao de clique sensivel
+    // (Logic.cliqueSensivel).
 
     private fun mostrarMenu() {
         val dialogo = Dialog(this)
@@ -2124,7 +2589,7 @@ class MainActivity : Activity() {
             compartilhar()
         }
         item(R.drawable.ic_recarregar, "Recarregar", "Busca a pagina de novo") {
-            webView.reload()
+            recarregarManual()
         }
 
         secao("Salvar para estudar")
@@ -2173,6 +2638,30 @@ class MainActivity : Activity() {
                 avisar("Ligue o Controle do Ginga na barra para abrir a sessao")
             }
         }
+
+        // Interruptor dos toques incorporados, direto no menu:
+        // aplica na hora, so com a sessao aberta.
+        val (caixaToquesMenu, interruptorToquesMenu) = caixaInterruptorToques(
+            ligadoInicial = sessao.toquesIncorporadosPermitidos,
+        )
+        caixaToquesMenu.setPadding(dp(8), dp(10), dp(4), dp(10))
+        interruptorToquesMenu.isEnabled = sessaoAberta
+        interruptorToquesMenu.setOnCheckedChangeListener { _, ligado ->
+            if (!sessao.ativa(SystemClock.elapsedRealtime())) {
+                interruptorToquesMenu.isChecked = false
+                avisar("Ligue o Controle do Ginga para permitir toques")
+            } else {
+                aplicarInterruptorToques(ligado)
+            }
+        }
+        folha.addView(caixaToquesMenu)
+        folha.addView(View(this).apply {
+            setBackgroundColor(corBorda)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+            ).apply { leftMargin = dp(64) }
+        })
+
         item(R.drawable.ic_registro, "Registro de acoes",
             "Tudo o que o Ginga fez, guardado no aparelho") { mostrarRegistro() }
 
@@ -2214,15 +2703,20 @@ class MainActivity : Activity() {
             avisar("Ja tem uma ferramenta rodando; espera terminar")
             return
         }
-        executorFerramentas.execute {
-            try {
-                acao()
-            } catch (e: Throwable) {
-                avisar("Falha em $nome")
-                registrar("Ferramenta manual falhou: $nome")
-            } finally {
-                ferramentaRodando.set(false)
+        try {
+            executorFerramentas.execute {
+                try {
+                    acao()
+                } catch (e: Throwable) {
+                    avisar("Falha em $nome")
+                    registrar("Ferramenta manual falhou: $nome")
+                } finally {
+                    ferramentaRodando.set(false)
+                }
             }
+        } catch (e: RejectedExecutionException) {
+            ferramentaRodando.set(false)
+            avisar("Ja tem uma ferramenta rodando; espera terminar")
         }
     }
 
@@ -2264,6 +2758,12 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
         webView.evaluateJavascript(script) { valor ->
+            // Teto antes de desembrulhar (HTML legitimo ja vem
+            // cortado em 2 MB no JS; o dobro e folga para escape).
+            if (Logic.respostaJsGrandeDemais(valor?.length, 4_500_000)) {
+                avisar("Nao consegui ler o HTML desta pagina")
+                return@evaluateJavascript
+            }
             val foto = try {
                 val objeto = JSONObject(desembrulharJs(valor))
                 Instantaneo(
@@ -2536,6 +3036,12 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
         webView.evaluateJavascript(script) { valor ->
+            // Teto antes de desembrulhar (200 resultados de ate
+            // 2 mil caracteres + href/src ficam muito abaixo).
+            if (Logic.respostaJsGrandeDemais(valor?.length, 2_000_000)) {
+                avisar("Nao consegui ler o resultado do seletor")
+                return@evaluateJavascript
+            }
             val resposta = try {
                 JSONObject(desembrulharJs(valor))
             } catch (e: Exception) {
@@ -2851,6 +3357,17 @@ class MainActivity : Activity() {
         val ultima = eventosPaginaUltimaEmissao[chave] ?: 0L
         val pendentes = (eventosPaginaPendentes[chave] ?: 0) + 1
         if (agora - ultima >= 60_000 || ultima == 0L) {
+            // Teto de chaves: host variado em massa nao faz o mapa
+            // crescer sem limite (expiradas saem primeiro, depois
+            // as mais antigas).
+            if (chave !in eventosPaginaUltimaEmissao) {
+                eventosPaginaUltimaEmissao.entries.removeIf {
+                    agora - it.value >= 60_000
+                }
+                Logic.garantirEspacoMapaTetado(
+                    eventosPaginaUltimaEmissao, chave,
+                )
+            }
             eventosPaginaUltimaEmissao[chave] = agora
             eventosPaginaPendentes.remove(chave)
             val hora = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date())
@@ -2860,15 +3377,30 @@ class MainActivity : Activity() {
             registroPagina.addLast(linha)
             while (registroPagina.size > 50) registroPagina.removeFirst()
         } else {
-            if (eventosPaginaPendentes.size > 256) eventosPaginaPendentes.clear()
-            eventosPaginaPendentes[chave] = pendentes
-            if (pendentes > 2) return
+            // Mesmo teto nos pendentes (e nos runnables de descarga
+            // agendados, um por chave/janela): alem do teto, o evento
+            // agregado novo e descartado em vez de limpar o mapa
+            // inteiro ou acumular sem limite. Contador tambem tem
+            // teto: spam dentro da janela nao estoura o Int.
+            if (chave !in eventosPaginaPendentes &&
+                eventosPaginaPendentes.size >=
+                Logic.MAX_EVENTOS_PAGINA_CHAVES
+            ) {
+                return
+            }
+            eventosPaginaPendentes[chave] = pendentes.coerceAtMost(10_000)
+            if (!Logic.deveAgendarDescargaEventos(pendentes)) return
             // Descarrega o contador depois da janela, mesmo sem
-            // evento novo (um agendamento por chave/janela).
+            // evento novo. So o primeiro suprimido agenda
+            // (pendentes == 1): um agendamento por chave/janela,
+            // nunca dois.
             relogio.postDelayed({
                 synchronized(this) {
                     val total = eventosPaginaPendentes.remove(chave) ?: 0
                     if (total > 0) {
+                        Logic.garantirEspacoMapaTetado(
+                            eventosPaginaUltimaEmissao, chave,
+                        )
                         eventosPaginaUltimaEmissao[chave] =
                             SystemClock.elapsedRealtime()
                         val hora = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
@@ -2965,19 +3497,32 @@ class MainActivity : Activity() {
     private val travaConfirmacao = ReentrantLock()
     private val confirmacoesNaFila = AtomicInteger(0)
 
-    private class ConfirmacaoPendente {
+    private inner class ConfirmacaoPendente {
         val trava = CountDownLatch(1)
         val resposta = AtomicReference(false)
         @Volatile var dialogo: Dialog? = null
+        // Cancelamento por sessao encerrada nao e "nao" do Sandro:
+        // o desfecho devolvido distingue os dois.
+        @Volatile var canceladaPorSessao: Boolean = false
+        // Desfecho ja devolvido (prazo/cancelamento): dialogo
+        // atrasado (marcador do toque) nao abre orfao depois.
+        @Volatile var encerrada: Boolean = false
         fun responder(valor: Boolean) {
             resposta.set(valor)
             trava.countDown()
         }
         fun cancelar() {
+            canceladaPorSessao = true
             resposta.set(false)
             trava.countDown()
             dialogo?.let { d ->
+                // O listener de dismiss e anulado para o
+                // cancelamento nao virar "nao" do Sandro; sem
+                // remover daqui, o dialogo ficava para sempre em
+                // dialogosAbertos (vazamento a cada sessao
+                // encerrada com confirmacao pendente).
                 d.setOnDismissListener(null)
+                dialogosAbertos.remove(d)
             }
         }
     }
@@ -2993,84 +3538,204 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Pergunta na tela e espera a resposta (thread do servidor).
+     * Serializada com teto de fila: lote nao empilha dialogos, e
+     * pedido alem do teto e recusado na hora com desfecho proprio.
+     * Encerrar/expirar a sessao cancela o dialogo pendente; sem
+     * resposta dentro do prazo (no maximo 60 s, sempre com margem
+     * para a resposta JSON sair antes do watchdog), o dialogo e
+     * dispensado e o desfecho e PRAZO_ESGOTADO — nunca silencio.
+     * Com geracao, a resposta so vale se a sessao for a mesma.
+     *
+     * [antesDePerguntar] roda na UI thread antes do dialogo (o
+     * toque mostra o marcador do ponto) e [aoTerminar] limpa
+     * depois, em qualquer desfecho.
+     */
     private fun confirmarNaTela(
         pergunta: String,
         geracao: Long? = null,
         deadlineMs: Long = System.currentTimeMillis() + 70_000,
-    ): Boolean {
-        if (geracao != null && !sessaoOk(geracao)) return false
+        antesDePerguntar: (() -> Unit)? = null,
+        atrasoDialogoMs: Long = 0,
+        aoTerminar: (() -> Unit)? = null,
+    ): Logic.ResultadoConfirmacao {
+        if (geracao != null && !sessaoOk(geracao)) {
+            return Logic.ResultadoConfirmacao.SESSAO_ENCERRADA
+        }
         if (confirmacoesNaFila.incrementAndGet() > 3) {
             confirmacoesNaFila.decrementAndGet()
             registrar("Confirmacao recusada: fila cheia")
-            return false
+            return Logic.ResultadoConfirmacao.FILA_CHEIA
         }
-        // Espera na fila com teto: passou do deadline do comando,
+        // Espera na fila com teto: passou do prazo util do comando,
         // recusa em vez de perguntar tarde demais.
-        val esperaMs = deadlineMs - System.currentTimeMillis()
-        val travou = try {
-            esperaMs > 0 && travaConfirmacao.tryLock(esperaMs, TimeUnit.MILLISECONDS)
-        } catch (e: InterruptedException) {
-            false
+        // Espera na fila em fatias curtas conferindo a geracao:
+        // fechar/vencer a sessao cancela tambem quem esta
+        // enfileirado, sem esperar o dialogo da frente terminar
+        // nem abrir dialogo orfao depois.
+        var travou = false
+        while (!travou) {
+            if (geracao != null && !sessaoOk(geracao)) {
+                confirmacoesNaFila.decrementAndGet()
+                return Logic.ResultadoConfirmacao.SESSAO_ENCERRADA
+            }
+            val esperaFilaMs = Logic.esperaConfirmacaoMs(
+                deadlineMs, System.currentTimeMillis(),
+            )
+            if (esperaFilaMs <= 0) break
+            travou = try {
+                travaConfirmacao.tryLock(
+                    minOf(esperaFilaMs, 250L), TimeUnit.MILLISECONDS,
+                )
+            } catch (e: InterruptedException) {
+                false
+            }
+            if (!travou && esperaFilaMs <= 250L) break
         }
         if (!travou) {
             confirmacoesNaFila.decrementAndGet()
             registrar("Confirmacao recusada: prazo do comando esgotado na fila")
-            return false
+            return Logic.ResultadoConfirmacao.PRAZO_ESGOTADO
         }
+        var pendenteRef: ConfirmacaoPendente? = null
         try {
-            if (Logic.prazoEstourado(deadlineMs, System.currentTimeMillis())) {
-                return false
+            if (Logic.esperaConfirmacaoMs(
+                    deadlineMs, System.currentTimeMillis(),
+                ) <= 0
+            ) {
+                return Logic.ResultadoConfirmacao.PRAZO_ESGOTADO
             }
-            if (geracao != null && !sessaoOk(geracao)) return false
+            if (geracao != null && !sessaoOk(geracao)) {
+                return Logic.ResultadoConfirmacao.SESSAO_ENCERRADA
+            }
             val pendente = ConfirmacaoPendente()
+            pendenteRef = pendente
             confirmacaoAtual = pendente
             runOnUiThread {
-                if (encerrada || (geracao != null && !sessaoOk(geracao))) {
+                try {
+                    if (encerrada || isFinishing || isDestroyed ||
+                        (geracao != null && !sessaoOk(geracao))
+                    ) {
+                        pendente.responder(false)
+                        return@runOnUiThread
+                    }
+                    antesDePerguntar?.invoke()
+                    val mostrar = Runnable {
+                        try {
+                            if (pendente.encerrada || encerrada ||
+                                isFinishing || isDestroyed ||
+                                (geracao != null && !sessaoOk(geracao))
+                            ) {
+                                pendente.responder(false)
+                                return@Runnable
+                            }
+                            val dialogo = dialogoPadrao(
+                                titulo = "Confirmar acao",
+                                mensagem = pergunta,
+                                botoes = listOf(
+                                    Triple("Nao", false) {
+                                        pendente.responder(false)
+                                    },
+                                    Triple("Sim", true) {
+                                        pendente.responder(true)
+                                    },
+                                ),
+                                // Voltar durante a confirmacao = "Nao",
+                                // sem navegar atras do dialogo.
+                                aoCancelar = { pendente.responder(false) },
+                            )
+                            dialogo.setCancelable(true)
+                            dialogo.setCanceledOnTouchOutside(false)
+                            pendente.dialogo = dialogo
+                            mostrarDialogo(dialogo)
+                            // mostrarDialogo recusa em silencio com a
+                            // Activity morrendo: nao espera o prazo
+                            // inteiro por um dialogo que nao abriu.
+                            if (!dialogo.isShowing) pendente.responder(false)
+                        } catch (e: Exception) {
+                            pendente.responder(false)
+                        }
+                    }
+                    if (atrasoDialogoMs > 0) {
+                        relogio.postDelayed(mostrar, atrasoDialogoMs)
+                    } else {
+                        mostrar.run()
+                    }
+                } catch (e: Exception) {
                     pendente.responder(false)
-                    return@runOnUiThread
                 }
-                val dialogo = dialogoPadrao(
-                    titulo = "Confirmar acao",
-                    mensagem = pergunta,
-                    botoes = listOf(
-                        Triple("Nao", false) { pendente.responder(false) },
-                        Triple("Sim", true) { pendente.responder(true) },
-                    ),
-                    // Voltar durante a confirmacao = "Nao", sem
-                    // navegar atras do dialogo.
-                    aoCancelar = { pendente.responder(false) },
-                )
-                dialogo.setCancelable(true)
-                dialogo.setCanceledOnTouchOutside(false)
-                pendente.dialogo = dialogo
-                mostrarDialogo(dialogo)
             }
-            // Sem resposta em 60s (ou no deadline) = nao, e o
-            // dialogo sai da tela.
-            val esperaRespostaMs = minOf(
-                60_000L,
-                (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L),
+            // Sem resposta no prazo = desfecho proprio, dialogo fora.
+            val esperaRespostaMs = Logic.esperaConfirmacaoMs(
+                deadlineMs, System.currentTimeMillis(),
             )
-            val respondeu = pendente.trava.await(esperaRespostaMs, TimeUnit.MILLISECONDS)
+            val respondeu = esperaRespostaMs > 0 &&
+                pendente.trava.await(esperaRespostaMs, TimeUnit.MILLISECONDS)
             if (!respondeu) {
                 runOnUiThread {
                     try { pendente.dialogo?.dismiss() } catch (e: Exception) { }
                 }
-                return false
+                registrar("Confirmacao sem resposta dentro do prazo")
+                return Logic.ResultadoConfirmacao.PRAZO_ESGOTADO
             }
-            // Sessao trocou/encerrou enquanto esperava: nao vale.
-            if (geracao != null && !sessaoOk(geracao)) return false
-            return pendente.resposta.get()
+            if (pendente.canceladaPorSessao ||
+                (geracao != null && !sessaoOk(geracao))
+            ) {
+                return Logic.ResultadoConfirmacao.SESSAO_ENCERRADA
+            }
+            return if (pendente.resposta.get()) {
+                Logic.ResultadoConfirmacao.APROVADO
+            } else {
+                Logic.ResultadoConfirmacao.NEGADO
+            }
         } finally {
-            confirmacaoAtual = null
+            // Marca antes de soltar a trava: runnable atrasado do
+            // dialogo confere e nao abre orfao. So a propria
+            // pendente, nunca a seguinte.
+            pendenteRef?.encerrada = true
+            if (confirmacaoAtual === pendenteRef) confirmacaoAtual = null
             travaConfirmacao.unlock()
             confirmacoesNaFila.decrementAndGet()
+            if (aoTerminar != null) {
+                runOnUiThread {
+                    try { aoTerminar() } catch (e: Exception) { }
+                }
+            }
         }
     }
 
-    /** Confirmacao assincrona, para callbacks do WebView. */
-    private fun threadConfirmacao(pergunta: String, aoResponder: (Boolean) -> Unit) {
-        Thread { aoResponder(confirmarNaTela(pergunta)) }.start()
+    /** JSON de erro a partir do desfecho da confirmacao. */
+    private fun erroConfirmacao(
+        resultado: Logic.ResultadoConfirmacao,
+        acaoNegada: String,
+    ): JSONObject {
+        val (erro, tipo) = Logic.erroConfirmacao(resultado, acaoNegada)
+            ?: ("confirmacao negada" to "confirmacao_negada")
+        return JSONObject().put("ok", false)
+            .put("erro", erro).put("erro_tipo", tipo)
+    }
+
+    /**
+     * Confirmacao assincrona, para callbacks do WebView. Devolve
+     * o desfecho inteiro (nao so sim/nao) para o registro nao
+     * falsear fila/prazo/sessao como negado; com geracao, fechar
+     * a sessao cancela tambem quem esta enfileirado.
+     */
+    private fun threadConfirmacao(
+        pergunta: String,
+        geracao: Long? = null,
+        aoResponder: (Logic.ResultadoConfirmacao) -> Unit,
+    ) {
+        try {
+            executorConfirmacoes.execute {
+                aoResponder(confirmarNaTela(pergunta, geracao))
+            }
+        } catch (e: RejectedExecutionException) {
+            // Fila de confirmacao cheia: desfecho proprio, sem
+            // criar thread nova esperando.
+            aoResponder(Logic.ResultadoConfirmacao.FILA_CHEIA)
+        }
     }
 
     // ----------------------------------------------------- comandos
@@ -3078,7 +3743,7 @@ class MainActivity : Activity() {
     private fun executarComando(
         pedido: JSONObject,
         geracao: Long,
-        deadlineMs: Long = System.currentTimeMillis() + 180_000,
+        deadlineMs: Long,
     ): JSONObject {
         val comando = pedido.optString("cmd")
         // Lista fechada: ferramenta manual do Sandro nao e comando.
@@ -3109,25 +3774,40 @@ class MainActivity : Activity() {
                     .put("erro", "prazo do comando esgotado esperando na fila")
             }
             return when (comando) {
-                "abrir" -> abrir(pedido, geracao)
-                "voltar" -> navegar(geracao) { if (webView.canGoBack()) webView.goBack() }
-                "avancar" -> navegar(geracao) { if (webView.canGoForward()) webView.goForward() }
-                "recarregar" -> navegar(geracao) { webView.reload() }
-                "ler" -> lerVisivel(Logic.limitarMax(pedido.optInt("max", 6000)), geracao)
-                "extrair" -> extrairComEscalada(pedido, geracao)
-                "ler_rapido" -> lerRapidoComEscalada(pedido, geracao)
+                "abrir" -> abrir(pedido, geracao, deadlineMs)
+                "voltar" -> navegar(geracao, deadlineMs) { view ->
+                    if (view.canGoBack()) view.goBack()
+                }
+                "avancar" -> navegar(geracao, deadlineMs) { view ->
+                    if (view.canGoForward()) view.goForward()
+                }
+                "recarregar" -> navegar(geracao, deadlineMs) { view ->
+                    view.reload()
+                }
+                "ler" -> lerVisivel(
+                    Logic.limitarMax(pedido.optInt("max", 6000)),
+                    geracao, deadlineMs,
+                )
+                "extrair" -> extrairComEscalada(pedido, geracao, deadlineMs)
+                "ler_rapido" -> lerRapidoComEscalada(pedido, geracao, deadlineMs)
                 "clicar" -> clicar(pedido, geracao, deadlineMs)
                 "digitar" -> digitar(pedido, geracao, deadlineMs)
-                "rolar" -> rolar(pedido, geracao)
-                "captura" -> captura(geracao)
-                "esperar" -> esperar(pedido, geracao)
+                "rolar" -> rolar(pedido, geracao, deadlineMs)
+                "captura" -> captura(geracao, deadlineMs)
+                "tocar" -> tocar(pedido, geracao, deadlineMs)
+                "esperar" -> esperar(pedido, geracao, deadlineMs)
                 "enviar" -> enviarFormulario(geracao, deadlineMs = deadlineMs)
                 else -> JSONObject().put("ok", false).put("erro", "comando desconhecido")
             }
+        } catch (e: StackOverflowError) {
+            registrar("Comando falhou: $comando")
+            return JSONObject().put("ok", false).put("erro", "falha interna")
+                .put("erro_tipo", "falha_interna")
         } catch (e: Exception) {
             // Generico ao chamador, sem mensagem interna.
             registrar("Comando falhou: $comando")
             return JSONObject().put("ok", false).put("erro", "falha interna")
+                .put("erro_tipo", "falha_interna")
         } finally {
             travaComandos.unlock()
         }
@@ -3145,45 +3825,91 @@ class MainActivity : Activity() {
             .put("abas", contagemAbasCache)
             .put("aba_ativa", indiceAtivaCache + 1)
             .put("nucleo_rust", Core.nativoCarregado())
+            .put(
+                "toques_incorporados_sem_confirmacao",
+                sessao.toquesIncorporadosPermitidos,
+            )
     }
 
-    private fun abrir(pedido: JSONObject, geracao: Long): JSONObject {
+    private fun abrir(pedido: JSONObject, geracao: Long, deadlineMs: Long): JSONObject {
         val url = Logic.normalizarEndereco(pedido.optString("url"))
         if (!Logic.urlPermitida(url) || !dnsPublicoComCache(url)) {
+            // Tentativa bloqueada antes de carregar: invalida a
+            // segurada da aba ativa, como no endereco manual.
+            // Sessao que morreu durante a checagem de DNS nao
+            // cancela segurada manual do Sandro.
+            if (sessaoOk(geracao)) invalidarSeguradaAtiva()
             return JSONObject().put("ok", false).put("erro_tipo", "bloqueio")
                 .put("erro", "URL fora do permitido (so http/https publico)")
         }
         if (!sessaoOk(geracao)) return erroSessao()
+        val abaAlvo = abaAtiva
+        val viewAlvo = abaAlvo.view
+        // loadUrl postado recheca sessao/deadline/cancelamento
+        // dentro do runnable: nao abre orfao depois da falha.
+        val postagem = executarNaUiSeVale(
+            geracao, deadlineMs,
+            aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+        ) {
+            // LoadUrl direto de comando e navegacao nova: cancela
+            // a segurada esperando DNS desta aba.
+            abaAlvo.geracaoNavegacao.novaNavegacao()
+            viewAlvo.loadUrl(url)
+        }
+        erroPostagem(postagem, "abertura")?.let { return it }
         registrar("Ginga abriu ${Logic.urlParaRegistro(url)}")
-        runOnUiThread { webView.loadUrl(url) }
-        esperarCarregar(Logic.limitarTimeoutMs(pedido.optLong("timeout_ms", 20_000)))
+        esperarCarregar(Logic.limitarTimeoutMs(pedido.optLong("timeout_ms", 20_000)), deadlineMs)
         return JSONObject().put("ok", true).put("modo", 3)
             .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
             .put("titulo", tituloAtual.take(300))
             .put("carregando", carregando)
     }
 
-    private fun navegar(geracao: Long, acao: () -> Unit): JSONObject {
+    private fun navegar(geracao: Long, deadlineMs: Long, acao: (WebView) -> Unit): JSONObject {
         if (!sessaoOk(geracao)) return erroSessao()
-        runOnUiThread(acao)
-        esperarCarregar(15_000)
+        val abaAlvo = abaAtiva
+        val viewAlvo = abaAlvo.view
+        val postagem = executarNaUiSeVale(
+            geracao, deadlineMs,
+            aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+        ) {
+            abaAlvo.geracaoNavegacao.novaNavegacao()
+            acao(viewAlvo)
+        }
+        erroPostagem(postagem, "navegacao")?.let { return it }
+        esperarCarregar(15_000, deadlineMs)
         registrar("Ginga navegou para ${Logic.urlParaRegistro(urlAtual)}")
         return JSONObject().put("ok", true)
             .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
             .put("titulo", tituloAtual.take(300))
     }
 
-    private fun esperarCarregar(timeoutMs: Long) {
-        val fim = System.currentTimeMillis() + timeoutMs
-        // Da um instante para o carregamento comecar.
-        Thread.sleep(350)
+    /**
+     * Espera a pagina carregar, sem cruzar o deadline do comando
+     * menos a margem de resposta: depois de uma acao que ja
+     * aconteceu (toque, clique, envio), estourar o prazo e
+     * devolver 504 faria o cliente repetir a acao. Todo comando
+     * carrega o deadline real; nao ha caminho sem deadline.
+     */
+    private fun esperarCarregar(
+        timeoutMs: Long,
+        deadlineMs: Long,
+    ) {
+        val esperaMs = Logic.esperaAteDeadlineMs(
+            timeoutMs, deadlineMs, System.currentTimeMillis(),
+        )
+        val fim = System.currentTimeMillis() + esperaMs
+        // Da um instante para o carregamento comecar, se couber.
+        if (esperaMs > 350) Thread.sleep(350)
         while (carregando && System.currentTimeMillis() < fim) {
-            Thread.sleep(200)
+            Thread.sleep(minOf(200L, fim - System.currentTimeMillis()).coerceAtLeast(1L))
         }
     }
 
     /** Modo 1 (Rust) com subida automatica para o modo 2 se falhar. */
-    private fun extrairComEscalada(pedido: JSONObject, geracao: Long): JSONObject {
+    private fun extrairComEscalada(
+        pedido: JSONObject, geracao: Long, deadlineMs: Long,
+    ): JSONObject {
         val url = Logic.normalizarEndereco(pedido.optString("url"))
         val max = Logic.limitarMax(pedido.optInt("max", 6000))
         if (!Logic.urlPermitida(url)) {
@@ -3192,7 +3918,13 @@ class MainActivity : Activity() {
                 .put("erro", "URL fora do permitido (so http/https publico)")
         }
         if (!sessaoOk(geracao)) return erroSessao()
+        if (Logic.deadlineUtilEstourado(deadlineMs, System.currentTimeMillis())) {
+            return erroPrazo("extracao nao comecou")
+        }
         registrar("Ginga extraiu (modo 1) ${Logic.urlParaRegistro(url)}")
+        // Limite: a chamada do modo 1 ja em curso (rede/Rust) nao
+        // e interrompida no meio; o que nao acontece e escalar
+        // para o modo 2 depois do prazo/sessao encerrada.
         val resultado = Core.extrair(url, max)
         if (resultado.optBoolean("ok") || !pedido.optBoolean("escalar", true) ||
             resultado.optString("erro_tipo") == "bloqueio"
@@ -3200,59 +3932,90 @@ class MainActivity : Activity() {
             return resultado
         }
         if (!sessaoOk(geracao)) return erroSessao()
-        val modo2 = lerRapido(url, max, geracao)
+        if (Logic.deadlineUtilEstourado(deadlineMs, System.currentTimeMillis())) {
+            return erroPrazo("escalada para o modo 2 nao comecou")
+        }
+        val modo2 = lerRapido(url, max, geracao, deadlineMs)
         modo2.put("escalou_de", "modo 1 sem texto")
         return modo2
     }
 
     /** Modo 2 com subida para o modo 3 se o texto vier vazio. */
-    private fun lerRapidoComEscalada(pedido: JSONObject, geracao: Long): JSONObject {
+    private fun lerRapidoComEscalada(
+        pedido: JSONObject, geracao: Long, deadlineMs: Long,
+    ): JSONObject {
         val url = Logic.normalizarEndereco(pedido.optString("url"))
         val max = Logic.limitarMax(pedido.optInt("max", 6000))
         if (!Logic.urlPermitida(url)) {
+            // Tentativa bloqueada antes de carregar no modo 2:
+            // invalida a segurada rapida anterior.
+            if (sessaoOk(geracao)) geracaoNavegacaoRapida.invalidar()
             return JSONObject().put("ok", false).put("modo", 2)
                 .put("erro_tipo", "bloqueio")
                 .put("erro", "URL fora do permitido (so http/https publico)")
         }
-        val resultado = lerRapido(url, max, geracao)
+        val resultado = lerRapido(url, max, geracao, deadlineMs)
         if (!resultado.optBoolean("ok")) return resultado
         val texto = resultado.optJSONObject("pagina")?.optString("texto").orEmpty()
         if (texto.length >= 120 || !pedido.optBoolean("escalar", true)) {
             return resultado
         }
         if (!sessaoOk(geracao)) return erroSessao()
+        if (Logic.deadlineUtilEstourado(deadlineMs, System.currentTimeMillis())) {
+            return erroPrazo("escalada para o modo 3 nao comecou")
+        }
         registrar("Modo 2 veio vazio; subindo para interacao visivel (modo 3)")
-        val abertura = abrir(JSONObject().put("url", url), geracao)
-        val leitura = lerVisivel(max, geracao)
+        // Deadline real da escalada: abrir sem deadline
+        // (MAX_VALUE) deixava a abertura orfa apos o 504.
+        val abertura = abrir(JSONObject().put("url", url), geracao, deadlineMs)
+        if (!abertura.optBoolean("ok")) return abertura
+        val leitura = lerVisivel(max, geracao, deadlineMs)
         leitura.put("escalou_de", "modo 2 sem texto")
         leitura.put("abertura", abertura)
         return leitura
     }
 
     /** Modo 2: WebView fora da tela, sem imagens/midia/fontes/rastreadores. */
-    private fun lerRapido(url: String, max: Int, geracao: Long): JSONObject {
+    private fun lerRapido(
+        url: String, max: Int, geracao: Long, deadlineMs: Long,
+    ): JSONObject {
         if (!Logic.urlPermitida(url) || !dnsPublicoComCache(url)) {
+            if (sessaoOk(geracao)) geracaoNavegacaoRapida.invalidar()
             return JSONObject().put("ok", false).put("modo", 2)
                 .put("erro_tipo", "bloqueio")
                 .put("erro", "URL fora do permitido (so http/https publico)")
         }
         if (!sessaoOk(geracao)) return erroSessao()
-        registrar("Ginga leu rapido (modo 2) ${Logic.urlParaRegistro(url)}")
-        val trava = CountDownLatch(1)
-        runOnUiThread {
+        // loadUrl do modo 2 recheca sessao/deadline/cancelamento
+        // dentro do runnable, como o da aba visivel.
+        val postagem = executarNaUiSeVale(geracao, deadlineMs) {
             val rapido = webViewRapido ?: criarWebViewRapido().also { webViewRapido = it }
             carregandoRapido = true
+            // LoadUrl direto do modo 2 e navegacao nova: cancela a
+            // segurada esperando DNS da leitura anterior.
+            geracaoNavegacaoRapida.novaNavegacao()
             rapido.loadUrl(url)
-            trava.countDown()
         }
-        trava.await(5, TimeUnit.SECONDS)
-        val fim = System.currentTimeMillis() + 25_000
-        Thread.sleep(350)
+        erroPostagem(postagem, "leitura rapida")?.let {
+            limparWebViewRapido()
+            return it.put("modo", 2)
+        }
+        registrar("Ginga leu rapido (modo 2) ${Logic.urlParaRegistro(url)}")
+        val fim = System.currentTimeMillis() + Logic.esperaAteDeadlineMs(
+            25_000, deadlineMs, System.currentTimeMillis(),
+        )
+        if (fim > System.currentTimeMillis()) Thread.sleep(350)
         while (carregandoRapido && System.currentTimeMillis() < fim) {
-            Thread.sleep(200)
+            Thread.sleep(
+                minOf(200L, fim - System.currentTimeMillis()).coerceAtLeast(1L)
+            )
         }
+        val viewRapido = webViewRapido
         val pagina = try {
-            avaliarJs(webViewRapido, JS_EXTRAIR(max))
+            avaliarJs(
+                viewRapido, JS_EXTRAIR(max), geracao, deadlineMs,
+                aindaVale = { webViewRapido === viewRapido },
+            )
         } finally {
             // Leitura terminou: para e esvazia a pagina do modo 2.
             limparWebViewRapido()
@@ -3261,11 +4024,18 @@ class MainActivity : Activity() {
             limparMapa()
             return JSONObject().put("ok", false).put("modo", 2)
                 .put("erro", pagina.optString("erro", "leitura da pagina falhou"))
+                .put(
+                    "erro_tipo",
+                    pagina.optString("erro_tipo", "falha_interna"),
+                )
         }
-        guardarMapa(pagina, 2, url)
+        // Saneia ANTES de guardar o mapa: mapa nao guarda elemento
+        // alem do teto nem rotulo sem teto de pagina hostil.
+        val saneada = sanitizarPagina(pagina, modo = 2, maxTexto = max)
+        guardarMapa(saneada, 2, url, abaId = -1L)
         return JSONObject().put("ok", true).put("modo", 2)
             .put("url", Logic.urlSemUserinfoFragmento(url))
-            .put("pagina", sanitizarPagina(pagina))
+            .put("pagina", saneada)
     }
 
     private fun criarWebViewRapido(): WebView {
@@ -3305,6 +4075,24 @@ class MainActivity : Activity() {
                 if (pedido?.isForMainFrame == true) carregandoRapido = false
             }
 
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?,
+                handler: HttpAuthHandler?,
+                host: String?,
+                realm: String?,
+            ) {
+                handler?.cancel()
+                carregandoRapido = false
+            }
+
+            override fun onReceivedClientCertRequest(
+                view: WebView?,
+                pedido: android.webkit.ClientCertRequest?,
+            ) {
+                pedido?.cancel()
+                carregandoRapido = false
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 pedido: WebResourceRequest?,
@@ -3342,52 +4130,144 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Teto/esquema no que a leitura devolve: titulo, URL sem
-     * userinfo/fragmento, href so http/https com teto. O JS ja
-     * nunca devolve value de campo; aqui e o cinto.
+     * Teto/esquema no que a leitura devolve, com lista fechada de
+     * campos: titulo, URL sem userinfo/fragmento, texto ate o max
+     * pedido, ate MAX_ELEMENTOS_PAGINA elementos com campos
+     * tetados e href so http/https. Pagina hostil que adultera
+     * JSON.stringify/slice pode devolver texto/elementos/campo
+     * gigante ou campo desconhecido enorme: aqui corta e sinaliza
+     * (truncado/elementos_truncado), nunca repassa sem teto. O JS
+     * ja nunca devolve value de campo; aqui e o cinto.
      */
-    private fun sanitizarPagina(pagina: JSONObject): JSONObject {
-        pagina.put("titulo", pagina.optString("titulo").take(300))
-        pagina.put("url", Logic.urlSemUserinfoFragmento(pagina.optString("url")))
-        val elementos = pagina.optJSONArray("elementos")
-        if (elementos != null) {
-            for (i in 0 until elementos.length()) {
-                val item = elementos.optJSONObject(i) ?: continue
-                item.put("texto", item.optString("texto").take(80))
-                val href = item.optString("href")
-                if (href.isNotBlank()) {
-                    if (Logic.hrefPermitido(href)) {
-                        item.put("href", Logic.urlSemUserinfoFragmento(href))
-                    } else {
-                        item.remove("href")
-                    }
+    private fun sanitizarPagina(
+        pagina: JSONObject,
+        modo: Int = 3,
+        maxTexto: Int = 6_000,
+    ): JSONObject {
+        val (texto, textoTruncadoAqui) = Logic.limitarTextoPagina(
+            pagina.optString("texto"), maxTexto,
+        )
+        val elementosBrutos = pagina.optJSONArray("elementos")
+        val totalElementos = elementosBrutos?.length() ?: 0
+        val elementos = org.json.JSONArray()
+        if (elementosBrutos != null) {
+            for (i in 0 until totalElementos) {
+                if (elementos.length() >= Logic.MAX_ELEMENTOS_PAGINA) break
+                val bruto = elementosBrutos.optJSONObject(i) ?: continue
+                val item = JSONObject()
+                    .put("id", bruto.optString("id").take(20))
+                    .put("tipo", bruto.optString("tipo").take(30))
+                    .put("texto", bruto.optString("texto").take(80))
+                    .put("na_tela", bruto.optBoolean("na_tela"))
+                val href = bruto.optString("href").take(2_048)
+                if (href.isNotBlank() && Logic.hrefPermitido(href)) {
+                    item.put("href", Logic.urlSemUserinfoFragmento(href))
                 }
-                item.remove("value")
+                bruto.optString("campo").take(30).takeIf { it.isNotBlank() }
+                    ?.let { item.put("campo", it) }
+                bruto.optString("dica").take(60).takeIf { it.isNotBlank() }
+                    ?.let { item.put("dica", it) }
+                elementos.put(item)
             }
         }
-        return pagina
+        // Janelas incorporadas: contagens saneadas e dica de
+        // captura+tocar quando ha janela visivel nao enxergada (ou
+        // contagem truncada sem visivel ate o teto). Campo sempre
+        // presente, mesmo se o JS nao trouxer. "sem_acesso" e o
+        // rotulo honesto: contentDocument nulo pode ser outra
+        // origem, janela isolada por sandbox ou documento ainda
+        // inacessivel; "outra_origem" fica como apelido do mesmo
+        // numero, por compatibilidade.
+        val janelas = pagina.optJSONObject("janelas_incorporadas")
+            ?: JSONObject()
+        val visiveis = Logic.limitarContagemJanelas(janelas.optInt("visiveis"))
+        val semAcesso = Logic.limitarContagemJanelas(
+            janelas.optInt("sem_acesso", janelas.optInt("outra_origem"))
+        ).coerceAtMost(visiveis)
+        val contagemTruncada = janelas.optBoolean("contagem_truncada")
+        val saneadas = JSONObject()
+            .put(
+                "total",
+                Logic.limitarContagemJanelas(janelas.optInt("total"))
+                    .coerceAtLeast(visiveis),
+            )
+            .put("visiveis", visiveis)
+            .put("sem_acesso", semAcesso)
+            .put("outra_origem", semAcesso)
+            .put("mesma_origem", visiveis - semAcesso)
+            .put("contagem_truncada", contagemTruncada)
+        Logic.dicaJanelasIncorporadas(
+            visiveis, semAcesso,
+            modoRapido = modo == 2,
+            contagemTruncada = contagemTruncada,
+        )?.let { dica ->
+            saneadas.put("dica", dica)
+        }
+        return JSONObject()
+            .put("titulo", pagina.optString("titulo").take(300))
+            .put(
+                "url",
+                Logic.urlSemUserinfoFragmento(
+                    pagina.optString("url").take(2_048)
+                ),
+            )
+            .put("texto", texto)
+            .put(
+                "texto_total",
+                pagina.optInt("texto_total").coerceIn(0, 10_000_000)
+                    .coerceAtLeast(texto.length),
+            )
+            .put(
+                "truncado",
+                pagina.optBoolean("truncado") || textoTruncadoAqui,
+            )
+            .put("elementos", elementos)
+            .put(
+                "elementos_truncado",
+                Logic.elementosPaginaTruncados(
+                    totalElementos,
+                    pagina.optBoolean("elementos_truncado"),
+                ),
+            )
+            .put("janelas_incorporadas", saneadas)
     }
 
     /** Modo 3: leitura da pagina visivel, com IDs curtos de elemento. */
-    private fun lerVisivel(max: Int, geracao: Long): JSONObject {
+    private fun lerVisivel(max: Int, geracao: Long, deadlineMs: Long): JSONObject {
         if (!sessaoOk(geracao)) return erroSessao()
-        registrar("Ginga leu a pagina visivel ${Logic.urlParaRegistro(urlAtual)}")
-        val pagina = avaliarJs(webView, JS_EXTRAIR(max))
+        // Aba, view e URL capturados na decisao: o JS recheca a aba
+        // dentro do runnable e o mapa de IDs fica vinculado a ESTA
+        // aba/URL, nao a que estiver ativa quando a resposta voltar
+        // (trocar de aba no meio nao cola os IDs na aba errada).
+        val abaAlvo = abaAtiva
+        val viewAlvo = abaAlvo.view
+        val urlAlvo = abaAlvo.url
+        val pagina = avaliarJs(
+            viewAlvo, JS_EXTRAIR(max), geracao, deadlineMs,
+            aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+        )
         if (pagina.has("erro") || !pagina.has("elementos")) {
             limparMapa()
             return JSONObject().put("ok", false).put("modo", 3)
                 .put("erro", pagina.optString("erro", "leitura da pagina falhou"))
+                .put(
+                    "erro_tipo",
+                    pagina.optString("erro_tipo", "falha_interna"),
+                )
         }
-        guardarMapa(pagina, 3, urlAtual)
+        registrar("Ginga leu a pagina visivel ${Logic.urlParaRegistro(urlAlvo)}")
+        val saneada = sanitizarPagina(pagina, modo = 3, maxTexto = max)
+        guardarMapa(saneada, 3, urlAlvo, abaId = abaAlvo.id)
         return JSONObject().put("ok", true).put("modo", 3)
-            .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
-            .put("pagina", sanitizarPagina(pagina))
+            .put("url", Logic.urlSemUserinfoFragmento(urlAlvo))
+            .put("pagina", saneada)
     }
 
     private fun limparMapa() {
         mapaElementos = emptyMap()
         origemMapa = 3
         urlMapa = ""
+        abaMapa = -1L
     }
 
     /**
@@ -3399,7 +4279,14 @@ class MainActivity : Activity() {
             (id in mapaElementos && urlMapa == urlAtual &&
                 abaMapa == estadoAbas.ativaId)
 
-    private fun guardarMapa(pagina: JSONObject, origem: Int, url: String) {
+    /**
+     * Guarda o mapa vinculado a aba/URL capturadas na leitura
+     * ([abaId] -1 no modo 2, que nao e aba nenhuma): id so vale
+     * onde foi lido.
+     */
+    private fun guardarMapa(
+        pagina: JSONObject, origem: Int, url: String, abaId: Long,
+    ) {
         val elementos = pagina.optJSONArray("elementos")
         if (elementos == null) {
             limparMapa()
@@ -3407,16 +4294,18 @@ class MainActivity : Activity() {
         }
         val mapa = mutableMapOf<String, String>()
         for (i in 0 until elementos.length()) {
+            if (mapa.size >= Logic.MAX_ELEMENTOS_PAGINA) break
             val item = elementos.optJSONObject(i) ?: continue
             // Rotulo guardado: texto, ou a dica (placeholder) do
             // campo — e contra ele que a transferencia confere.
-            mapa[item.optString("id")] = item.optString("texto")
-                .ifBlank { item.optString("dica") }
+            mapa[item.optString("id").take(20)] =
+                item.optString("texto").take(80)
+                    .ifBlank { item.optString("dica").take(60) }
         }
         mapaElementos = mapa
         origemMapa = origem
         urlMapa = url
-        abaMapa = estadoAbas.ativaId
+        abaMapa = abaId
     }
 
     /**
@@ -3426,30 +4315,70 @@ class MainActivity : Activity() {
      * Devolve false se a sessao caiu ou o destino foi bloqueado.
      */
     /**
-     * Resultado da transferencia: [ok] falso = sessao/bloqueio;
+     * Resultado da transferencia: [ok] falso = sessao/bloqueio/
+     * prazo (com [falha] tipada para devolver ao cliente);
      * [rotuloGuardado] nao-nulo = houve transferencia e o rotulo
      * real tem de bater com o da leitura do modo 2.
+     *
+     * Limite declarado: mesma URL nao prova mesmo conteudo. Se a
+     * pagina trocou o conteudo sob a mesma URL entre a leitura do
+     * modo 2 e a acao (SPA, sessao, teste A/B), a transferencia
+     * rele o DOM atual e confere o rotulo — rotulo igual nao prova
+     * mesmo elemento nem mesmo destino. A confirmacao sobre o
+     * elemento real cobre a acao sensivel; a nao-sensivel pode
+     * acertar elemento homonimo trocado. Idem id do modo 3 na
+     * mesma aba/URL.
      */
-    private data class Transferencia(val ok: Boolean, val rotuloGuardado: String?)
+    private data class Transferencia(
+        val ok: Boolean,
+        val rotuloGuardado: String?,
+        val falha: JSONObject? = null,
+    )
 
-    private fun prepararIdVisivel(id: String, geracao: Long): Transferencia {
+    private fun prepararIdVisivel(
+        id: String, geracao: Long, deadlineMs: Long,
+    ): Transferencia {
         if (id.isBlank() || origemMapa != 2 || urlMapa.isBlank()) {
             return Transferencia(true, null)
         }
         val guardado = mapaElementos[id].orEmpty()
         if (!Logic.urlPermitida(urlMapa) || !dnsPublicoComCache(urlMapa)) {
-            return Transferencia(false, null)
+            return Transferencia(
+                false, null,
+                JSONObject().put("ok", false).put("erro_tipo", "bloqueio")
+                    .put("erro", "URL fora do permitido (so http/https publico)"),
+            )
         }
-        if (!sessaoOk(geracao)) return Transferencia(false, null)
+        if (!sessaoOk(geracao)) return Transferencia(false, null, erroSessao())
         if (urlAtual != urlMapa) {
+            val abaAlvo = abaAtiva
+            val viewAlvo = abaAlvo.view
+            val destino = urlMapa
+            // loadUrl da transferencia recheca dentro do
+            // runnable: nao carrega orfao apos falha/sessao.
+            val postagem = executarNaUiSeVale(
+                geracao, deadlineMs,
+                aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+            ) {
+                abaAlvo.geracaoNavegacao.novaNavegacao()
+                viewAlvo.loadUrl(destino)
+            }
+            erroPostagem(postagem, "transferencia")?.let {
+                return Transferencia(false, null, it)
+            }
             registrar("Transferindo acao do modo 2 para a tela visivel")
-            runOnUiThread { webView.loadUrl(urlMapa) }
-            esperarCarregar(20_000)
+            esperarCarregar(20_000, deadlineMs)
         }
-        if (!sessaoOk(geracao)) return Transferencia(false, null)
-        val leitura = lerVisivel(Logic.limitarMax(6000), geracao)
-        if (!leitura.optBoolean("ok")) return Transferencia(false, null)
-        return Transferencia(sessaoOk(geracao), guardado)
+        if (!sessaoOk(geracao)) return Transferencia(false, null, erroSessao())
+        val leitura = lerVisivel(Logic.limitarMax(6000), geracao, deadlineMs)
+        if (!leitura.optBoolean("ok")) {
+            return Transferencia(false, null, leitura)
+        }
+        return if (sessaoOk(geracao)) {
+            Transferencia(true, guardado)
+        } else {
+            Transferencia(false, null, erroSessao())
+        }
     }
 
     /**
@@ -3467,7 +4396,7 @@ class MainActivity : Activity() {
     private fun clicar(
         pedido: JSONObject,
         geracao: Long,
-        deadlineMs: Long = System.currentTimeMillis() + 180_000,
+        deadlineMs: Long,
     ): JSONObject {
         val id = pedido.optString("id").take(20)
         val texto = pedido.optString("texto").take(200)
@@ -3478,13 +4407,29 @@ class MainActivity : Activity() {
             return JSONObject().put("ok", false)
                 .put("erro", "id nao e desta aba/pagina; releia a pagina")
         }
-        val transferencia = prepararIdVisivel(id, geracao)
-        if (!transferencia.ok) return erroSessao()
+        val transferencia = prepararIdVisivel(id, geracao, deadlineMs)
+        if (!transferencia.ok) return transferencia.falha ?: erroSessao()
         val abaAlvo = abaAtiva
-        val alvo = avaliarJs(abaAlvo.view, JS_RESOLVER_CLIQUE(id, texto))
+        val viewAlvo = abaAlvo.view
+        val alvo = avaliarJs(
+            viewAlvo, JS_RESOLVER_CLIQUE(id, texto), geracao, deadlineMs,
+            aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+        )
         if (!alvo.optBoolean("ok")) {
-            return JSONObject().put("ok", false)
-                .put("erro", alvo.optString("erro", "elemento nao encontrado"))
+            val erro = alvo.optString("erro", "elemento nao encontrado").take(300)
+            val resposta = JSONObject().put("ok", false).put("erro", erro)
+            if (erro.contains("elemento nao encontrado")) {
+                // Pode viver numa janela incorporada cross-origin
+                // (modal da Epic): leitura nao enxerga, clique por
+                // texto nao alcanca; captura + tocar alcanca.
+                resposta.put("erro_tipo", "elemento_nao_encontrado")
+                    .put(
+                        "dica",
+                        "se o elemento esta numa janela incorporada, " +
+                            "use captura para ver e tocar (x/y 0-1000)",
+                    )
+            }
+            return resposta
         }
         val rotuloReal = alvo.optString("rotulo").take(120)
         // ID transferido do modo 2: rotulo real divergiu do
@@ -3498,16 +4443,18 @@ class MainActivity : Activity() {
             return JSONObject().put("ok", false)
                 .put("erro", "elemento mudou desde a leitura rapida; releia a pagina")
         }
-        val hrefReal = alvo.optString("href")
-        val tipoReal = alvo.optString("tipo")
+        val hrefReal = alvo.optString("href").take(2_048)
+        val tipoReal = alvo.optString("tipo").take(30)
         val candidatos = mutableListOf<String>()
         alvo.optJSONArray("rotulos")?.let { lista ->
-            for (i in 0 until lista.length()) candidatos.add(lista.optString(i))
+            for (i in 0 until minOf(lista.length(), 20)) {
+                candidatos.add(lista.optString(i).take(120))
+            }
         }
         if (candidatos.isEmpty()) candidatos.add(rotuloReal)
-        val acaoEfetiva = alvo.optString("form_acao_efetiva")
-        val metodoEfetivo = alvo.optString("form_metodo_efetivo")
-        val acaoForm = alvo.optString("form_acao")
+        val acaoEfetiva = alvo.optString("form_acao_efetiva").take(2_048)
+        val metodoEfetivo = alvo.optString("form_metodo_efetivo").take(10)
+        val acaoForm = alvo.optString("form_acao").take(2_048)
         val sensivel = candidatos.any { Logic.cliqueSensivel(it) } ||
             (alvo.optString("identidade").isNotBlank() &&
                 Logic.cliqueSensivel(alvo.optString("identidade"))) ||
@@ -3533,28 +4480,48 @@ class MainActivity : Activity() {
                     "\nDestino: ${Logic.destinoParaConfirmacao(hrefReal)}"
                 else -> ""
             }
-            val aprovado = confirmarNaTela(
+            val confirmacao = confirmarNaTela(
                 "O Ginga quer clicar em " +
                     "\"${rotuloReal.ifBlank { "(sem rotulo)" }}\" na pagina " +
                     "\"${abaAlvo.titulo.take(120)}\" (${Logic.hostDaUrl(abaAlvo.url) ?: "sem site"}).$destino\n\nClicar?",
                 geracao, deadlineMs,
             )
-            registrar("Clique sensivel " + if (aprovado) "aprovado" else "negado")
-            if (!aprovado) {
-                return JSONObject().put("ok", false).put("erro", "clique negado na tela")
+            registrar(
+                "Clique sensivel " +
+                    if (confirmacao == Logic.ResultadoConfirmacao.APROVADO) {
+                        "aprovado"
+                    } else {
+                        "nao aprovado ($confirmacao)"
+                    }
+            )
+            if (confirmacao != Logic.ResultadoConfirmacao.APROVADO) {
+                return erroConfirmacao(confirmacao, "clique negado na tela")
             }
         }
         if (!sessaoOk(geracao)) return erroSessao()
-        if (abaAlvo.id != estadoAbas.ativaId || abaAlvo !in abas) {
+        if (!abaAindaVale(abaAlvo, viewAlvo)) {
             return JSONObject().put("ok", false)
                 .put("erro", "aba trocou durante o clique; nada clicado")
+                .put("erro_tipo", "aba_trocou")
         }
-        val resultado = avaliarJs(
-            abaAlvo.view,
-            JS_CLICAR_CONFIRMADO(id, texto, rotuloReal, acaoEfetiva, metodoEfetivo),
+        val resultado = sanearResultadoAcao(
+            avaliarJs(
+                viewAlvo,
+                JS_CLICAR_CONFIRMADO(id, texto, rotuloReal, acaoEfetiva, metodoEfetivo),
+                geracao, deadlineMs,
+                aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+            ),
+            "clicou",
         )
-        registrar("Ginga clicou num elemento da pagina")
-        esperarCarregar(8_000)
+        registrar(
+            if (resultado.optBoolean("ok")) {
+                "Ginga clicou num elemento da pagina"
+            } else {
+                "Clique nao confirmado (" +
+                    resultado.optString("erro_tipo", "falha") + ")"
+            }
+        )
+        esperarCarregar(8_000, deadlineMs)
         resultado.put("url", Logic.urlSemUserinfoFragmento(urlAtual))
         resultado.put("titulo", tituloAtual.take(300))
         return resultado
@@ -3569,7 +4536,7 @@ class MainActivity : Activity() {
     private fun digitar(
         pedido: JSONObject,
         geracao: Long,
-        deadlineMs: Long = System.currentTimeMillis() + 180_000,
+        deadlineMs: Long,
     ): JSONObject {
         val id = pedido.optString("id").take(20)
         val rotulo = pedido.optString("campo").take(200)
@@ -3584,17 +4551,21 @@ class MainActivity : Activity() {
             return JSONObject().put("ok", false)
                 .put("erro", "id nao e desta aba/pagina; releia a pagina")
         }
-        val transferencia = prepararIdVisivel(id, geracao)
-        if (!transferencia.ok) return erroSessao()
+        val transferencia = prepararIdVisivel(id, geracao, deadlineMs)
+        if (!transferencia.ok) return transferencia.falha ?: erroSessao()
         val abaAlvo = abaAtiva
-        val campo = avaliarJs(abaAlvo.view, JS_RESOLVER_CAMPO(id, rotulo))
+        val viewAlvo = abaAlvo.view
+        val campo = avaliarJs(
+            viewAlvo, JS_RESOLVER_CAMPO(id, rotulo), geracao, deadlineMs,
+            aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+        )
         if (!campo.optBoolean("ok")) {
             return JSONObject().put("ok", false)
-                .put("erro", campo.optString("erro", "campo nao encontrado"))
+                .put("erro", campo.optString("erro", "campo nao encontrado").take(300))
         }
-        val tipo = campo.optString("tipo")
-        val autocomplete = campo.optString("autocomplete")
-        val nomeCampo = campo.optString("nome")
+        val tipo = campo.optString("tipo").take(30)
+        val autocomplete = campo.optString("autocomplete").take(60)
+        val nomeCampo = campo.optString("nome").take(80)
         val rotuloCampo = campo.optString("rotulo").take(80)
             .ifBlank { nomeCampo.take(80) }.ifBlank { tipo }
         if (transferencia.rotuloGuardado != null &&
@@ -3610,32 +4581,53 @@ class MainActivity : Activity() {
                 .put("erro", "campo mudou desde a leitura rapida; releia a pagina")
         }
         val dicaCampo = listOf(
-            campo.optString("rotulo"), campo.optString("placeholder"),
-            campo.optString("aria"), campo.optString("label"),
+            campo.optString("rotulo").take(80),
+            campo.optString("placeholder").take(80),
+            campo.optString("aria").take(80),
+            campo.optString("label").take(80),
         ).joinToString(" ")
         if (Logic.campoSensivel(tipo, autocomplete, nomeCampo, dicaCampo)) {
-            val aprovado = confirmarNaTela(
+            val confirmacao = confirmarNaTela(
                 "O Ginga quer digitar no campo sensivel \"$rotuloCampo\" " +
                     "(${tipo.ifBlank { "campo" }}) da pagina " +
                     "\"${abaAlvo.titulo.take(120)}\" (${Logic.hostDaUrl(abaAlvo.url) ?: "sem site"}).\n\nDigitar?",
                 geracao, deadlineMs,
             )
-            registrar("Digitacao sensivel " + if (aprovado) "aprovada" else "negada")
-            if (!aprovado) {
-                return JSONObject().put("ok", false)
-                    .put("erro", "digitacao negada na tela")
+            registrar(
+                "Digitacao sensivel " +
+                    if (confirmacao == Logic.ResultadoConfirmacao.APROVADO) {
+                        "aprovada"
+                    } else {
+                        "nao aprovada ($confirmacao)"
+                    }
+            )
+            if (confirmacao != Logic.ResultadoConfirmacao.APROVADO) {
+                return erroConfirmacao(confirmacao, "digitacao negada na tela")
             }
         }
         if (!sessaoOk(geracao)) return erroSessao()
-        if (abaAlvo.id != estadoAbas.ativaId || abaAlvo !in abas) {
+        if (!abaAindaVale(abaAlvo, viewAlvo)) {
             return JSONObject().put("ok", false)
                 .put("erro", "aba trocou durante a digitacao; nada digitado")
+                .put("erro_tipo", "aba_trocou")
         }
-        val resultado = avaliarJs(
-            abaAlvo.view, JS_DIGITAR_CONFIRMADO(id, rotulo, tipo, valor)
+        val resultado = sanearResultadoAcao(
+            avaliarJs(
+                viewAlvo, JS_DIGITAR_CONFIRMADO(id, rotulo, tipo, valor),
+                geracao, deadlineMs,
+                aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+            ),
+            "campo",
         )
         // Registro sem o valor digitado: senha nunca entra no log.
-        registrar("Ginga digitou num campo da pagina")
+        registrar(
+            if (resultado.optBoolean("ok")) {
+                "Ginga digitou num campo da pagina"
+            } else {
+                "Digitacao nao confirmada (" +
+                    resultado.optString("erro_tipo", "falha") + ")"
+            }
+        )
         if (pedido.optBoolean("enviar", false) && resultado.optBoolean("ok")) {
             return enviarFormulario(
                 geracao, idCampo = id, rotuloCampo = rotulo, deadlineMs = deadlineMs,
@@ -3654,13 +4646,18 @@ class MainActivity : Activity() {
         geracao: Long,
         idCampo: String = "",
         rotuloCampo: String = "",
-        deadlineMs: Long = System.currentTimeMillis() + 180_000,
+        deadlineMs: Long,
     ): JSONObject {
         val abaAlvo = abaAtiva
-        val form = avaliarJs(abaAlvo.view, JS_RESOLVER_FORM(idCampo, rotuloCampo))
+        val viewAlvo = abaAlvo.view
+        val form = avaliarJs(
+            viewAlvo, JS_RESOLVER_FORM(idCampo, rotuloCampo),
+            geracao, deadlineMs,
+            aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+        )
         if (!form.optBoolean("ok")) {
             return JSONObject().put("ok", false)
-                .put("erro", form.optString("erro", "nenhum formulario visivel na pagina"))
+                .put("erro", form.optString("erro", "nenhum formulario visivel na pagina").take(300))
         }
         val metodo = form.optString("metodo_efetivo", "get").uppercase()
         val destino = Logic.destinoParaConfirmacao(form.optString("acao_efetiva"))
@@ -3673,52 +4670,96 @@ class MainActivity : Activity() {
         } else {
             ""
         }
-        val aprovado = confirmarNaTela(
+        val confirmacao = confirmarNaTela(
             "O Ginga quer enviar o formulario da pagina " +
                 "\"${abaAlvo.titulo.take(120)}\" (${Logic.hostDaUrl(abaAlvo.url) ?: "sem site"})." +
                 (if (rotuloBotao.isNotBlank()) "\nBotao: \"$rotuloBotao\"" else "") +
                 "\n\nMetodo: $metodo\nDestino: $destino$divergencia\n\nEnviar?",
             geracao, deadlineMs,
         )
-        registrar("Envio de formulario " + if (aprovado) "aprovado" else "negado")
-        if (!aprovado) {
-            return JSONObject().put("ok", false).put("erro", "envio negado na tela")
+        registrar(
+            "Envio de formulario " +
+                if (confirmacao == Logic.ResultadoConfirmacao.APROVADO) {
+                    "aprovado"
+                } else {
+                    "nao aprovado ($confirmacao)"
+                }
+        )
+        if (confirmacao != Logic.ResultadoConfirmacao.APROVADO) {
+            return erroConfirmacao(confirmacao, "envio negado na tela")
         }
         if (!sessaoOk(geracao)) return erroSessao()
-        if (abaAlvo.id != estadoAbas.ativaId || abaAlvo !in abas) {
+        if (!abaAindaVale(abaAlvo, viewAlvo)) {
             return JSONObject().put("ok", false)
                 .put("erro", "aba trocou durante o envio; nada enviado")
+                .put("erro_tipo", "aba_trocou")
         }
-        val resultado = avaliarJs(
-            abaAlvo.view,
-            JS_ENVIAR_CONFIRMADO(
-                idCampo, rotuloCampo,
-                metodo.lowercase(), form.optString("acao_efetiva"),
-                rotuloBotao,
+        val resultado = sanearResultadoAcao(
+            avaliarJs(
+                viewAlvo,
+                JS_ENVIAR_CONFIRMADO(
+                    idCampo, rotuloCampo,
+                    metodo.lowercase(), form.optString("acao_efetiva").take(2_048),
+                    rotuloBotao,
+                ),
+                geracao, deadlineMs,
+                aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
             ),
+            "via",
         )
-        esperarCarregar(12_000)
+        registrar(
+            if (resultado.optBoolean("ok")) {
+                "Ginga enviou o formulario"
+            } else {
+                "Envio nao confirmado (" +
+                    resultado.optString("erro_tipo", "falha") + ")"
+            }
+        )
+        esperarCarregar(12_000, deadlineMs)
         resultado.put("url", Logic.urlSemUserinfoFragmento(urlAtual))
         resultado.put("titulo", tituloAtual.take(300))
         return resultado
     }
 
-    private fun rolar(pedido: JSONObject, geracao: Long): JSONObject {
+    private fun rolar(
+        pedido: JSONObject, geracao: Long, deadlineMs: Long,
+    ): JSONObject {
         if (!sessaoOk(geracao)) return erroSessao()
         val dy = pedido.optInt("dy", 800).coerceIn(-20_000, 20_000)
         val script = "window.scrollBy(0, $dy); JSON.stringify({ok:true,y:window.scrollY})"
-        val resultado = avaliarJs(webView, script)
-        registrar("Ginga rolou a pagina")
+        val abaAlvo = abaAtiva
+        val viewAlvo = abaAlvo.view
+        val resultado = sanearResultadoAcao(
+            avaliarJs(
+                viewAlvo, script, geracao, deadlineMs,
+                aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+            ),
+            "y",
+        )
+        if (resultado.optBoolean("ok")) registrar("Ginga rolou a pagina")
         return resultado
     }
 
-    private fun esperar(pedido: JSONObject, geracao: Long): JSONObject {
+    private fun esperar(
+        pedido: JSONObject, geracao: Long, deadlineMs: Long,
+    ): JSONObject {
         val texto = pedido.optString("texto").take(500)
         val id = pedido.optString("id").take(20)
         val timeout = Logic.limitarTimeoutMs(pedido.optLong("timeout_ms", 15_000))
-        val fim = System.currentTimeMillis() + timeout
+        // O fim nunca cruza o deadline do comando menos a margem:
+        // esperar alem dele responderia 504 sem desfecho util.
+        val fim = System.currentTimeMillis() + Logic.esperaAteDeadlineMs(
+            timeout, deadlineMs, System.currentTimeMillis(),
+        )
+        val abaAlvo = abaAtiva
+        val viewAlvo = abaAlvo.view
         while (System.currentTimeMillis() < fim) {
             if (!sessaoOk(geracao)) return erroSessao()
+            if (!abaAindaVale(abaAlvo, viewAlvo)) {
+                return JSONObject().put("ok", false)
+                    .put("erro", "aba trocou durante a espera")
+                    .put("erro_tipo", "aba_trocou")
+            }
             if (!carregando) {
                 val script = """
                     (function(){
@@ -3727,86 +4768,731 @@ class MainActivity : Activity() {
                       return 'nao';
                     })()
                 """.trimIndent()
-                val achou = avaliarJsTexto(webView, script)
+                val achou = avaliarJsTexto(
+                    viewAlvo, script, geracao, deadlineMs,
+                    aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+                )
                 if (achou == "sim" || (texto.isBlank() && id.isBlank())) {
                     return JSONObject().put("ok", true)
                         .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
                         .put("titulo", tituloAtual.take(300))
                 }
             }
-            Thread.sleep(400)
+            Thread.sleep(
+                minOf(400L, fim - System.currentTimeMillis()).coerceAtLeast(1L)
+            )
         }
-        return JSONObject().put("ok", false).put("erro", "tempo esgotado esperando")
+        if (!sessaoOk(geracao)) return erroSessao()
+        return JSONObject().put("ok", false)
+            .put("erro", "tempo esgotado esperando")
+            .put("erro_tipo", "prazo_esgotado")
     }
 
-    private fun captura(geracao: Long): JSONObject {
+    private fun captura(geracao: Long, deadlineMs: Long): JSONObject {
         if (!sessaoOk(geracao)) return erroSessao()
-        registrar("Ginga capturou a tela da pagina")
-        val trava = CountDownLatch(1)
+        val abaAlvo = abaAtiva
+        val viewAlvo = abaAlvo.view
         val referencia = AtomicReference<JSONObject>()
+        // Desenho postado recheca sessao/deadline/cancelamento
+        // dentro do runnable: captura nao acontece orfa depois de
+        // a sessao fechar ou a espera estourar.
+        val postagem = executarNaUiSeVale(
+            geracao, deadlineMs, esperaMaxMs = 15_000,
+            aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
+        ) {
+            val largura = viewAlvo.width.coerceAtLeast(1)
+            val altura = viewAlvo.height.coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(largura, altura, Bitmap.Config.ARGB_8888)
+            viewAlvo.draw(Canvas(bitmap))
+            val escala = 720f / largura
+            val menor = if (escala < 1f) {
+                Bitmap.createScaledBitmap(
+                    bitmap, 720, (altura * escala).toInt().coerceAtLeast(1), true
+                )
+            } else {
+                bitmap
+            }
+            val bytes = ByteArrayOutputStream()
+            menor.compress(Bitmap.CompressFormat.JPEG, 70, bytes)
+            referencia.set(
+                JSONObject().put("ok", true)
+                    .put("formato", "jpeg-base64")
+                    .put("largura", menor.width)
+                    .put("altura", menor.height)
+                    .put(
+                        "imagem",
+                        Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
+                    )
+            )
+        }
+        erroPostagem(postagem, "captura")?.let { return it }
+        val resultado = referencia.get()
+            ?: return JSONObject().put("ok", false)
+                .put("erro", "captura falhou")
+                .put("erro_tipo", "falha_interna")
+        registrar("Ginga capturou a tela da pagina")
+        return resultado
+    }
+
+    // ---------------------------------------------------------- toque
+
+    private var marcadorToque: View? = null
+
+    /**
+     * Marcador temporario do ponto do toque, dentro do recipiente
+     * do WebView: anel visivel, nao clicavel, nao focavel, fora da
+     * acessibilidade — mostra onde vai tocar sem interceptar nada.
+     * So UI thread.
+     */
+    /**
+     * Mostra o marcador e devolve ele: quem agendou esconder
+     * esconde so o seu, nunca o marcador de um toque seguinte.
+     * Centro fiel ao ponto tambem nas bordas: margem negativa
+     * permitida (recipiente sem clip), anel nao e empurrado para
+     * dentro marcando o lugar errado.
+     */
+    private fun mostrarMarcadorToque(x: Double, y: Double): View? {
+        esconderMarcadorToque(marcadorToque)
+        val largura = recipienteWebView.width
+        val altura = recipienteWebView.height
+        if (largura <= 0 || altura <= 0) return null
+        val tamanho = dp(44)
+        val marcador = View(this).apply {
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x3335C4A5)
+                setStroke(dp(3), corDestaque)
+            }
+            layoutParams = FrameLayout.LayoutParams(tamanho, tamanho).apply {
+                leftMargin = Logic.margemMarcadorToque(
+                    Logic.toqueParaPixel(x, largura), tamanho,
+                )
+                topMargin = Logic.margemMarcadorToque(
+                    Logic.toqueParaPixel(y, altura), tamanho,
+                )
+            }
+        }
+        marcadorToque = marcador
+        recipienteWebView.addView(marcador)
+        return marcador
+    }
+
+    /** Esconde so este marcador; outro mais novo fica. */
+    private fun esconderMarcadorToque(marcador: View?) {
+        if (marcador == null) return
+        recipienteWebView.removeView(marcador)
+        if (marcadorToque === marcador) marcadorToque = null
+    }
+
+    /**
+     * Toque por coordenadas normalizadas (x/y de 0 a 1000, relativos
+     * a area visivel do WebView da aba ativa): alcanca janela
+     * incorporada cross-origin que a leitura nao enxerga e o clique
+     * por texto nao alcanca (modal de checkout da Epic, 28/12/2026).
+     *
+     * Seguranca: o MotionEvent e despachado SOMENTE no WebView da
+     * aba capturada (dispatchTouchEvent dele), nunca na interface
+     * nativa — barra, menu e ferramentas manuais nao sao alcancaveis
+     * por este comando, nem nas bordas (1000 = ultimo pixel). Aba
+     * trocada/fechada ou WebView recriado no meio aborta. Interruptor
+     * da sessao desligado (padrao): confirma na tela com marcador do
+     * ponto; ligado por ele nesta sessao: executa sem confirmar cada
+     * um, com registro de coordenadas e host. Nao conta como toque
+     * fisico (nao abre a janela de midia com som).
+     */
+    private fun tocar(
+        pedido: JSONObject,
+        geracao: Long,
+        deadlineMs: Long,
+    ): JSONObject {
+        val x = pedido.optDouble("x", Double.NaN)
+        val y = pedido.optDouble("y", Double.NaN)
+        val decisao = Logic.decidirToque(
+            sessaoValida = sessaoOk(geracao),
+            interruptorLigado = sessao.toquesIncorporadosPermitidos,
+            x = x,
+            y = y,
+        )
+        when (decisao) {
+            Logic.DecisaoToque.RECUSAR_COORDENADA -> {
+                // Todo desfecho do tocar registra, inclusive as
+                // recusas iniciais (sem coordenada crua invalida
+                // no log; host sim).
+                registrar(
+                    "Toque recusado (coordenada_invalida) em " +
+                        (Logic.hostDaUrl(abaAtiva.url) ?: "sem site")
+                )
+                return JSONObject()
+                    .put("ok", false)
+                    .put("erro", "coordenadas fora de 0 a 1000; nada foi tocado")
+                    .put("erro_tipo", "coordenada_invalida")
+            }
+            Logic.DecisaoToque.RECUSAR_SESSAO -> {
+                registrar(
+                    "Toque recusado (sessao_encerrada) em " +
+                        (Logic.hostDaUrl(abaAtiva.url) ?: "sem site")
+                )
+                return erroSessao()
+            }
+            else -> Unit
+        }
+        // Aba, WebView, pagina e host capturados na decisao:
+        // trocar/fechar/recriar/navegar no meio aborta, e todo
+        // desfecho daqui em diante registra coordenadas+host.
+        val abaAlvo = abaAtiva
+        val viewAlvo = abaAlvo.view
+        val urlAlvo = abaAlvo.url
+        val host = Logic.hostDaUrl(urlAlvo) ?: "sem site"
+        val xInt = Math.round(x).toInt()
+        val yInt = Math.round(y).toInt()
+        fun registrarToque(desfecho: String) {
+            registrar("Toque x=$xInt, y=$yInt ($host): $desfecho")
+        }
+        fun erroToque(erro: String, tipo: String): JSONObject = JSONObject()
+            .put("ok", false).put("erro", erro).put("erro_tipo", tipo)
+
+        // Dialogo nativo aberto, Activity pausada, tela cheia ou
+        // ponto sob o teclado: recusa antes de confirmar, com
+        // erro_tipo proprio. A checagem se repete dentro do
+        // runnable de despacho (a tela pode mudar no meio).
+        fun recusaAgora(): Logic.RecusaToque? {
+            val py = Logic.toqueParaPixel(y, viewAlvo.height.coerceAtLeast(1))
+            return Logic.recusaToque(
+                dialogoAberto = synchronized(dialogosAbertos) {
+                    dialogosAbertos.any { it.isShowing }
+                },
+                activityPausada = activityPausada || encerrada,
+                pontoSobTeclado = Logic.pontoSobTeclado(
+                    py, topoRecipientePx, alturaJanelaPx, alturaTecladoPx,
+                ),
+                telaCheia = vistaTelaCheia != null,
+            )
+        }
+        recusaAgora()?.let { recusa ->
+            registrarToque("recusado (${recusa.erroTipo})")
+            return erroToque(recusa.erro, recusa.erroTipo)
+        }
+        // Prazo util ja estourado: nao toca para o cliente nao
+        // receber 504 de um toque que aconteceu e repetir.
+        if (Logic.deadlineUtilEstourado(deadlineMs, System.currentTimeMillis())) {
+            registrarToque("recusado (prazo do comando esgotado)")
+            return erroToque(
+                "prazo do comando esgotado; nada foi tocado",
+                "prazo_esgotado",
+            )
+        }
+        var confirmadoNaTela = false
+        if (decisao == Logic.DecisaoToque.CONFIRMAR) {
+            var marcadorConfirmacao: View? = null
+            val resultado = confirmarNaTela(
+                "O Ginga quer tocar num ponto da pagina " +
+                    "\"${abaAlvo.titulo.take(120)}\" ($host), nas " +
+                    "coordenadas x=$xInt, y=$yInt (0 a 1000). O anel " +
+                    "na tela marca o ponto. E assim que ele alcanca " +
+                    "janela incorporada que a leitura nao enxerga.\n\n" +
+                    "Tocar?",
+                geracao, deadlineMs,
+                antesDePerguntar = {
+                    marcadorConfirmacao = mostrarMarcadorToque(x, y)
+                },
+                atrasoDialogoMs = 900,
+                aoTerminar = { esconderMarcadorToque(marcadorConfirmacao) },
+            )
+            if (resultado != Logic.ResultadoConfirmacao.APROVADO) {
+                registrarToque("nao aprovado ($resultado)")
+                return erroConfirmacao(resultado, "toque negado na tela")
+            }
+            confirmadoNaTela = true
+            registrarToque("confirmado na tela")
+        }
+        // Despacho na UI thread, com rechecagem completa dentro
+        // dela e de novo antes do UP: sessao/geracao, base da
+        // autorizacao (confirmacao deste toque ou interruptor
+        // ainda ligado), mesma aba/WebView/pagina (URL/host),
+        // dialogo/pausada/teclado/tela cheia. Se a base cair
+        // entre o DOWN e o UP, sobe ACTION_CANCEL, nao UP: a
+        // pagina nao completa o clique.
+        val trava = CountDownLatch(1)
+        val desfecho = AtomicReference<String>("")
+        // A espera estourou: o runnable atrasado nao pode tocar
+        // depois de a resposta ja ter saido como falha.
+        val cancelado = AtomicBoolean(false)
+        fun autorizacaoVale(): Boolean = Logic.autorizacaoToqueAindaVale(
+            sessaoValida = sessaoOk(geracao),
+            confirmadoNaTela = confirmadoNaTela,
+            interruptorLigado = sessao.toquesIncorporadosPermitidos,
+            mesmaPagina = abaAlvo.url == urlAlvo,
+        )
         runOnUiThread {
             try {
-                val largura = webView.width.coerceAtLeast(1)
-                val altura = webView.height.coerceAtLeast(1)
-                val bitmap = Bitmap.createBitmap(largura, altura, Bitmap.Config.ARGB_8888)
-                webView.draw(Canvas(bitmap))
-                val escala = 720f / largura
-                val menor = if (escala < 1f) {
-                    Bitmap.createScaledBitmap(
-                        bitmap, 720, (altura * escala).toInt().coerceAtLeast(1), true
-                    )
-                } else {
-                    bitmap
+                if (cancelado.get()) {
+                    desfecho.set("cancelado")
+                    trava.countDown()
+                    return@runOnUiThread
                 }
-                val bytes = ByteArrayOutputStream()
-                menor.compress(Bitmap.CompressFormat.JPEG, 70, bytes)
-                referencia.set(
-                    JSONObject().put("ok", true)
-                        .put("formato", "jpeg-base64")
-                        .put("largura", menor.width)
-                        .put("altura", menor.height)
-                        .put(
-                            "imagem",
-                            Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
+                val recusa = recusaAgora()
+                when {
+                    // Prazo util estourou antes do DOWN (ex.:
+                    // confirmacao respondida no limite): nao toca
+                    // para o cliente nao receber 504 de toque que
+                    // aconteceu e repetir.
+                    Logic.deadlineUtilEstourado(
+                        deadlineMs, System.currentTimeMillis(),
+                    ) -> desfecho.set("prazo")
+                    encerrada || abaAlvo.id != estadoAbas.ativaId ||
+                        abaAlvo !in abas || abaAlvo.view !== viewAlvo ->
+                        desfecho.set("aba_trocou")
+                    !autorizacaoVale() -> desfecho.set("autorizacao_caiu")
+                    recusa != null -> desfecho.set("recusa:" + recusa.erroTipo)
+                    viewAlvo.width <= 0 || viewAlvo.height <= 0 ->
+                        desfecho.set("sem_area")
+                    else -> {
+                        val px = Logic.toqueParaPixel(x, viewAlvo.width)
+                        val py = Logic.toqueParaPixel(y, viewAlvo.height)
+                        val marcador = mostrarMarcadorToque(x, y)
+                        relogio.postDelayed(
+                            { esconderMarcadorToque(marcador) }, 700,
                         )
-                )
+                        val agora = SystemClock.uptimeMillis()
+                        toqueRemotoEmAndamento.set(true)
+                        try {
+                            val descer = MotionEvent.obtain(
+                                agora, agora, MotionEvent.ACTION_DOWN, px, py, 0,
+                            )
+                            try {
+                                viewAlvo.dispatchTouchEvent(descer)
+                            } finally {
+                                descer.recycle()
+                            }
+                        } finally {
+                            toqueRemotoEmAndamento.set(false)
+                        }
+                        // Sobe um instante depois, no mesmo WebView,
+                        // para a pagina ver um toque completo
+                        // (down+up) — rechecando a base antes: se
+                        // caiu (sessao fechou, interruptor desligou,
+                        // pagina navegou, espera estourou), cancela
+                        // o gesto em vez de completar o clique.
+                        relogio.postDelayed({
+                            val completar = !cancelado.get() &&
+                                autorizacaoVale() &&
+                                abaAlvo.id == estadoAbas.ativaId &&
+                                abaAlvo in abas && abaAlvo.view === viewAlvo &&
+                                recusaAgora() == null
+                            try {
+                                val subir = MotionEvent.obtain(
+                                    agora, SystemClock.uptimeMillis(),
+                                    if (completar) {
+                                        MotionEvent.ACTION_UP
+                                    } else {
+                                        MotionEvent.ACTION_CANCEL
+                                    },
+                                    px, py, 0,
+                                )
+                                try {
+                                    viewAlvo.dispatchTouchEvent(subir)
+                                } finally {
+                                    subir.recycle()
+                                }
+                            } catch (e: Exception) {
+                                // WebView morreu no meio.
+                            }
+                            desfecho.set(if (completar) "ok" else "cancelado")
+                            trava.countDown()
+                        }, 80)
+                        return@runOnUiThread
+                    }
+                }
+                trava.countDown()
             } catch (e: Exception) {
-                referencia.set(
-                    JSONObject().put("ok", false).put("erro", "captura falhou")
+                desfecho.set("falha")
+                trava.countDown()
+            }
+        }
+        val respondeu = trava.await(5, TimeUnit.SECONDS)
+        if (!respondeu) {
+            // Nao espera para sempre nem deixa o toque acontecer
+            // depois: marca cancelado (runnable atrasado nao
+            // desce; se o DOWN ja desceu, o UP vira CANCEL).
+            cancelado.set(true)
+            registrarToque("falha: despacho nao respondeu; toque cancelado")
+            return erroToque(
+                "toque nao despachado dentro do prazo; cancelado, " +
+                    "resultado desconhecido",
+                "falha_interna",
+            )
+        }
+        when (val resultado = desfecho.get()) {
+            "ok" -> Unit
+            "aba_trocou" -> {
+                registrarToque("recusado: aba trocou durante o toque")
+                return erroToque(
+                    "aba trocou durante o toque; nada tocado", "aba_trocou",
                 )
+            }
+            "autorizacao_caiu" -> {
+                registrarToque(
+                    "recusado: sessao/interruptor/pagina mudou",
+                )
+                return erroToque(
+                    "sessao, interruptor ou pagina mudou durante o " +
+                        "toque; nada tocado",
+                    "sessao_encerrada",
+                )
+            }
+            "sem_area" -> {
+                registrarToque("recusado: pagina ainda nao desenhada")
+                return erroToque(
+                    "pagina ainda nao desenhada; nada tocado",
+                    "sem_area_visivel",
+                )
+            }
+            "prazo" -> {
+                registrarToque("recusado no despacho (prazo esgotado)")
+                return erroToque(
+                    "prazo do comando esgotado; nada foi tocado",
+                    "prazo_esgotado",
+                )
+            }
+            "cancelado" -> {
+                registrarToque("cancelado antes de completar o gesto")
+                return erroToque(
+                    "toque cancelado antes de completar; " +
+                        "resultado desconhecido",
+                    "toque_cancelado",
+                )
+            }
+            else -> {
+                if (resultado.startsWith("recusa:")) {
+                    val tipo = resultado.removePrefix("recusa:")
+                    registrarToque("recusado no despacho ($tipo)")
+                    val recusa = Logic.RecusaToque.values()
+                        .firstOrNull { it.erroTipo == tipo }
+                    return erroToque(
+                        recusa?.erro ?: "toque recusado; nada tocado", tipo,
+                    )
+                }
+                registrarToque("falha no despacho; resultado desconhecido")
+                return erroToque(
+                    "toque falhou; resultado desconhecido", "falha_interna",
+                )
+            }
+        }
+        registrarToque(
+            if (confirmadoNaTela) {
+                "executado (confirmado na tela)"
+            } else {
+                "executado (interruptor da sessao)"
+            }
+        )
+        // Espera a pagina reagir sem cruzar o deadline menos a
+        // margem: 504 depois do toque convidaria a repetir.
+        esperarCarregar(5_000, deadlineMs)
+        return JSONObject().put("ok", true)
+            .put("tocou", true)
+            .put("x", xInt)
+            .put("y", yInt)
+            .put("host", host)
+            .put("confirmado_na_tela", confirmadoNaTela)
+            .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
+            .put("titulo", tituloAtual.take(300))
+    }
+
+    // ------------------------------------------------------------ JS
+
+    /** Erro tipado de prazo util estourado antes do efeito. */
+    private fun erroPrazo(oQue: String): JSONObject = JSONObject()
+        .put("ok", false)
+        .put("erro", "prazo do comando esgotado; $oQue")
+        .put("erro_tipo", "prazo_esgotado")
+
+    private enum class ResultadoPostagem {
+        EXECUTOU, SESSAO_ENCERRADA, PRAZO_ESGOTADO, ABA_TROCOU,
+        NAO_RESPONDEU, FALHOU,
+    }
+
+    /** JSON de erro da postagem; null se executou. */
+    private fun erroPostagem(
+        resultado: ResultadoPostagem,
+        oQue: String,
+    ): JSONObject? = when (resultado) {
+        ResultadoPostagem.EXECUTOU -> null
+        ResultadoPostagem.SESSAO_ENCERRADA -> erroSessao()
+        ResultadoPostagem.PRAZO_ESGOTADO ->
+            erroPrazo("$oQue nao comecou")
+        ResultadoPostagem.ABA_TROCOU -> JSONObject()
+            .put("ok", false)
+            .put("erro", "aba trocou durante o comando; nada executado")
+            .put("erro_tipo", "aba_trocou")
+        ResultadoPostagem.NAO_RESPONDEU -> JSONObject()
+            .put("ok", false)
+            .put(
+                "erro",
+                "$oQue nao respondeu dentro do prazo; cancelada se " +
+                    "ainda nao tinha comecado, resultado desconhecido",
+            )
+            .put("erro_tipo", "falha_interna")
+        ResultadoPostagem.FALHOU -> JSONObject()
+            .put("ok", false)
+            .put("erro", "$oQue falhou; resultado desconhecido")
+            .put("erro_tipo", "falha_interna")
+    }
+
+    /**
+     * Posta [acao] na UI thread e espera com teto, sem efeito
+     * orfao: dentro do runnable recheca cancelamento (a espera
+     * estourou e a falha ja foi respondida), sessao da geracao,
+     * prazo util do comando e [aindaVale] (mesma aba/WebView).
+     * Espera estourada marca cancelamento: runnable atrasado nao
+     * executa depois. A espera nunca cruza o deadline menos a
+     * margem de resposta.
+     */
+    private fun executarNaUiSeVale(
+        geracao: Long,
+        deadlineMs: Long,
+        esperaMaxMs: Long = 5_000,
+        aindaVale: () -> Boolean = { true },
+        acao: () -> Unit,
+    ): ResultadoPostagem {
+        val esperaMs = Logic.esperaAteDeadlineMs(
+            esperaMaxMs, deadlineMs, System.currentTimeMillis(),
+        )
+        if (esperaMs <= 0) return ResultadoPostagem.PRAZO_ESGOTADO
+        if (!sessaoOk(geracao)) return ResultadoPostagem.SESSAO_ENCERRADA
+        val trava = CountDownLatch(1)
+        val cancelado = AtomicBoolean(false)
+        val desfecho = AtomicReference(ResultadoPostagem.FALHOU)
+        runOnUiThread {
+            try {
+                val recusa = Logic.recusaEfeito(
+                    cancelado = cancelado.get(),
+                    sessaoValida = sessaoOk(geracao),
+                    deadlineMs = deadlineMs,
+                    agoraMs = System.currentTimeMillis(),
+                    abaVale = aindaVale(),
+                )
+                when {
+                    recusa == Logic.RecusaEfeito.CANCELADO ->
+                        desfecho.set(ResultadoPostagem.NAO_RESPONDEU)
+                    recusa == Logic.RecusaEfeito.SESSAO_ENCERRADA ->
+                        desfecho.set(ResultadoPostagem.SESSAO_ENCERRADA)
+                    recusa == Logic.RecusaEfeito.PRAZO_ESGOTADO ->
+                        desfecho.set(ResultadoPostagem.PRAZO_ESGOTADO)
+                    recusa == Logic.RecusaEfeito.ABA_TROCOU ->
+                        desfecho.set(ResultadoPostagem.ABA_TROCOU)
+                    else -> {
+                        acao()
+                        desfecho.set(ResultadoPostagem.EXECUTOU)
+                    }
+                }
+            } catch (e: Exception) {
+                desfecho.set(ResultadoPostagem.FALHOU)
             } finally {
                 trava.countDown()
             }
         }
-        trava.await(15, TimeUnit.SECONDS)
-        return referencia.get() ?: JSONObject().put("ok", false).put("erro", "captura demorou")
+        val respondeu = try {
+            trava.await(esperaMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            false
+        }
+        if (!respondeu) {
+            // Runnable atrasado nao executa depois da falha.
+            cancelado.set(true)
+            return ResultadoPostagem.NAO_RESPONDEU
+        }
+        return desfecho.get()
     }
 
+    /**
+     * Resultado de acao em lista fechada (Logic.sanearResultadoAcao):
+     * o JSON do JS da pagina nao volta ao cliente como veio.
+     */
+    private fun sanearResultadoAcao(
+        resultado: JSONObject, chaveDetalhe: String,
+    ): JSONObject {
+        val campos = mutableMapOf<String, Any?>()
+        val chaves = resultado.keys()
+        while (chaves.hasNext()) {
+            val chave = chaves.next()
+            campos[chave] = resultado.opt(chave)
+        }
+        val saneado = Logic.sanearResultadoAcao(campos, chaveDetalhe)
+        val saida = JSONObject().put("ok", saneado.ok)
+        saneado.erro?.let { saida.put("erro", it) }
+        saneado.erroTipo?.let { saida.put("erro_tipo", it) }
+        if (saneado.truncado) saida.put("truncado", true)
+        if (saneado.detalheChave != null && saneado.detalhe != null) {
+            saida.put(saneado.detalheChave, saneado.detalhe)
+        }
+        saneado.y?.let { saida.put("y", it) }
+        return saida
+    }
 
-    // ------------------------------------------------------------ JS
+    private fun erroRespostaGrande(): JSONObject = JSONObject()
+        .put("ok", false)
+        .put("erro", "resposta da pagina grande demais; recusada")
+        .put("erro_tipo", "resposta_grande")
+        .put("truncado", true)
 
-    private fun avaliarJs(view: WebView?, script: String): JSONObject {
-        val texto = avaliarJsTexto(view, script)
+    private fun avaliarJs(
+        view: WebView?,
+        script: String,
+        geracao: Long,
+        deadlineMs: Long,
+        aindaVale: () -> Boolean = { true },
+    ): JSONObject {
+        val resultado = avaliarJsInterno(
+            view, script, geracao, deadlineMs, aindaVale,
+        )
+        resultado.erro?.let { return it }
+        val texto = resultado.texto
+        if (Logic.respostaJsGrandeDemais(texto.length)) {
+            // Cinto: o callback ja recusou pelo tamanho cru antes
+            // de desembrulhar; aqui e a segunda trava.
+            return erroRespostaGrande()
+        }
         return try {
             JSONObject(texto)
         } catch (e: Exception) {
-            JSONObject().put("ok", false).put("erro", "resposta da pagina ilegivel")
+            JSONObject().put("ok", false)
+                .put("erro", "resposta da pagina ilegivel")
+                .put("erro_tipo", "falha_interna")
                 .put("bruto", texto.take(300))
         }
     }
 
-    private fun avaliarJsTexto(view: WebView?, script: String): String {
-        if (view == null) return ""
+    private fun avaliarJsTexto(
+        view: WebView?,
+        script: String,
+        geracao: Long,
+        deadlineMs: Long,
+        aindaVale: () -> Boolean = { true },
+    ): String {
+        // Mesmo teto do avaliarJs, no mesmo callback: texto gigante
+        // nao e desembrulhado nem devolvido; erro vira vazio (quem
+        // espera trata como "nao achou ainda" e o prazo/aba/sessao
+        // sao rechecados no laco).
+        val resultado = avaliarJsInterno(
+            view, script, geracao, deadlineMs, aindaVale,
+        )
+        if (resultado.erro != null ||
+            Logic.respostaJsGrandeDemais(resultado.texto.length)
+        ) {
+            return ""
+        }
+        return resultado.texto
+    }
+
+    private class ResultadoJs(val texto: String, val erro: JSONObject?)
+
+    /**
+     * evaluateJavascript com geracao+deadline propagados: o
+     * runnable recheca cancelamento/sessao/prazo util e [aindaVale]
+     * (mesma aba ativa, em abas, mesmo WebView) ANTES de submeter
+     * o JS ao renderer, e a espera estourada marca
+     * cancelamento para o runnable atrasado nao submeter depois
+     * da resposta de falha (clique sensivel/digitar/enviar nao
+     * executam orfaos, retry nao duplica). Recusa antes de
+     * submeter devolve erro tipado "nada foi executado"; JS ja
+     * submetido ao renderer nao pode ser recolhido — se a
+     * resposta nao voltar dentro da espera, o desfecho e
+     * resultado desconhecido, dito no JSON.
+     */
+    private fun avaliarJsInterno(
+        view: WebView?,
+        script: String,
+        geracao: Long,
+        deadlineMs: Long,
+        aindaVale: () -> Boolean = { true },
+    ): ResultadoJs {
+        if (view == null) {
+            return ResultadoJs(
+                "",
+                JSONObject().put("ok", false)
+                    .put("erro", "pagina nao esta disponivel")
+                    .put("erro_tipo", "falha_interna"),
+            )
+        }
+        val esperaMs = Logic.esperaAteDeadlineMs(
+            15_000, deadlineMs, System.currentTimeMillis(),
+        )
+        if (esperaMs <= 0) {
+            return ResultadoJs("", erroPrazo("nada foi executado"))
+        }
+        if (!sessaoOk(geracao)) return ResultadoJs("", erroSessao())
         val trava = CountDownLatch(1)
         val referencia = AtomicReference("")
+        val recusaRef = AtomicReference<Logic.RecusaEfeito?>(null)
+        val grandeRef = AtomicBoolean(false)
+        val cancelado = AtomicBoolean(false)
         runOnUiThread {
-            view.evaluateJavascript(script) { valor ->
-                referencia.set(desembrulharJs(valor))
+            val recusa = Logic.recusaEfeito(
+                cancelado = cancelado.get(),
+                sessaoValida = sessaoOk(geracao),
+                deadlineMs = deadlineMs,
+                agoraMs = System.currentTimeMillis(),
+                abaVale = aindaVale(),
+            )
+            if (recusa != null) {
+                recusaRef.set(recusa)
+                trava.countDown()
+                return@runOnUiThread
+            }
+            try {
+                view.evaluateJavascript(script) { valor ->
+                    // Teto ANTES de desembrulhar: string crua
+                    // gigante de pagina hostil nao e copiada nem
+                    // parseada so para ser recusada depois.
+                    if (Logic.respostaJsGrandeDemais(valor?.length)) {
+                        grandeRef.set(true)
+                    } else {
+                        referencia.set(desembrulharJs(valor))
+                    }
+                    trava.countDown()
+                }
+            } catch (e: Exception) {
                 trava.countDown()
             }
         }
-        trava.await(15, TimeUnit.SECONDS)
-        return referencia.get()
+        val respondeu = try {
+            trava.await(esperaMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            false
+        }
+        if (!respondeu) {
+            // Se o runnable ainda nao rodou, ele nao submete mais;
+            // se ja submeteu, o JS pode ter executado no renderer
+            // e o resultado e desconhecido.
+            cancelado.set(true)
+            return ResultadoJs(
+                "",
+                JSONObject().put("ok", false)
+                    .put(
+                        "erro",
+                        "pagina nao respondeu dentro do prazo; " +
+                            "resultado desconhecido, nao repita sem conferir",
+                    )
+                    .put("erro_tipo", "prazo_esgotado"),
+            )
+        }
+        if (grandeRef.get()) return ResultadoJs("", erroRespostaGrande())
+        return when (recusaRef.get()) {
+            Logic.RecusaEfeito.SESSAO_ENCERRADA ->
+                ResultadoJs("", erroSessao())
+            Logic.RecusaEfeito.PRAZO_ESGOTADO, Logic.RecusaEfeito.CANCELADO ->
+                ResultadoJs("", erroPrazo("nada foi executado"))
+            Logic.RecusaEfeito.ABA_TROCOU -> ResultadoJs(
+                "",
+                JSONObject().put("ok", false)
+                    .put("erro", "aba trocou durante o comando; nada executado")
+                    .put("erro_tipo", "aba_trocou"),
+            )
+            null -> ResultadoJs(referencia.get(), null)
+        }
     }
 
     /** evaluateJavascript devolve a string entre aspas, escapada. */
@@ -3861,13 +5547,65 @@ class MainActivity : Activity() {
                 return lista.length ? lista[0] : '';
               }
               function visivel(el){
+                // Limite declarado: clip-path/clip de ancestral
+                // (overflow cortando) e transform que desloca/
+                // encolhe visualmente sem zerar o rect nao sao
+                // conferidos aqui nem pelo checkVisibility —
+                // elemento cortado/deslocado pode contar como
+                // visivel na leitura; na_tela (rect x viewport)
+                // so pega o deslocamento para fora da tela.
                 var e=window.getComputedStyle(el);
-                if(e.display==='none'||e.visibility==='hidden') return false;
+                if(e.display==='none'||e.visibility==='hidden'||
+                   e.visibility==='collapse') return false;
+                // Opacidade zero (propria ou de ancestral) e
+                // pointer-events:none: nao esta visivel/clicavel
+                // de verdade, mesmo com tamanho. pointer-events e
+                // herdado: o estilo computado ja reflete o
+                // ancestral (none herdado; auto so se o elemento
+                // reabilitou de proposito, ai e clicavel).
+                if(parseFloat(e.opacity)===0) return false;
+                if(e.pointerEvents==='none') return false;
                 if(el.closest && el.closest('[aria-hidden="true"],[hidden],template')){
                   return false;
                 }
                 var r=el.getBoundingClientRect();
-                return r.width>0 && r.height>0;
+                if(!(r.width>0 && r.height>0)) return false;
+                // checkVisibility (Chromium atual) resolve a cadeia
+                // de ancestrais do jeito certo: display:none,
+                // opacity e visibility
+                // herdados, sem teto de profundidade.
+                if(el.checkVisibility){
+                  try {
+                    // Sem contentVisibilityAuto: elemento abaixo da
+                    // dobra em content-visibility:auto continua na
+                    // leitura (na_tela diz onde ele esta) e o clique
+                    // rola ate ele.
+                    return el.checkVisibility({
+                      checkOpacity:true, checkVisibilityCSS:true
+                    });
+                  } catch(err) { /* cai para a reserva abaixo */ }
+                }
+                // Reserva corrigida: sobe TODOS os ancestrais (o
+                // teto antigo de 30 deixava ancestral oculto mais
+                // fundo passar) conferindo display:none e
+                // opacidade zero. visibility de ancestral NAO
+                // entra: ela e herdada, mas o filho pode reabilitar
+                // com visibility:visible e ai ele aparece de
+                // verdade — o estilo computado do proprio elemento,
+                // conferido acima, ja diz o resultado.
+                var ancestral=el.parentElement;
+                while(ancestral){
+                  var ea=window.getComputedStyle(ancestral);
+                  if(ea.display==='none'||
+                     parseFloat(ea.opacity)===0) return false;
+                  ancestral=ancestral.parentElement;
+                }
+                return true;
+              }
+              function naTela(el){
+                var r=el.getBoundingClientRect();
+                return r.bottom>0 && r.right>0 &&
+                  r.top<window.innerHeight && r.left<window.innerWidth;
               }
               function destinoEfetivo(botao, form){
                 // formAction/formMethod do botao vencem os do form.
@@ -4153,28 +5891,72 @@ class MainActivity : Activity() {
               var n = 0;
               function id(el){ n++; var k='e'+n; window.__ginga[k]=el; return k; }
               var elementos = [];
+              var elementosTruncado = false;
               var seletor = 'a[href],button,[role=button],input,textarea,select';
               var lista = document.querySelectorAll(seletor);
-              for (var i=0;i<lista.length && i<2000 && elementos.length<80;i++){
-                var el = lista[i];
-                if ((el.type||'').toLowerCase()==='hidden') continue;
-                if (!visivel(el)) continue;
-                var item = {id:id(el), tipo:el.tagName.toLowerCase(),
-                            texto:rotulo(el).slice(0,80)};
-                var h = hrefOk(el);
-                if (h) item.href = h;
-                if (el.type) item.campo = el.type;
-                if (el.placeholder) item.dica = el.placeholder.slice(0,60);
-                elementos.push(item);
+              for (var i=0;i<lista.length && i<2000;i++){
+                // Pagina hostil nao derruba a leitura: elemento
+                // que explode ao ser lido e pulado, o resto sai.
+                try {
+                  var el = lista[i];
+                  if ((el.type||'').toLowerCase()==='hidden') continue;
+                  if (!visivel(el)) continue;
+                  if (elementos.length>=80){ elementosTruncado=true; break; }
+                  var item = {id:id(el), tipo:el.tagName.toLowerCase(),
+                              texto:rotulo(el).slice(0,80),
+                              na_tela:naTela(el)};
+                  var h = hrefOk(el);
+                  if (h) item.href = h;
+                  if (el.type) item.campo = el.type;
+                  if (el.placeholder) item.dica = el.placeholder.slice(0,60);
+                  elementos.push(item);
+                } catch(e) { continue; }
               }
-              var texto = document.body ? document.body.innerText.replace(/\n{3,}/g,'\n\n') : '';
+              if (lista.length>2000) elementosTruncado = true;
+              // Janelas incorporadas (iframe): a leitura nao
+              // enxerga por dentro. So conta e sinaliza, sem vazar
+              // conteudo: contentDocument nulo = sem acesso (outra
+              // origem, sandbox sem allow-same-origin, ou documento
+              // ainda inacessivel) — rotulo honesto, nao prova de
+              // outra origem. Visivel = mesmo visivel() dos
+              // elementos (tamanho, display/visibility/opacidade
+              // proprios e de ancestral, pointer-events,
+              // aria-hidden/hidden de ancestral) e intersecao
+              // com a viewport.
+              var frames=document.querySelectorAll('iframe,frame');
+              var janelasTotal=frames.length;
+              var janelasVisiveis=0, janelasSemAcesso=0;
+              var contagemTruncada = frames.length>200;
+              for (var f=0; f<frames.length && f<200; f++){
+                try {
+                  var fr=frames[f];
+                  if (!visivel(fr) || !naTela(fr)) continue;
+                  janelasVisiveis++;
+                  var doc=null;
+                  try { doc=fr.contentDocument; } catch(e) { doc=null; }
+                  if (!doc) janelasSemAcesso++;
+                } catch(e) { continue; }
+              }
+              var texto = '';
+              try {
+                texto = document.body ? document.body.innerText.replace(/\n{3,}/g,'\n\n') : '';
+              } catch(e) { texto = ''; }
               return JSON.stringify({
                 titulo: (document.title||'').slice(0,300),
                 url: (location.href||'').slice(0,2048),
                 texto: texto.slice(0, $max),
                 texto_total: texto.length,
                 truncado: texto.length > $max,
-                elementos: elementos
+                elementos: elementos,
+                elementos_truncado: elementosTruncado,
+                janelas_incorporadas: {
+                  total: janelasTotal,
+                  visiveis: janelasVisiveis,
+                  sem_acesso: janelasSemAcesso,
+                  outra_origem: janelasSemAcesso,
+                  mesma_origem: janelasVisiveis - janelasSemAcesso,
+                  contagem_truncada: contagemTruncada
+                }
               });
             })()
         """.trimIndent()

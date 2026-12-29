@@ -10,7 +10,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -33,15 +32,40 @@ import kotlin.concurrent.thread
  * Cada pedido carrega a geracao da sessao capturada na chegada e
  * recheca antes de executar (todas as rotas, status incluido) e a
  * cada item do lote: lote da geracao antiga nao continua numa
- * sessao nova. Leitura do pedido tem deadline absoluto; comando e
- * lote tem watchdog que fecha o socket no teto e deadline passado
- * a quem executa (esperou na fila alem do teto, e recusado).
+ * sessao nova. A geracao e capturada no accept, nao na thread que
+ * atende, e as vagas sao por geracao (conexao da sessao anterior
+ * nao bloqueia a nova). Leitura do pedido tem deadline absoluto;
+ * comando e lote tem watchdog que responde 504 JSON no teto (e so
+ * fecha o socket se foi ele quem respondeu) e deadline passado a
+ * quem executa (esperou na fila alem do teto, e recusado).
+ *
+ * Escrita da resposta tem graca curta: rota que venceu a corrida
+ * de resposta e cliente que para de ler nao bloqueia a vaga para
+ * sempre — passado o teto de graca sem a escrita terminar, o
+ * socket e fechado (a escrita acorda com erro e a vaga libera).
+ * Recusa sem vaga (503) nao escreve nem drena na thread do accept:
+ * vai para um executor proprio com fila tetada, para cliente
+ * lento/hostil nao travar a aceitacao das proximas conexoes.
  *
  * Conexao que nasce no proprio aparelho nao e a tailnet: remoto
  * igual ao local, ou igual a qualquer endereco proprio do
  * aparelho, e recusado no accept — app local ou pagina aberta no
  * celular nao se passa pelo Ginga conectando no 100.x do proprio
  * celular. Das 4 vagas, no maximo 2 por IP remoto.
+ *
+ * Resposta vazia nao e desfecho (episodio Epic, 28/12/2026: varias
+ * chamadas voltaram curl 52 "Empty reply"): para o cliente
+ * legitimo (faixa conferida), os caminhos conhecidos — sessao
+ * vencida, fila cheia, confirmacao sem resposta, timeout,
+ * excecao, watchdog — escrevem corpo JSON {"ok":false,"erro":...}
+ * antes de fechar, e o fechamento e suave (shutdownOutput +
+ * drenar o nao lido com teto curto) para o RST nao apagar o JSON
+ * da recusa. Nao e promessa absoluta: cliente que some, rede que
+ * cai ou processo morto ainda podem deixar chamada sem corpo.
+ * Unica
+ * excecao deliberada: conexao fora da faixa ou do proprio aparelho
+ * e fechada em silencio no accept (nao se conversa com quem nao e
+ * a tailnet).
  */
 class ControlServer(
     private val porta: Int = PORTA,
@@ -59,11 +83,102 @@ class ControlServer(
     // Servidor morreu sozinho (accept falhou de vez): a UI avisa e
     // fecha a sessao em vez de pintar ligado com a porta fechada.
     private val aoPararInesperado: () -> Unit = {},
+    // Injecao so para o harness provar graca de escrita e watchdog
+    // sem esperar minutos; em producao valem os tetos reais.
+    private val gracaEscritaMs: Long = GRACA_ESCRITA_MS,
+    private val tetoComandoMs: Long = 180_000L,
+    private val tetoLoteMs: Long = 300_000L,
 ) {
-    // Teto de conexoes simultaneas: sem isso, um processo na tailnet
-    // abre threads sem limite e derruba o app (DoS local).
-    private val vagas = Semaphore(4)
-    private val vagasPorIp = Logic.LimitadorPorIp(tetoPorIp = 2)
+    // Teto de conexoes simultaneas por geracao de sessao (4, no
+    // maximo 2 por IP, teto duro global de 8): sem isso, um
+    // processo na tailnet abre threads sem limite e derruba o
+    // app (DoS local). Por geracao para conexao da sessao
+    // anterior, ainda entregando o JSON dela, nao bloquear a
+    // sessao nova com "fila cheia" indevido.
+    private val vagas = Logic.LimitadorConexoes()
+
+    // Fecha socket cuja escrita de resposta nao terminou na graca
+    // (cliente parou de ler): sem isso a thread da rota — ou a da
+    // recusa — bloqueia no write sem teto, segurando a vaga.
+    // Nasce no iniciar() e desliga no parar(): pool criado na
+    // construcao e nunca desligado vazava a thread do agendador
+    // (e as do executor de recusas) pela vida do processo, mesmo
+    // com a sessao fechada. Tarefa ja agendada/enfileirada ainda
+    // roda apos o shutdown (conexao terminando nao perde a graca);
+    // o que nao acontece e aceitar tarefa nova com o servidor
+    // parado — quem tenta recebe excecao e fecha o socket.
+    @Volatile
+    private var agendadorFechamento:
+        java.util.concurrent.ScheduledExecutorService? = null
+
+    // Recusa 503 fora da thread do accept, com fila tetada:
+    // escrever o JSON e drenar o pedido nao lido (ate ~600 ms, ou
+    // a graca de escrita) nao pode travar o accept nem acumular
+    // threads num scan. Fila cheia: fecha direto (excecao
+    // declarada; o cliente legitimo tenta de novo).
+    @Volatile
+    private var executorRecusas: java.util.concurrent.ThreadPoolExecutor? =
+        null
+
+    /** Pools da sessao: criados ao abrir, desligados ao fechar. */
+    private fun criarPools() {
+        // Pool anterior que ainda nao desligou (morte inesperada
+        // com reabertura rapida) desliga aqui, nao vaza.
+        try { agendadorFechamento?.shutdown() } catch (e: Exception) { }
+        try { executorRecusas?.shutdown() } catch (e: Exception) { }
+        agendadorFechamento =
+            java.util.concurrent.Executors.newScheduledThreadPool(1) { fio ->
+                Thread(fio, "ginga-fechamento").apply { isDaemon = true }
+            }
+        executorRecusas = java.util.concurrent.ThreadPoolExecutor(
+            2, 2, 30, java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.ArrayBlockingQueue(16),
+            { fio -> Thread(fio, "ginga-recusa").apply { isDaemon = true } },
+            java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
+        )
+    }
+
+    private fun desligarPools() {
+        // Inteiro sob a trava do servidor: conferir `rodando` fora
+        // dela era corrida — parar()/morte inesperada via rodando
+        // falso, iniciar() abria sessao nova e criava pools novos,
+        // e o desligar atrasado desligava/anulava os pools da
+        // sessao nova. Sob a mesma trava do iniciar()/parar(), ou
+        // desliga os pools da sessao que acabou, ou ve rodando e
+        // nao toca nos da nova.
+        synchronized(travaServidor) {
+            // Sessao nova ja abriu (reabertura rapida apos morte
+            // inesperada): os pools atuais sao dela, nao desliga.
+            if (rodando) return
+            // shutdown (nao shutdownNow): fechamento ja agendado e
+            // recusa ja enfileirada terminam; thread nenhuma fica
+            // viva depois que a fila esvazia.
+            try { agendadorFechamento?.shutdown() } catch (e: Exception) { }
+            try { executorRecusas?.shutdown() } catch (e: Exception) { }
+            agendadorFechamento = null
+            executorRecusas = null
+        }
+    }
+
+    /**
+     * Agenda o fechamento do socket se a escrita nao terminar na
+     * graca. Devolve o futuro para cancelar quando ela termina.
+     */
+    private fun agendarFechamentoSeEscritaTravar(
+        cliente: Socket,
+        escritaTerminou: AtomicBoolean,
+    ): java.util.concurrent.ScheduledFuture<*>? = try {
+        agendadorFechamento?.schedule(
+            {
+                if (!escritaTerminou.get()) {
+                    try { cliente.close() } catch (e: Exception) { }
+                }
+            },
+            gracaEscritaMs, java.util.concurrent.TimeUnit.MILLISECONDS,
+        )
+    } catch (e: Exception) {
+        null
+    }
 
     // Enderecos proprios do aparelho, com cache curto: enumerar
     // NetworkInterface a cada accept seria custo num scan.
@@ -118,6 +233,7 @@ class ControlServer(
             }
             socketServidor = servidor
             rodando = true
+            criarPools()
             thread(name = "ginga-controle", isDaemon = true) {
                 var falhasAccept = 0
                 try {
@@ -138,6 +254,11 @@ class ControlServer(
                             continue
                         }
                         falhasAccept = 0
+                        // Geracao capturada no accept, nao na thread
+                        // que atende: conexao que chegou numa sessao
+                        // nao entra na seguinte se a thread demorar
+                        // a comecar, e a vaga e da geracao dela.
+                        val geracaoAceite = geracaoSessao()
                         // Faixa e origem conferidas ja no accept,
                         // antes de gastar vaga ou thread.
                         val ipRemoto = cliente.inetAddress?.hostAddress.orEmpty()
@@ -152,26 +273,47 @@ class ControlServer(
                             try { cliente.close() } catch (e: Exception) { }
                             continue
                         }
-                        if (!vagasPorIp.adquirir(ipRemoto)) {
-                            try { cliente.close() } catch (e: Exception) { }
-                            continue
-                        }
-                        if (!vagas.tryAcquire()) {
-                            vagasPorIp.liberar(ipRemoto)
-                            try { cliente.close() } catch (e: Exception) { }
+                        // Faixa conferida mas sem vaga: cliente
+                        // legitimo recebe JSON de fila cheia, nao
+                        // conexao fechada sem corpo (curl 52). O
+                        // pedido dele ainda nao foi lido: fechar
+                        // com dado nao lido gera RST e o cliente
+                        // perde o JSON — responderEFechar desliga a
+                        // escrita e drena a entrada com teto curto.
+                        if (!vagas.adquirir(ipRemoto, geracaoAceite)) {
+                            // Fora da thread do accept: escrever e
+                            // drenar aqui travaria a aceitacao das
+                            // proximas conexoes pelo tempo do
+                            // cliente mais lento.
+                            try {
+                                val recusas = executorRecusas
+                                    ?: throw IllegalStateException("parado")
+                                recusas.execute {
+                                    responderEFechar(
+                                        cliente, 503,
+                                        Logic.corpoErroJson(
+                                            "servidor ocupado; tente de novo " +
+                                                "em instantes",
+                                            "fila_cheia",
+                                        ),
+                                    )
+                                }
+                            } catch (e: Exception) {
+                                // Fila de recusas cheia: fecha direto.
+                                try { cliente.close() } catch (x: Exception) { }
+                            }
                             continue
                         }
                         clientes.add(cliente)
                         thread(isDaemon = true) {
                             try {
-                                atender(cliente)
+                                atender(cliente, geracaoAceite)
                             } catch (e: Throwable) {
                                 // Atender nunca derruba o processo.
                             } finally {
                                 clientes.remove(cliente)
-                                vagas.release()
-                                vagasPorIp.liberar(ipRemoto)
-                                try { cliente.close() } catch (e: Exception) { }
+                                vagas.liberar(ipRemoto, geracaoAceite)
+                                fecharSuave(cliente)
                             }
                         }
                     }
@@ -190,6 +332,7 @@ class ControlServer(
                         }
                     }
                     if (inesperado) {
+                        desligarPools()
                         registrar("Servidor de controle parou inesperadamente")
                         try { aoPararInesperado() } catch (e: Throwable) { }
                     }
@@ -200,7 +343,6 @@ class ControlServer(
     }
 
     fun parar() {
-        val paraFechar: List<Socket>
         synchronized(travaServidor) {
             rodando = false
             try {
@@ -209,14 +351,90 @@ class ControlServer(
                 // ja fechado
             }
             socketServidor = null
-            synchronized(clientes) {
-                paraFechar = clientes.toList()
-                clientes.clear()
-            }
         }
-        // Fecha tambem quem ja estava conectado: comando em andamento
-        // nao continua depois da sessao fechada.
-        paraFechar.forEach { try { it.close() } catch (e: Exception) { } }
+        // Agendador de fechamento e executor de recusas desligam
+        // com a sessao (recriados no proximo iniciar): sem isso as
+        // threads deles vazavam pela vida do processo.
+        desligarPools()
+        // Nao fecha os sockets ja conectados: fechar aqui era uma
+        // das causas do curl 52 (sessao vencida/fechada no meio de
+        // um comando = resposta vazia). Quem ja conectou termina
+        // com corpo JSON: a geracao da sessao ja mudou, entao
+        // nenhum efeito novo acontece (confirmacao pendente e
+        // cancelada, comando na fila recusa, rechecagem antes de
+        // cada efeito), e o watchdog de cada conexao garante
+        // resposta JSON no teto mesmo se algo travar.
+    }
+
+    /**
+     * Fecha sem RST: desliga o lado de escrita (o cliente ve o
+     * fim da resposta) e drena o que ele ja mandou e nao foi
+     * lido, com teto curto de tempo e de bytes, antes de fechar.
+     * Fechar socket com dado nao lido no buffer gera RST, e o
+     * cliente descarta ate o JSON ja recebido (curl 52 de novo,
+     * agora na recusa). Teto curto: cliente que nao fecha nem
+     * manda mais nada segura a vaga por no maximo ~600 ms.
+     */
+    private fun fecharSuave(cliente: Socket) {
+        try {
+            if (cliente.isClosed) return
+            try { cliente.shutdownOutput() } catch (e: Exception) { }
+            val fim = System.currentTimeMillis() + 600
+            var drenados = 0
+            val buffer = ByteArray(8192)
+            val entrada = cliente.getInputStream()
+            while (drenados < 512_000) {
+                val resta = fim - System.currentTimeMillis()
+                if (resta <= 0) break
+                cliente.soTimeout = resta.toInt().coerceAtLeast(1)
+                val n = try {
+                    entrada.read(buffer)
+                } catch (e: Exception) {
+                    break // timeout ou reset: ja deu para o FIN sair
+                }
+                if (n < 0) break
+                drenados += n
+            }
+        } catch (e: Exception) {
+            // Cliente sumiu: nada a fazer.
+        } finally {
+            try { cliente.close() } catch (e: Exception) { }
+        }
+    }
+
+    /**
+     * Escreve JSON e fecha suave (recusa no accept, ja na faixa).
+     * Roda no executor de recusas, nunca na thread do accept, e a
+     * escrita tem a mesma graca: cliente que nao le nao segura a
+     * thread de recusa para sempre.
+     */
+    private fun responderEFechar(cliente: Socket, codigo: Int, corpo: String) {
+        val escritaTerminou = AtomicBoolean(false)
+        val fechamento = agendarFechamentoSeEscritaTravar(
+            cliente, escritaTerminou,
+        )
+        try {
+            cliente.soTimeout = 2_000
+            val bytes = corpo.toByteArray(StandardCharsets.UTF_8)
+            val textoCodigo = when (codigo) {
+                503 -> "Service Unavailable"
+                else -> "Internal Server Error"
+            }
+            val cabecalho = "HTTP/1.1 $codigo $textoCodigo\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            val saida = cliente.getOutputStream()
+            saida.write(cabecalho.toByteArray(StandardCharsets.UTF_8))
+            saida.write(bytes)
+            saida.flush()
+        } catch (e: Exception) {
+            // Cliente sumiu ou graca estourou e o socket fechou.
+        } finally {
+            escritaTerminou.set(true)
+            fechamento?.cancel(false)
+            fecharSuave(cliente)
+        }
     }
 
     fun estaRodando(): Boolean = rodando && socketServidor?.isClosed == false
@@ -232,12 +450,19 @@ class ControlServer(
         }
     }
 
-    private fun atender(cliente: Socket) {
+    private fun atender(cliente: Socket, geracao: Long) {
         // Deadline absoluto da leitura do pedido (slowloris nao segura
         // a vaga para sempre pingando um byte por vez).
         val fimLeitura = System.currentTimeMillis() + 15_000
+        // Uma resposta so por conexao, venha ela da rota, do
+        // watchdog ou do catch de excecao: quem chegar primeiro
+        // escreve o JSON; os outros viram no-op. E o que garante
+        // corpo em todo caminho sem resposta dupla.
+        val respondeu = AtomicBoolean(false)
+        var responderRef: ((Int, String) -> Unit)? = null
         try {
-            cliente.use { socket ->
+            run {
+                val socket = cliente
                 fun restanteLeitura(): Int {
                     val resta = fimLeitura - System.currentTimeMillis()
                     if (resta <= 0) throw SocketTimeoutException("deadline de leitura")
@@ -245,31 +470,61 @@ class ControlServer(
                 }
                 socket.soTimeout = restanteLeitura()
                 val saida = socket.getOutputStream()
-                fun responder(codigo: Int, corpo: String) {
+                // Devolve true so para quem venceu a corrida e
+                // escreveu: o watchdog so fecha o socket se foi
+                // ele quem respondeu; se a rota ja venceu e esta
+                // escrevendo, fechar aqui cortaria o JSON dela.
+                fun responder(codigo: Int, corpo: String): Boolean {
+                    if (!respondeu.compareAndSet(false, true)) return false
+                    // Graca de escrita: quem venceu a corrida mas
+                    // trava no write (cliente parou de ler) tem o
+                    // socket fechado apos a graca; a vaga libera em
+                    // vez de bloquear para sempre. O watchdog nao
+                    // precisa fechar neste caso — e nao fecha, para
+                    // nao cortar JSON que ainda esta saindo dentro
+                    // da graca.
+                    val escritaTerminou = AtomicBoolean(false)
+                    val fechamento = agendarFechamentoSeEscritaTravar(
+                        socket, escritaTerminou,
+                    )
+                    try {
                     val bytes = corpo.toByteArray(StandardCharsets.UTF_8)
                     val textoCodigo = when (codigo) {
                         200 -> "OK"
                         400 -> "Bad Request"
                         403 -> "Forbidden"
                         404 -> "Not Found"
+                        408 -> "Request Timeout"
                         413 -> "Payload Too Large"
                         431 -> "Request Header Fields Too Large"
+                        504 -> "Gateway Timeout"
                         else -> "Internal Server Error"
                     }
                     val cabecalho = "HTTP/1.1 $codigo $textoCodigo\r\n" +
                         "Content-Type: application/json; charset=utf-8\r\n" +
                         "Content-Length: ${bytes.size}\r\n" +
                         "Connection: close\r\n\r\n"
-                    saida.write(cabecalho.toByteArray(StandardCharsets.UTF_8))
-                    saida.write(bytes)
-                    saida.flush()
+                    synchronized(saida) {
+                        saida.write(cabecalho.toByteArray(StandardCharsets.UTF_8))
+                        saida.write(bytes)
+                        saida.flush()
+                    }
+                    return true
+                    } finally {
+                        escritaTerminou.set(true)
+                        fechamento?.cancel(false)
+                    }
                 }
+                responderRef = { codigo, corpo -> responder(codigo, corpo) }
 
-                // Geracao capturada na chegada; rechecada em toda
-                // rota antes de executar, status incluido.
-                val geracao = geracaoSessao()
+                // Geracao capturada no accept (parametro);
+                // rechecada em toda rota antes de executar,
+                // status incluido. Sessao fechada aqui responde
+                // 403 JSON e fecha suave: o pedido ainda nao foi
+                // lido, e fechar com dado nao lido geraria RST
+                // e o cliente perderia ate este JSON.
                 if (!sessaoValida(geracao)) {
-                    responder(403, """{"ok":false,"erro":"sessao de controle fechada"}""")
+                    responder(403, erroSessaoFechada())
                     return
                 }
 
@@ -363,17 +618,50 @@ class ControlServer(
                     ""
                 }
 
-                // Watchdog do comando/lote: no teto, fecha o socket.
+                // Watchdog do comando/lote: no teto, RESPONDE JSON
+                // de prazo esgotado e so entao fecha o socket.
+                // Fechar sem corpo era o curl 52 do episodio Epic.
                 // O comando em si confere a geracao antes de cada
-                // efeito; fechar o socket libera a vaga e o cliente.
-                val tetoExecucaoMs = if (caminho == "/lote") 300_000L else 180_000L
+                // efeito; a resposta do watchdog nao executa nada e
+                // libera o CLIENTE com um desfecho legivel
+                // (resultado do comando: desconhecido). A vaga, nao:
+                // ela so libera quando a thread do atender retorna,
+                // e comando travado alem do teto segura a vaga dele
+                // ate voltar (os tetos internos de cada comando e o
+                // teto global de 8 vagas sao o limite disso).
+                val tetoExecucaoMs = if (caminho == "/lote") {
+                    tetoLoteMs
+                } else {
+                    tetoComandoMs
+                }
                 val deadlineExecucao = System.currentTimeMillis() + tetoExecucaoMs
                 val terminou = AtomicBoolean(false)
                 val watchdog = thread(isDaemon = true, name = "ginga-watchdog") {
                     try {
                         Thread.sleep(tetoExecucaoMs)
                         if (!terminou.get()) {
-                            try { socket.close() } catch (e: Exception) { }
+                            val respondeuWatchdog = try {
+                                responder(
+                                    504,
+                                    Logic.corpoErroJson(
+                                        "prazo do comando esgotado no " +
+                                            "servidor; resultado desconhecido",
+                                        "prazo_esgotado",
+                                    ),
+                                )
+                            } catch (e: Exception) {
+                                false // cliente sumiu
+                            }
+                            // So fecha se foi ele quem respondeu.
+                            // Se a rota ja venceu a corrida e esta
+                            // escrevendo o JSON dela, fechar aqui
+                            // cortaria a resposta no meio; quem
+                            // respondeu fecha (fecharSuave no fim
+                            // do atender).
+                            if (respondeuWatchdog) {
+                                try { socket.shutdownOutput() } catch (e: Exception) { }
+                                try { socket.close() } catch (e: Exception) { }
+                            }
                         }
                     } catch (e: InterruptedException) {
                         // terminou antes do teto
@@ -383,7 +671,7 @@ class ControlServer(
                     when {
                         metodo == "GET" && caminho == "/status" -> {
                             if (!sessaoValida(geracao)) {
-                                responder(403, """{"ok":false,"erro":"sessao de controle fechada"}""")
+                                responder(403, erroSessaoFechada())
                                 return
                             }
                             responder(
@@ -396,7 +684,7 @@ class ControlServer(
                         }
                         metodo == "POST" && caminho == "/cmd" -> {
                             if (!sessaoValida(geracao)) {
-                                responder(403, """{"ok":false,"erro":"sessao de controle fechada"}""")
+                                responder(403, erroSessaoFechada())
                                 return
                             }
                             val pedido = lerJsonObjeto(corpo) ?: run {
@@ -421,16 +709,34 @@ class ControlServer(
                             val resultados = JSONArray()
                             var completos = 0
                             var algumOk = false
+                            var motivoParada: Pair<String, String>? = null
                             for (i in 0 until pedidos.length()) {
                                 // Sessao vencida/fechada/trocada, socket
                                 // fechado (watchdog/cliente sumiu) ou
                                 // deadline do lote no meio: para o
-                                // resto, nao continua as cegas.
-                                if (!sessaoValida(geracao) || socket.isClosed ||
-                                    Logic.prazoEstourado(
+                                // resto, nao continua as cegas — e diz
+                                // por que parou, em JSON.
+                                if (!sessaoValida(geracao)) {
+                                    motivoParada =
+                                        "sessao de controle fechada" to
+                                            "sessao_encerrada"
+                                    break
+                                }
+                                if (socket.isClosed) {
+                                    motivoParada =
+                                        "conexao encerrada durante o lote" to
+                                            "prazo_esgotado"
+                                    break
+                                }
+                                if (Logic.prazoEstourado(
                                         deadlineExecucao, System.currentTimeMillis(),
                                     )
-                                ) break
+                                ) {
+                                    motivoParada =
+                                        "prazo do lote esgotado" to
+                                            "prazo_esgotado"
+                                    break
+                                }
                                 val um = pedidos.optJSONObject(i)
                                 if (um == null) {
                                     resultados.put(
@@ -440,25 +746,38 @@ class ControlServer(
                                     completos++
                                     continue
                                 }
-                                val resultado = executar(um, geracao, deadlineExecucao)
+                                // Item que explode nao derruba o lote
+                                // nem apaga os resultados anteriores.
+                                val resultado = try {
+                                    executar(um, geracao, deadlineExecucao)
+                                } catch (e: Throwable) {
+                                    JSONObject().put("ok", false)
+                                        .put("erro", "falha interna")
+                                        .put("erro_tipo", "falha_interna")
+                                }
                                 if (resultado.optBoolean("ok")) algumOk = true
                                 resultados.put(resultado)
                                 completos++
                             }
-                            responder(
-                                200,
-                                JSONObject()
-                                    // Lote em que tudo errou nao e ok.
-                                    .put(
-                                        "ok",
-                                        pedidos.length() > 0 &&
-                                            completos == pedidos.length() && algumOk,
-                                    )
-                                    .put("completos", completos)
-                                    .put("total", pedidos.length())
-                                    .put("resultados", resultados)
-                                    .toString(),
-                            )
+                            val corpoLote = JSONObject()
+                                // Lote em que tudo errou nao e ok.
+                                .put(
+                                    "ok",
+                                    pedidos.length() > 0 &&
+                                        completos == pedidos.length() && algumOk,
+                                )
+                                .put("completos", completos)
+                                .put("total", pedidos.length())
+                                .put("resultados", resultados)
+                            when {
+                                pedidos.length() == 0 -> corpoLote
+                                    .put("erro", "lote vazio")
+                                    .put("erro_tipo", "lote_vazio")
+                                motivoParada != null -> corpoLote
+                                    .put("erro", motivoParada.first)
+                                    .put("erro_tipo", motivoParada.second)
+                            }
+                            responder(200, corpoLote.toString())
                         }
                         else -> responder(404, """{"ok":false,"erro":"rota desconhecida"}""")
                     }
@@ -467,13 +786,14 @@ class ControlServer(
                     try {
                         responder(400, """{"ok":false,"erro":"JSON aninhado demais"}""")
                     } catch (ignorado: Exception) { }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     // Erro generico ao chamador, sem mensagem interna.
+                    // Throwable (nao so Exception): Error nenhum fecha
+                    // a conexao sem corpo.
                     try {
                         responder(
                             500,
-                            JSONObject().put("ok", false)
-                                .put("erro", "falha interna").toString(),
+                            Logic.corpoErroJson("falha interna", "falha_interna"),
                         )
                     } catch (ignorado: Exception) { }
                 } finally {
@@ -482,15 +802,41 @@ class ControlServer(
                 }
             }
         } catch (e: SocketTimeoutException) {
-            // Deadline de leitura: fecha em silencio.
+            // Deadline de leitura do pedido: JSON, nao silencio.
+            try {
+                responderRef?.invoke(
+                    408,
+                    Logic.corpoErroJson(
+                        "prazo de leitura do pedido esgotado", "prazo_esgotado",
+                    ),
+                )
+            } catch (ignorado: Exception) { }
         } catch (e: IOException) {
-            // Cliente sumiu/resetou: nao e erro do app.
-        } catch (e: StackOverflowError) {
-            // Pilha recuperada ao desenrolar; processo continua.
+            // Cliente sumiu/resetou: tenta o JSON mesmo assim (se o
+            // socket ainda aceita), sem derrubar o processo.
+            try {
+                responderRef?.invoke(
+                    500, Logic.corpoErroJson("falha interna", "falha_interna"),
+                )
+            } catch (ignorado: Exception) { }
         } catch (e: Throwable) {
-            // Atender nunca derruba o processo.
+            // Atender nunca derruba o processo — e nunca fecha sem
+            // corpo se ainda der para escrever.
+            try {
+                responderRef?.invoke(
+                    500, Logic.corpoErroJson("falha interna", "falha_interna"),
+                )
+            } catch (ignorado: Exception) { }
+        } finally {
+            // Fecha suave sempre: recusa antes de ler o pedido
+            // (sessao fechada, cabecalho grande, sem cabecalho de
+            // controle) nao pode gerar RST que apague o JSON.
+            fecharSuave(cliente)
         }
     }
+
+    private fun erroSessaoFechada(): String =
+        Logic.corpoErroJson("sessao de controle fechada", "sessao_encerrada")
 
     /** Parse com teto de profundidade; null = JSON invalido (400). */
     private fun lerJsonObjeto(corpo: String): JSONObject? {
@@ -507,5 +853,11 @@ class ControlServer(
 
     companion object {
         const val PORTA = 8770
+
+        // Graca para a escrita da resposta terminar antes de o
+        // socket ser fechado a forca (cliente que para de ler).
+        // JSON de comando e curto; captura (JPEG base64) e a maior
+        // resposta e sai em muito menos que isso numa tailnet viva.
+        const val GRACA_ESCRITA_MS = 10_000L
     }
 }

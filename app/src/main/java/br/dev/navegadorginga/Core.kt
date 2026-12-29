@@ -37,25 +37,36 @@ object Core {
         } else {
             extrairFallback(url, maxChars)
         }
-        return sanitizarResultado(resultado)
+        return sanitizarResultado(resultado, maxChars)
     }
 
     /**
      * Cinto e suspensorio sobre o que volta do nucleo/reserva:
-     * URL sem userinfo/fragmento, titulo com teto, links so
-     * http/https com teto de tamanho e de quantidade.
+     * URL sem userinfo/fragmento, titulo e texto com teto (texto
+     * truncado sinalizado), links so http/https com teto de
+     * tamanho, de quantidade e de varredura.
      */
-    private fun sanitizarResultado(resultado: JSONObject): JSONObject {
+    private fun sanitizarResultado(
+        resultado: JSONObject,
+        maxChars: Int,
+    ): JSONObject {
         val url = resultado.optString("url")
         if (url.isNotBlank()) {
             resultado.put("url", Logic.urlSemUserinfoFragmento(url))
         }
         val titulo = resultado.optString("titulo")
         if (titulo.length > 300) resultado.put("titulo", titulo.take(300))
+        val (texto, textoTruncado) = Logic.limitarTextoPagina(
+            resultado.optString("texto"), maxChars,
+        )
+        if (textoTruncado) {
+            resultado.put("texto", texto)
+            resultado.put("truncado", true)
+        }
         val links = resultado.optJSONArray("links")
         if (links != null) {
             val limpos = org.json.JSONArray()
-            for (i in 0 until links.length()) {
+            for (i in 0 until minOf(links.length(), 500)) {
                 if (limpos.length() >= 60) break
                 val link = links.optJSONObject(i) ?: continue
                 val endereco = link.optString("u")

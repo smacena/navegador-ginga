@@ -451,9 +451,19 @@ pub fn url_publica_permitida(url: &str) -> Result<(), String> {
         };
     }
     // to_socket_addrs nao tem timeout: thread com teto de espera.
+    // A espera tem teto (5 s), a thread nao: DNS travado fica
+    // bloqueado no resolvedor alem do teto, e cada chamada nova
+    // criava outra thread. Semaforo limita as resolucoes em voo;
+    // sem vaga, recusa sem criar thread (a vaga volta quando a
+    // resolucao termina, mesmo depois do timeout de quem esperou).
+    let vaga = match VagaDns::adquirir() {
+        Some(vaga) => vaga,
+        None => return Err("host nao resolveu".into()),
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let host_dns = host.clone();
     std::thread::spawn(move || {
+        let _vaga = vaga;
         let resultado = std::net::ToSocketAddrs::to_socket_addrs(&(host_dns.as_str(), porta))
             .map(|iter| iter.collect::<Vec<_>>());
         let _ = tx.send(resultado);
@@ -495,11 +505,61 @@ fn cache_dns_consultar(host: &str) -> Option<bool> {
 
 fn cache_dns_guardar(host: &str, publico: bool) {
     if let Ok(mut cache) = cache_dns().lock() {
+        // Poda o expirado antes de pensar em limpar tudo: entrada
+        // vencida nao ocupa o teto nem forca clear do cache util.
+        cache.retain(|_, (quando, _)| quando.elapsed() < Duration::from_secs(60));
         if cache.len() > 256 {
             cache.clear();
         }
         cache.insert(host.to_string(), (std::time::Instant::now(), publico));
     }
+}
+
+/// Teto de resolucoes DNS simultaneas no nucleo. A thread de
+/// resolucao pode ficar bloqueada no resolvedor do sistema alem
+/// do timeout de espera de quem chamou; sem teto, host que nao
+/// resolve acumula thread a cada tentativa.
+const MAX_RESOLUCOES_DNS: usize = 4;
+
+struct VagaDns(&'static std::sync::atomic::AtomicUsize);
+
+impl VagaDns {
+    fn adquirir() -> Option<VagaDns> {
+        Self::adquirir_em(&contador_dns())
+    }
+
+    fn adquirir_em(
+        contador: &'static std::sync::atomic::AtomicUsize,
+    ) -> Option<VagaDns> {
+        use std::sync::atomic::Ordering;
+        let mut atual = contador.load(Ordering::SeqCst);
+        loop {
+            if atual >= MAX_RESOLUCOES_DNS {
+                return None;
+            }
+            match contador.compare_exchange_weak(
+                atual,
+                atual + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(VagaDns(contador)),
+                Err(visto) => atual = visto,
+            }
+        }
+    }
+}
+
+impl Drop for VagaDns {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn contador_dns() -> &'static std::sync::atomic::AtomicUsize {
+    static CONTADOR: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    &CONTADOR
 }
 
 /// Decisao sobre um redirect do modo 1. Bloqueio de seguranca
@@ -907,6 +967,36 @@ mod tests {
         // Muitos nos rasos tambem batem no teto.
         let raso = format!("<html><body>{}</body></html>", "<p>x</p>".repeat(70_000));
         assert!(complexidade_excessiva(&raso));
+    }
+
+    #[test]
+    fn vaga_dns_tem_teto_e_nao_estoura() {
+        // Contador proprio (vazado de proposito para ser 'static):
+        // prova teto e devolucao sem criar thread nem resolver
+        // nome nenhum, e sem mexer no contador global.
+        let contador: &'static std::sync::atomic::AtomicUsize =
+            Box::leak(Box::new(std::sync::atomic::AtomicUsize::new(0)));
+        let mut vagas = Vec::new();
+        for _ in 0..MAX_RESOLUCOES_DNS {
+            vagas.push(VagaDns::adquirir_em(&contador).expect("vaga livre"));
+        }
+        assert_eq!(
+            contador.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_RESOLUCOES_DNS
+        );
+        // Alem do teto: recusa, sem incrementar.
+        assert!(VagaDns::adquirir_em(&contador).is_none());
+        assert_eq!(
+            contador.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_RESOLUCOES_DNS
+        );
+        // Soltar uma vaga devolve o lugar: da para adquirir de novo.
+        vagas.pop();
+        assert_eq!(
+            contador.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_RESOLUCOES_DNS - 1
+        );
+        assert!(VagaDns::adquirir_em(contador).is_some());
     }
 
     #[test]

@@ -1,11 +1,17 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.3.2** (0.3.0: abas de verdade, video com som e tela
-cheia; 0.3.1: auditoria de icones refeita depois que o Sandro
-reprovou a ponta da 0.3.0 na previa; 0.3.2: ponta do icone de
-recarregar na geometria B aprovada por ele em imagem antes de
-aplicar — a curva entra no meio da seta. Detalhes em
+do Sandro. Versao **0.3.3** (0.3.0: abas de verdade, video com som e
+tela cheia; 0.3.1: auditoria de icones refeita; 0.3.2: ponta do
+icone de recarregar na geometria B aprovada por ele em imagem;
+0.3.3: toque em janela incorporada com interruptor por sessao e
+respostas em JSON nos caminhos conhecidos, depois do teste
+Epic no S22, da auditoria independente da 0.3.3 e de quatro
+rodadas de correcao pos-auditoria/re-auditoria (efeito postado
+rechecado antes de executar, escrita com graca, leitura e
+resposta de acao com tetos, navegacao segurada por DNS cancelada
+por navegacao nova que o app enxerga — inclusive voltar/
+avancar/recarregar manuais e tentativa bloqueada). Detalhes em
 docs/AUDITORIA.md).
 
 ## O que ele e
@@ -97,18 +103,22 @@ sai e onde cai:
   - *Copiar links da pagina* — texto e endereco de cada link
     http/https, sem repetir, para a area de transferencia.
     Ate 500 links; o aviso diz se bateu no limite.
-- **Controle do Ginga** — tempo da sessao e registro de acoes.
+- **Controle do Ginga** — tempo da sessao, interruptor de toques em
+  janelas incorporadas (ver "Controle pelo Ginga") e registro de acoes.
 
 Todas essas ferramentas sao **so do Sandro**: so o toque fisico dele
 dispara qualquer uma. O servidor de controle nao tem comando para
-isso, e o clique remoto so clica em elemento da pagina via JavaScript,
-nunca na interface nativa. Um elemento da pagina com texto parecido
-(ex.: "Salvar pagina em PDF", "Extrair tabelas") ainda cai na
-confirmacao de clique sensivel.
+isso. O clique remoto clica em elemento da pagina via JavaScript e o
+toque por coordenadas (`tocar`) e despachado so dentro da pagina (no
+WebView da aba ativa): nenhum dos dois alcanca a interface nativa —
+barra, menu e ferramentas manuais ficam fora do caminho. Um elemento
+da pagina com texto parecido (ex.: "Salvar pagina em PDF", "Extrair
+tabelas") ainda cai na confirmacao de clique sensivel.
 
 Fora do escopo por decisao registrada: seguir links do mesmo site em
-lote (proximo passo possivel, com limite escolhido na tela), abas
-multiplas, sincronizacao, extensoes e upload de arquivo.
+lote (proximo passo possivel, com limite escolhido na tela),
+sincronizacao, extensoes e upload de arquivo. (Abas multiplas
+entraram na 0.3.0, depois do teste no S22.)
 
 ## Controle pelo Ginga
 
@@ -131,7 +141,15 @@ multiplas, sincronizacao, extensoes e upload de arquivo.
   sessao aberta por voce + faixa de rede + cabecalho + confirmacoes
   + registro. Conexao que nasce no proprio aparelho (app local ou
   pagina aberta no celular conectando no `100.x` dele mesmo) e
-  recusada, e das 4 vagas simultaneas no maximo 2 sao por IP.
+  recusada. Vagas de conexao: 4 por geracao de sessao, no
+  maximo 2 por IP dentro da geracao e teto duro global de 8
+  somando geracoes — conexao da sessao anterior ainda entregando
+  o JSON dela nao bloqueia a sessao nova, mas fechar e reabrir
+  varias vezes nao acumula threads sem limite. Escrita de
+  resposta tem graca de 10 s: cliente que para de ler tem o
+  socket fechado e a vaga liberada, em vez de bloquear para
+  sempre; recusa por fila cheia nao escreve nem drena na thread
+  que aceita conexoes.
 - Acoes sensiveis pedem confirmacao na tela antes de executar, sobre
   o elemento real resolvido na pagina (todos os rotulos —
   texto/aria-label/title/alt/value de botao —, id/name/class e
@@ -147,28 +165,126 @@ multiplas, sincronizacao, extensoes e upload de arquivo.
   localizacao de site sao negados direto, com registro: sem a
   permissao Android correspondente, conceder nao funcionaria
   (decisao pendente abaixo). Leitura e navegacao comum nao pedem.
-  Sem resposta em 60 s, a resposta e nao e o dialogo sai da tela.
+  Confirmacao sem resposta dentro do prazo (no maximo 60 s, e
+  nunca alem do prazo do comando menos a margem de resposta):
+  o dialogo sai da tela, nada e executado e a resposta e JSON
+  `aguardando_confirmacao` — nao e um "nao" seu nem silencio.
+  Negado na tela, fila de confirmacao cheia e sessao encerrada
+  tem desfechos proprios (`confirmacao_negada`,
+  `fila_confirmacao_cheia`, `sessao_encerrada`).
   Limite honesto: pagina hostil controla o DOM que a confirmacao le,
   entao pode tentar adulterar o que ela mostra; a confirmacao e uma
   barreira forte contra clique acidental/automatico, nao prova
   absoluta do que a pagina fara.
 - Encerrar ou vencer a sessao cancela dialogo pendente e invalida
-  comando/lote em andamento: nada continua numa sessao nova.
+  comando/lote em andamento: nenhum efeito novo comeca numa sessao
+  nova. Efeito ja submetido (JS ja entregue ao motor da pagina,
+  navegacao ja entregue ao WebView, download ja enfileirado) pode
+  concluir, porque nao ha como recolher o que ja foi entregue.
+- **Janela incorporada (iframe)**: no teste Epic de 28/12/2026, o
+  Ginga clicou em "Obter" e o modal de checkout R$ 0,00 abriu num
+  iframe de outra origem: a leitura nao enxergava o modal e o
+  clique por texto voltava "elemento nao encontrado"; o Sandro
+  tocou em "Adicionar a biblioteca" e "Continuar navegando" ele
+  mesmo. Para isso existe o comando **`tocar`** (x/y de 0 a 1000,
+  relativos a area visivel da pagina): o toque e despachado so
+  dentro da pagina (no WebView da aba ativa), nao na barra, no
+  menu nem nas ferramentas manuais — nem nas bordas (1000 e o
+  ultimo pixel do WebView). Com dialogo do app aberto, app fora
+  da tela, video em tela cheia ou ponto sob o teclado, o toque e
+  recusado com `erro_tipo` proprio (`dialogo_aberto`,
+  `activity_pausada`, `tela_cheia`, `teclado_aberto`), sem tocar
+  as cegas. A leitura (`ler`/`ler_rapido`) sinaliza
+  `janelas_incorporadas` (quantas, visiveis, `sem_acesso` — outra
+  origem ou janela isolada; `outra_origem` e apelido do mesmo
+  numero) com a dica captura+tocar, sem vazar conteudo da janela;
+  no `ler_rapido` (fora da tela) a dica manda abrir na aba visivel
+  antes, porque captura e tocar sao sempre da aba visivel.
+- **Por que confirmar?** Com o interruptor desligado (padrao),
+  cada toque pede confirmacao na tela, com anel marcando o ponto:
+  e a barreira para o Ginga nao tocar em comprar/pagar/aceitar
+  dentro de uma janela que ele nem consegue ler. Se voce quiser,
+  ligue **"Permitir toques em janelas incorporadas sem confirmar
+  cada um"** no dialogo de tempo ou no menu Controle: vale so
+  naquela sessao, desliga sozinho ao fechar ou vencer, e libera
+  **so** toques dentro da pagina/janelas incorporadas — enviar
+  formulario, baixar arquivo, digitar em campo sensivel e as
+  ferramentas manuais continuam pedindo confirmacao. Todo toque
+  fica no registro com coordenadas e site.
+- **Resposta em JSON nos caminhos conhecidos**: no mesmo teste,
+  varias chamadas voltaram vazias (curl 52). Sessao vencida, fila
+  cheia, confirmacao sem resposta dentro do prazo, timeout e
+  excecao devolvem `{"ok":false,"erro":...,"erro_tipo":...}`
+  legivel, com prazo maximo por comando, e a recusa fecha a
+  conexao sem RST (desliga a escrita e drena o pedido nao lido)
+  para o JSON nao se perder no fechamento. Efeito postado para
+  a tela (clique/digitacao/envio via JS, abertura/navegacao,
+  transferencia do modo 2, captura, rolagem, espera) carrega a
+  geracao da sessao e o prazo do comando e recheca os dois (e a
+  mesma aba/WebView) dentro do runnable, antes de executar: se a
+  espera estourou, a sessao fechou, o prazo util passou ou a aba
+  trocou, o efeito nao comeca depois da resposta de falha —
+  retry nao duplica acao sensivel. Navegacao segurada esperando
+  DNS (aba visivel e modo 2) e cancelada por navegacao nova que
+  o app enxerga — link/redirect de documento, endereco digitado,
+  comando, voltar/avancar/recarregar manuais (barra, voltar do
+  sistema/preditivo, menu, incrementando a geracao antes de
+  navegar) e tambem por tentativa bloqueada antes de carregar
+  (endereco, comando `abrir`, `ler_rapido`, link externo) —,
+  pela limpeza do modo 2, por pressao de memoria que descarta o
+  WebView rapido e pelo fechamento da sessao; e ela so carrega
+  na view capturada quando foi pedida, nunca num WebView
+  recriado depois. Limite da API do WebView, declarado: submit
+  POST e `history.back()`/navegacao SPA da propria pagina nao
+  passam por `shouldOverrideUrlLoading` nem sao expostos ao
+  app, entao essas navegacoes nao cancelam a segurada — uma
+  segurada anterior ainda pode carregar depois delas.
+  Limite, sem promessa de "nada orfao" em absoluto: efeito ja
+  submetido nao pode ser recolhido — JS ja entregue ao motor da
+  pagina, navegacao ja entregue ao WebView, toque cujo DOWN ja
+  desceu (vira CANCEL, mas a pagina pode ter visto o DOWN) e
+  download ja enfileirado podem concluir; nesses casos o
+  desfecho e "resultado desconhecido, nao repita sem conferir",
+  dito no JSON quando a resposta nao voltou. Nao e promessa
+  absoluta: cliente que some no meio, rede que cai ou processo
+  morto pelo Android ainda podem deixar uma chamada sem corpo.
+  Excecao deliberada: conexao fora da faixa do Tailscale ou do
+  proprio aparelho continua fechada em silencio no accept.
 - Leitura (`ler`, `ler_rapido`, seletor) nunca devolve valor de
   campo: senha, codigo e token digitados nao saem da pagina.
+  A leitura tem tetos no Kotlin, nao so no JS da pagina: texto
+  ate o `max` pedido, ate 80 elementos com campos tetados e
+  lista fechada de campos, com `truncado`/`elementos_truncado`
+  sinalizando corte — pagina hostil que adultera a propria
+  serializacao nao devolve resposta sem teto. Resultado de acao
+  (clicar/digitar/enviar/rolar) volta em lista fechada de campos
+  tetados, e a resposta crua do JS tem teto conferido antes de
+  ser desembrulhada. Janela incorporada
+  visivel considera ancestral (opacidade, `pointer-events`,
+  `aria-hidden`, via `checkVisibility` quando o WebView tem).
+  Limite declarado: `clip-path`/clip de ancestral e `transform`
+  que desloca/encolhe visualmente sem zerar o retangulo nao sao
+  conferidos — elemento cortado/deslocado pode contar como
+  visivel na leitura (o `na_tela` so pega deslocamento para
+  fora da tela);
+  contagem de janelas truncada gera a dica
+  captura+tocar mesmo com zero visiveis ate o teto de varredura,
+  porque pode haver janela alem dele.
 - Toda acao do Ginga fica no registro visivel (menu), guardado no
   aparelho, so com o host das URLs (sem caminho/query), sem senhas
   nem valores digitados.
 
-### Ligar o Tailscale (passo a passo, quando voce quiser)
+### Tailscale (ligado em 28/12/2026)
 
-1. Instale o app **Tailscale** no S22 e entre na sua tailnet.
-2. Aprove a entrada do Muse na tailnet pelo link que o Ginga te
-   mandar (so voce aprova).
-3. Antes de login importante, crie uma regra de acesso (ACL) na
-   tailnet limitando o Muse a alcancar **so a porta 8770** do S22.
-4. Abra o Navegador do Ginga, ligue o interruptor, escolha o tempo.
-   O Ginga confere com `GET /status` no endereco `100.x` do celular.
+Ja esta ligado e provado no aparelho: o Muse entrou na tailnet com
+a sua aprovacao, a regra de acesso (ACL) limita o Muse a alcancar
+**so a porta 8770** do S22, e o teste conjunto funcionou no S22 de
+verdade (foi assim que o teste Epic da 0.3.3 aconteceu). Para usar:
+abra o Navegador do Ginga, ligue o interruptor, escolha o tempo; o
+Ginga confere com `GET /status` no endereco `100.x` do celular. Se
+um dia precisar refazer: instale o Tailscale no S22, entre na
+tailnet, aprove a entrada do Muse (so voce aprova) e recrie a ACL
+da porta 8770 antes de login importante.
 
 ## Tres modos de leitura
 
@@ -205,8 +321,11 @@ Toda chamada exige o cabecalho `X-Ginga-Controle` e, nos POSTs,
 `Content-Type: application/json`. Comandos: `status`, `abrir`,
 `voltar`, `avancar`, `recarregar`, `ler`, `extrair`, `ler_rapido`,
 `clicar` (por `id` ou `texto`), `digitar` (por `id` ou `campo`, com
-`valor` e `enviar` opcional), `rolar`, `captura`, `esperar`, `enviar`.
-Respostas sao JSON curto e filtrado (economia de tokens).
+`valor` e `enviar` opcional), `rolar`, `captura`, `esperar`, `enviar`,
+`tocar` (x/y de 0 a 1000 na area visivel da pagina; confirmacao na
+tela ou interruptor da sessao, ver acima). O `status` informa
+`toques_incorporados_sem_confirmacao`. Respostas sao JSON curto e
+filtrado (economia de tokens), inclusive nos erros.
 
 ## Build
 
@@ -215,13 +334,17 @@ testes do Rust, nucleo compilado para arm64 com cargo-ndk, testes
 unitarios e lint do app, `assembleDebug`, publicacao na release
 `latest` com `SHA256SUMS.txt`. O APK **nao e depuravel** nos dois
 tipos de build (`isDebuggable = false` em debug e release; release
-tambem sai com a chave fixa). **Estado em 28/12/2026:** a 0.2.5 foi
+tambem sai com a chave fixa). **Estado em 29/12/2026:** a 0.2.5 foi
 instalada e testada pelo Sandro no S22 ("funcionou"); a 0.3.0 foi a
-rodada dos tres pontos desse teste (abas, som do video, icone) e
-a 0.3.1 refez a auditoria de icones e a 0.3.2 aplicou a ponta
-B aprovada pelo Sandro em imagem,
-com auditoria integral da mudanca (detalhes e limites em
-docs/AUDITORIA.md). O repositorio e publico por decisao do Sandro.
+rodada dos tres pontos desse teste (abas, som do video, icone), a
+0.3.1 refez a auditoria de icones, a 0.3.2 (ponta B aprovada por ele
+em imagem) foi instalada por ele no S22, e o teste Epic nessa
+versao, ja com Tailscale e ACL ligados, originou a 0.3.3 (toque em
+janela incorporada + respostas em JSON), que passou por auditoria
+independente, pela rodada de correcao dela e por mais duas
+rodadas apos re-auditoria, antes de qualquer push
+(detalhes e limites em docs/AUDITORIA.md). O repositorio e publico
+por decisao do Sandro.
 
 Assinatura: chave debug **fixa** do projeto
 (`app/keystore/debug.keystore.b64`, alias `androiddebugkey`), para
@@ -276,10 +399,55 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
 - O modo leitura e heuristico: pagina muito interativa ou conteudo
   que so nasce com rolagem/clique pode sair incompleto; o PDF comum e
   o HTML salvo sao as saidas.
-- A 0.2.5 foi provada no S22 pelo Sandro; abas, som do video do G1
-  e o icone novo da 0.3.2 so o aparelho dele prova. A etapa
-  Tailscale (ligar derrubou a internet dele em 28/12; causa nao
-  provada) continua pendente.
+- Provado no S22 pelo Sandro: a 0.2.5 ("funcionou"), a instalacao da
+  0.3.2 e o controle pela tailnet com ACL (teste Epic). Ainda sem
+  veredito dele no aparelho: abas no uso, som do video do G1, a ponta
+  do icone na barra real e o toque em janela incorporada da 0.3.3
+  (compilado e testado em logica e harness local, nao instalado).
+  Toque por coordenada acerta o ponto da captura: se a pagina
+  rolar/mudar entre a captura e o toque, o toque cai onde o ponto
+  estiver — por isso o marcador e a confirmacao quando o interruptor
+  esta desligado; se a pagina navegar, a sessao fechar ou o
+  interruptor desligar entre a decisao e o despacho, o toque e
+  abortado/cancelado. Com o interruptor ligado, um toque dentro da
+  pagina pode acionar o que estiver naquele ponto, inclusive botao
+  sensivel dentro da janela incorporada: e a escolha que o
+  interruptor representa, so naquela sessao e com registro de todo
+  desfecho (coordenadas, site e resultado).
+- O gesto do `tocar` e sintetico: um DOWN+UP curto despachado no
+  WebView, sem pressao real, arrastar, pinca ou toque longo, e com
+  duracao fixa. Pagina que exija gesto "de verdade" (ou que
+  distinga o sintetico) pode nao responder como ao dedo; isso so o
+  aparelho e o site provam. Nao ha teto de toques por sessao alem da
+  confirmacao/interruptor e do registro — teto e decisao pendente
+  abaixo.
+- O titulo da pagina mostrado nas confirmacoes e controlado pela
+  pagina (ela escolhe o proprio titulo); o host ao lado e a parte
+  confiavel para decidir. Pagina hostil tambem controla o DOM que a
+  leitura e a confirmacao de clique enxergam.
+- Mesma URL nao prova mesmo conteudo: se a pagina trocou o
+  conteudo sob a mesma URL entre a leitura (modo 2 ou 3) e a
+  acao — pagina que muda sem navegar, sessao, teste A/B —, a
+  transferencia rele a tela e confere o rotulo do elemento, mas
+  rotulo igual nao prova mesmo elemento nem mesmo destino. A
+  confirmacao sobre o elemento real cobre a acao sensivel; a
+  nao-sensivel pode acertar elemento homonimo trocado.
+- Dialogos: a recusa `dialogo_aberto` do `tocar` cobre os
+  dialogos do app, incluindo o "sair da pagina?" da pagina
+  (`beforeunload`), que agora abre no dialogo do app em vez do
+  dialogo do sistema do WebView. `alert` da pagina vira aviso
+  curto e confirma; `confirm`/`prompt` sao negados sem dialogo;
+  login basico HTTP e certificado de cliente sao cancelados sem
+  dialogo (sem suporte); upload nao e suportado e janela nova sem
+  gesto (ou alem do limite de abas) e recusada — os dois com
+  registro agregado e aviso com teto de toast na aba visivel. Dialogo do
+  sistema Android fora do app (permissao do sistema, instalador,
+  seletor de outro app) nao e rastreado: em geral ele pausa o
+  app e o toque recusa com `activity_pausada`, mas um dialogo do
+  sistema que nao pause o app pode nao ser detectado.
+- Toque sob o teclado e recusado pela altura do inset do teclado
+  (API 30+; o S22 esta bem acima disso). Teclado que sobrepoe sem
+  reportar inset, ou API 26-29, pode nao ser detectado.
 
 ## Decisoes do Sandro (nao aplicadas)
 
@@ -296,3 +464,6 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
 - Camera/microfone/localizacao para sites: hoje negados direto,
   sem permissao Android no manifesto; conceder exigiria pedir as
   permissoes do Android e decidir site a site.
+- Teto de toques por sessao (ex.: maximo de `tocar` com o
+  interruptor ligado antes de voltar a confirmar): hoje nao ha
+  teto, so confirmacao/interruptor e registro de todo desfecho.
