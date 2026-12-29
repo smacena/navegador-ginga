@@ -1853,3 +1853,51 @@ pacote oficial real, caminho AndroidX do WebView dele,
 CDP real (Input/screenshot/Emulation), mouse/teclado
 fisicos, servico/Doze/bateria/morte de processo e
 WebSocket vivo minimizado/tela desligada por horas.
+
+## CI 0.8.0 — correcao de lint (2026-12-29)
+
+CI run 52629643769 falhou em testDebugUnitTest/lintDebug/
+assembleDebug. Lint standalone reproduzido com fontes +
+classpath completo (~/workspace/ng-lint.sh; sem classpath o
+UAST nao resolve tipos e os erros somem): 4 erros, nao 2.
+
+- ThreadConstraint x2: Bitmap.compress (@WorkerThread) na UI
+  em capturarVisivel (extensao) e na captura da sessao de
+  controle. Correcao sem baseline/suppress: desenho continua
+  na UI; compressao vai para executorCaptura dedicado
+  (1 rodando + 1 na fila, daemon, fila cheia = erro claro).
+  capturarVisivel virou assincrono (responder exatamente uma
+  vez, qualquer thread; enviarParaContexto posta na UI).
+  Captura da sessao espera a compressao com trava limitada
+  pelo deadline do comando (teto 10 s) e recheca sessao
+  antes/depois. Bitmap reciclado em todo caminho, inclusive
+  desistencia com desenho em andamento (publica-e-recheca) e
+  original apos reduzir (antes vazava). compress retornando
+  false vira erro claro em vez de imagem vazia com ok.
+- NewApi x2 (so o modelo completo via):
+  ByteArrayOutputStream.toString(Charset) e API 33 com
+  minSdk 26 em PacoteExtensao; trocado por
+  String(bytes, Charsets.UTF_8), mesmo comportamento.
+- registerReceiver de ACTION_SCREEN_ON/OFF ganhou
+  RECEIVER_NOT_EXPORTED na API 33+ (fallback abaixo);
+  broadcast do sistema chega igual, receptor fechado para
+  outros apps. O lint nao acusava; era o correto.
+
+Auditoria da correcao: sem deadlock (nenhuma trava nova
+segurada entre threads; UI nunca espera o executor), prazo
+limitado nos dois lados, tela desligada nao muda (captura da
+extensao ja exigia primeiro plano; desenho e o mesmo
+instante, compressao posterior nao depende da tela).
+Contencao nova declarada: captura da sessao e da extensao
+dividem o executorCaptura; simultaneas alem de 1+1 recebem
+erro claro e podem repetir.
+
+Provas: lint standalone 0 erros, 29 warnings pre-existentes
+(SetTextI18n, ClickableViewAccessibility, icone monocromatico
+etc.; warning nao reprova o lintDebug). Suite Kotlin 417/417,
+ponte Node 88/88, COMPILE_OK, APK 0.8.0/versionCode 19 sem
+bump, permissoes inalteradas (4), mesma chave, nao depuravel,
+SHA-256 c9c02f687bd16c6ff0aa94c6fd7c46dc50aae88fd2877b89e216
+dd62dc92f245. Sem push/CI/instalacao (coordenador faz); so o
+CI do GitHub prova o lintDebug do Gradle e so o S22 prova a
+captura real nos dois caminhos.

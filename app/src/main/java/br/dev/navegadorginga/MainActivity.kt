@@ -255,6 +255,15 @@ class MainActivity : Activity() {
         { fio -> Thread(fio, "ginga-ferramentas").apply { isDaemon = true } },
         ThreadPoolExecutor.AbortPolicy(),
     )
+    // Compressao JPEG da captura da extensao (captureVisibleTab):
+    // Bitmap.compress e @WorkerThread, nunca na UI. 1 rodando +
+    // 1 na fila; fila cheia recusa com erro claro e recicla o
+    // bitmap em vez de acumular bitmaps de tela inteira.
+    private val executorCaptura = ThreadPoolExecutor(
+        1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(1),
+        { fio -> Thread(fio, "ginga-captura").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy(),
+    )
     private val ferramentaRodando = AtomicBoolean(false)
     // Geracao da ferramenta: watchdog do evaluate e callback
     // tardio nao soltam a trava da ferramenta seguinte.
@@ -3975,19 +3984,63 @@ class MainActivity : Activity() {
                 override fun abaAtivaId(): Int =
                     estadoAbas.ativaId.toInt()
 
-                override fun capturarVisivel(): String? {
+                override fun capturarVisivel(
+                    responder: (String?) -> Unit,
+                ) {
+                    // Desenho na UI (quem chama posta na UI);
+                    // compressao JPEG e @WorkerThread e sai da UI
+                    // para o executorCaptura. responder exatamente
+                    // uma vez, de qualquer thread; bitmap reciclado
+                    // em todo caminho (sucesso, erro, fila cheia).
                     val view = webView
-                    if (view.width <= 0 || view.height <= 0) return null
-                    val bitmap = Bitmap.createBitmap(
-                        view.width, view.height, Bitmap.Config.ARGB_8888,
-                    )
-                    view.draw(Canvas(bitmap))
-                    val saida = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 80, saida)
-                    bitmap.recycle()
-                    return "data:image/jpeg;base64," + Base64.encodeToString(
-                        saida.toByteArray(), Base64.NO_WRAP,
-                    )
+                    if (view.width <= 0 || view.height <= 0) {
+                        responder(null)
+                        return
+                    }
+                    val bitmap = try {
+                        Bitmap.createBitmap(
+                            view.width, view.height,
+                            Bitmap.Config.ARGB_8888,
+                        )
+                    } catch (e: Exception) {
+                        responder(null)
+                        return
+                    }
+                    try {
+                        view.draw(Canvas(bitmap))
+                    } catch (e: Exception) {
+                        bitmap.recycle()
+                        responder(null)
+                        return
+                    }
+                    try {
+                        executorCaptura.execute {
+                            val captura = try {
+                                val saida = ByteArrayOutputStream()
+                                if (bitmap.compress(
+                                        Bitmap.CompressFormat.JPEG,
+                                        80, saida,
+                                    )
+                                ) {
+                                    "data:image/jpeg;base64," +
+                                        Base64.encodeToString(
+                                            saida.toByteArray(),
+                                            Base64.NO_WRAP,
+                                        )
+                                } else {
+                                    null
+                                }
+                            } catch (e: Exception) {
+                                null
+                            } finally {
+                                bitmap.recycle()
+                            }
+                            responder(captura)
+                        }
+                    } catch (e: RejectedExecutionException) {
+                        bitmap.recycle()
+                        responder(null)
+                    }
                 }
 
                 override fun abrirPainel(
@@ -7504,46 +7557,126 @@ class MainActivity : Activity() {
         if (!sessaoOk(geracao)) return erroSessao()
         val abaAlvo = abaAtiva
         val viewAlvo = abaAlvo.view
-        val referencia = AtomicReference<JSONObject>()
+        val referencia = AtomicReference<Bitmap>()
+        val desistiu = AtomicBoolean(false)
         // Desenho postado recheca sessao/deadline/cancelamento
         // dentro do runnable: captura nao acontece orfa depois de
-        // a sessao fechar ou a espera estourar.
+        // a sessao fechar ou a espera estourar. Na UI so desenha e
+        // reduz; Bitmap.compress e @WorkerThread e roda no
+        // executorCaptura, depois da postagem.
         val postagem = executarNaUiSeVale(
             geracao, deadlineMs, esperaMaxMs = 15_000,
             aindaVale = { abaAindaVale(abaAlvo, viewAlvo) },
         ) {
             val largura = viewAlvo.width.coerceAtLeast(1)
             val altura = viewAlvo.height.coerceAtLeast(1)
-            val bitmap = Bitmap.createBitmap(largura, altura, Bitmap.Config.ARGB_8888)
-            viewAlvo.draw(Canvas(bitmap))
-            val escala = 720f / largura
-            val menor = if (escala < 1f) {
-                Bitmap.createScaledBitmap(
-                    bitmap, 720, (altura * escala).toInt().coerceAtLeast(1), true
-                )
-            } else {
-                bitmap
-            }
-            val bytes = ByteArrayOutputStream()
-            menor.compress(Bitmap.CompressFormat.JPEG, 70, bytes)
-            referencia.set(
-                JSONObject().put("ok", true)
-                    .put("formato", "jpeg-base64")
-                    .put("largura", menor.width)
-                    .put("altura", menor.height)
-                    .put(
-                        "imagem",
-                        Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
-                    )
+            val bitmap = Bitmap.createBitmap(
+                largura, altura, Bitmap.Config.ARGB_8888,
             )
+            var menor: Bitmap? = null
+            try {
+                viewAlvo.draw(Canvas(bitmap))
+                val escala = 720f / largura
+                menor = if (escala < 1f) {
+                    Bitmap.createScaledBitmap(
+                        bitmap, 720,
+                        (altura * escala).toInt().coerceAtLeast(1), true,
+                    )
+                } else {
+                    bitmap
+                }
+                if (menor !== bitmap) bitmap.recycle()
+                // Publica e so entao confere a desistencia: se a
+                // espera estourou com o desenho em andamento, um
+                // dos dois lados recicla (quem tirar da referencia
+                // recicla; se ninguem tirou, recicla aqui).
+                if (!referencia.compareAndSet(null, menor)) {
+                    menor.recycle()
+                } else if (desistiu.get()) {
+                    referencia.getAndSet(null)?.recycle()
+                }
+                menor = null
+            } catch (e: Exception) {
+                if (!bitmap.isRecycled) bitmap.recycle()
+                menor?.let { if (!it.isRecycled) it.recycle() }
+                throw e
+            }
         }
-        erroPostagem(postagem, "captura")?.let { return it }
-        val resultado = referencia.get()
+        erroPostagem(postagem, "captura")?.let { erro ->
+            desistiu.set(true)
+            referencia.getAndSet(null)?.recycle()
+            return erro
+        }
+        val menor = referencia.getAndSet(null)
             ?: return JSONObject().put("ok", false)
                 .put("erro", "captura falhou")
                 .put("erro_tipo", "falha_interna")
+        // Sessao/deadline rechecados antes de comprimir e
+        // responder: captura nao entrega orfa.
+        if (!sessaoOk(geracao)) {
+            menor.recycle()
+            return erroSessao()
+        }
+        val restanteMs = deadlineMs - System.currentTimeMillis()
+        if (restanteMs <= 0) {
+            menor.recycle()
+            return erroPrazo("captura nao comecou")
+        }
+        // Compressao no executorCaptura (@WorkerThread), espera
+        // limitada pelo deadline do comando. Depois do submit o
+        // bitmap e da tarefa: ela recicla no finally mesmo se a
+        // espera estourar (comprimir JPEG de 720px e trabalho
+        // curto e limitado; ninguem recicla por baixo dela).
+        val larguraFinal = menor.width
+        val alturaFinal = menor.height
+        val imagem = AtomicReference<String>()
+        val trava = CountDownLatch(1)
+        try {
+            executorCaptura.execute {
+                try {
+                    val bytes = ByteArrayOutputStream()
+                    if (menor.compress(
+                            Bitmap.CompressFormat.JPEG, 70, bytes,
+                        )
+                    ) {
+                        imagem.set(
+                            Base64.encodeToString(
+                                bytes.toByteArray(), Base64.NO_WRAP,
+                            ),
+                        )
+                    }
+                } catch (e: Exception) {
+                    // imagem fica null: falha_interna abaixo
+                } finally {
+                    menor.recycle()
+                    trava.countDown()
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            menor.recycle()
+            return JSONObject().put("ok", false)
+                .put("erro", "captura falhou")
+                .put("erro_tipo", "falha_interna")
+        }
+        val respondeu = try {
+            trava.await(
+                minOf(restanteMs, 10_000L), TimeUnit.MILLISECONDS,
+            )
+        } catch (e: InterruptedException) {
+            false
+        }
+        if (!respondeu) return erroPrazo("captura nao terminou")
+        val imagemFinal = imagem.get()
+            ?: return JSONObject().put("ok", false)
+                .put("erro", "captura falhou")
+                .put("erro_tipo", "falha_interna")
+        if (!sessaoOk(geracao)) return erroSessao()
         registrar("Ginga capturou a tela da pagina")
-        return resultado
+        return JSONObject().put("ok", true)
+            .put("formato", "jpeg-base64")
+            .put("largura", larguraFinal)
+            .put("altura", alturaFinal)
+            .put("imagem", imagemFinal)
     }
 
     // ---------------------------------------------------------- toque

@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -117,8 +118,13 @@ class HospedeiroExtensoes(
         fun navegarAbaReal(id: Int, url: String)
         fun webViewDaAba(id: Int): WebView?
         fun abaAtivaId(): Int
-        /** Captura da aba visivel em data URL, ou null. */
-        fun capturarVisivel(): String?
+        /**
+         * Captura da aba visivel em data URL, ou null. Chamada
+         * na UI thread (desenho); a compressao JPEG roda fora da
+         * UI (@WorkerThread) e [responder] e chamado exatamente
+         * uma vez, de qualquer thread.
+         */
+        fun capturarVisivel(responder: (String?) -> Unit)
         /** Abre o painel lateral (HTML da extensao) na tela. */
         fun abrirPainel(
             extensao: ExtensaoInstalada,
@@ -494,13 +500,21 @@ class HospedeiroExtensoes(
             true
         }
         try {
-            contextoApp.registerReceiver(
-                receptorTela,
-                IntentFilter().apply {
-                    addAction(Intent.ACTION_SCREEN_OFF)
-                    addAction(Intent.ACTION_SCREEN_ON)
-                },
-            )
+            val filtroTela = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            // Broadcasts do sistema chegam mesmo com
+            // NOT_EXPORTED; a flag (API 33+) fecha o receptor
+            // para outros apps sem mudar o comportamento.
+            if (Build.VERSION.SDK_INT >= 33) {
+                contextoApp.registerReceiver(
+                    receptorTela, filtroTela,
+                    Context.RECEIVER_NOT_EXPORTED,
+                )
+            } else {
+                contextoApp.registerReceiver(receptorTela, filtroTela)
+            }
             receptorTelaRegistrado = true
         } catch (e: Exception) {
             // Sem receptor, o estado da tela e conferido no
@@ -3212,12 +3226,16 @@ class HospedeiroExtensoes(
                         "Cannot capture tab without host permission"
                     )
                 }
+                // Desenho na UI; compressao fora dela e resposta
+                // assincrona (responder/erro/ok aceitam qualquer
+                // thread: enviarParaContexto posta na UI).
                 relogio.post {
-                    val captura = retorno.capturarVisivel()
-                    if (captura == null) {
-                        erro("Failed to capture tab")
-                    } else {
-                        ok(captura)
+                    retorno.capturarVisivel { captura ->
+                        if (captura == null) {
+                            erro("Failed to capture tab")
+                        } else {
+                            ok(captura)
+                        }
                     }
                 }
             }

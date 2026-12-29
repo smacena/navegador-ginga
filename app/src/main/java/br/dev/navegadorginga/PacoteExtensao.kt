@@ -770,11 +770,17 @@ object PacoteExtensao {
                                 entrada.name
                         )
                     }
+                    // String(bytes, charset): o toString(Charset)
+                    // do ByteArrayOutputStream so existe da API 33
+                    // e o minSdk e 26 (NewApi do lint do CI).
                     if (entrada.name == "manifest.json") {
-                        manifestoTexto = guardado!!.toString(Charsets.UTF_8)
+                        manifestoTexto = String(
+                            guardado!!.toByteArray(), Charsets.UTF_8,
+                        )
                     } else if (guardado != null) {
-                        catalogos[entrada.name] =
-                            guardado.toString(Charsets.UTF_8)
+                        catalogos[entrada.name] = String(
+                            guardado.toByteArray(), Charsets.UTF_8,
+                        )
                     }
                     fluxo.closeEntry()
                 }
