@@ -466,8 +466,17 @@ object Logic {
 
     /** Mensagem de registro: uma linha so, sem controle, teto ~120. */
     fun limparMensagemRegistro(mensagem: String): String {
+        // Controles, bidi e zero-width fora: registro nao e
+        // forjado nem esconde texto (auditoria 5).
         val limpa = mensagem.map { c ->
-            if (c.code < 0x20 || c.code == 0x7f) ' ' else c
+            if (c.code < 0x20 || c.code == 0x7f ||
+                c in '\u200B'..'\u200F' || c in '\u202A'..'\u202E' ||
+                c in '\u2066'..'\u2069' || c == '\uFEFF'
+            ) {
+                ' '
+            } else {
+                c
+            }
         }.joinToString("").replace(Regex(" {2,}"), " ").trim()
         return if (limpa.length <= 120) limpa else limpa.take(117) + "..."
     }
@@ -764,12 +773,33 @@ object Logic {
         return try {
             val uri = URI(url)
             (uri.scheme == "http" || uri.scheme == "https") &&
+                // Userinfo (usuario:senha@) fora: phishing e
+                // credencial em URL nao entram por nenhum portao
+                // (manual, extensao, painel, DNR, download).
+                uri.userInfo == null &&
                 uri.host != null &&
                 (uri.port == -1 || uri.port in 1..65535) &&
                 !hostPrivadoOuLocal(uri.host)
         } catch (e: Exception) {
             false
         }
+    }
+
+    /**
+     * Nome de download seguro: sem caminho, sem nome oculto
+     * (.bashrc), sem so pontos/espacos, com teto. O
+     * DownloadManager recebe isto, nunca o nome cru do site.
+     */
+    fun nomeDownloadSeguro(bruto: String?): String {
+        var nome = (bruto ?: "")
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('.', ' ', '_')
+            .take(120)
+            .trim('.', ' ')
+        if (nome.isEmpty()) nome = "download"
+        return nome
     }
 
     // ------------------------------------------------- clique sensivel
@@ -1997,6 +2027,35 @@ object Logic {
         fun ativar(id: Long): Boolean {
             if (id !in ids) return false
             ativaId = id
+            return true
+        }
+
+        /**
+         * Move a aba para o indice pedido (-1 = fim), como
+         * chrome.tabs.move. Retorna (de, para) ou null.
+         */
+        fun mover(id: Long, novoIndice: Int): Pair<Int, Int>? {
+            val de = ids.indexOf(id)
+            if (de < 0) return null
+            ids.removeAt(de)
+            val para = if (novoIndice < 0) {
+                ids.size
+            } else {
+                novoIndice.coerceIn(0, ids.size)
+            }
+            ids.add(para, id)
+            return de to para
+        }
+
+        /** Reordena para a lista dada (mesmo conjunto de ids). */
+        fun reordenar(novaOrdem: List<Long>): Boolean {
+            if (novaOrdem.size != ids.size ||
+                novaOrdem.toSet() != ids.toSet()
+            ) {
+                return false
+            }
+            ids.clear()
+            ids.addAll(novaOrdem)
             return true
         }
 

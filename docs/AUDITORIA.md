@@ -1494,3 +1494,362 @@ simulado, compilacao API 36, APK local com assets. So o S22
 prova: fundo vivo, injecao real, painel, CDP de verdade e,
 principalmente, se a Meta aceita este ambiente no login da
 extensao oficial (incremento 2).
+
+
+## 0.5.0 — hospedeiro de extensoes, incremento 2 (2026-12-29)
+
+Instalador de pacote oficial (SAF, CRX3 com assinatura
+verificada, ZIP seguro, consentimento pt-BR, instalacao
+atomica com rollback, atualizacao preservando dados,
+desinstalar), painel de login em tela cheia (link externo e
+popup em aba, cookies persistentes) com tela de diagnostico
+sem segredo, e AndroidX WebKit 1.18.0 (estavel atual; APIs
+de mundo isolado estaveis nela, feature-check com fallback
+document_start e injecao antiga). Correcoes do incremento 1:
+proxy por metodo (sem TypeError), DNR dinamico persistente,
+painel fecha ao desligar.
+
+Auditoria integral do proprio diff, em cascata. Achados
+corrigidos na mesma rodada: CRX curto derrubava com indice
+fora do limite; etiqueta protobuf gigante truncava para
+campo conhecido; duplicado local de ZIP passava; Bearer
+sobrevivia a limpeza de segredo (ordem das regras); registro
+de content script postado entrava depois de desligar
+(geracao anti-corrida); popup/link de login abria atras do
+painel em tela cheia; DNR lido sem copia sincronizada;
+diagnostico escrevia em rajada; interface GingaExt presente
+sem extensao ligada; painel aberto na atualizacao ficava com
+token revogado; seletor SAF com filtro de MIME escondia
+.crx; botoes da tela de extensoes cortavam no celular;
+leitura de arquivo/catalogo repetida a cada aba (cache com
+teto, limpo em atualizar/desinstalar); callback de
+instalacao apos Activity morta. Re-auditoria limpa nos
+pontos acima; residuais declarados em docs/EXTENSAO-MUSE.md
+(ZIP64 recusado, verified_contents nao conferido, POST do
+painel, frameId sempre 0, mundo isolado depende do WebView).
+
+Provas: suite Kotlin 264/264 (223 + 41 novos do instalador),
+ponte.js em Node 31/31, compilacao API 36 com AndroidX no
+classpath local, APK local 0.5.0/versionCode 16, permissoes
+inalteradas (nenhuma nova), mesma chave de assinatura,
+SHA-256 ea9a5993d52c6c4a7066d7c062ba83dc2fb3c09f09cfb1674
+706baa60aea7f12. Sem push/CI/instalacao nesta rodada
+(coordenador faz no fim). So o S22/a conta dele prova:
+mundo isolado no WebView dele, pacote oficial real, login
+no painel e se a Meta aceita este ambiente.
+
+
+## 0.6.0 — hospedeiro de extensoes, incremento 3 (2026-12-29)
+
+CDP confiavel (marcador temporario de titulo para aba certa
+mesmo com URL/titulo repetidos, sessao com dono, targetId,
+params validados/normalizados, prazo por metodo, tetos de
+pendentes/eventos, reconexao com replay de enable, detach
+com motivo, depuracao com confirmacao e auto-desligar apos
+30 min sem sessao) e comportamento tipo PC (mouse
+hover/tooltip/clique direito com menu da pagina e
+contextMenus.onClicked de verdade, clique do meio,
+voltar/avancar, roda; teclado fisico Ctrl+T/W/L/R,
+Ctrl+Shift+T, Ctrl+Tab, Ctrl+1..9, zoom, Alt+setas, F5,
+Esc; tabs.move/reload/goBack/goForward, onMoved/
+onHighlighted, tabGroups.onRemoved/onMoved, windows
+basico, webNavigation SPA/fragmento/erro,
+runtime.onSuspend).
+
+Auditoria integral do proprio diff, em cascata. Achados
+corrigidos na mesma rodada: Ctrl+Shift+T inalcancavel
+(ordem do atalho); hash de AbaInfo mutavel perdendo o
+"de" do tabs.onMoved; sessao CDP sem dono (outra extensao
+usava/desanexava, desligar uma extensao fechava as sessoes
+de todas, desinstalar/atualizar nao fechava a dela);
+targetId alcancando pagina de extensao/fundo alheio;
+fallback URL+titulo casando pagina de extensao; titulo-
+marcador vazando para tabs.onUpdated/titulo da aba; toque
+longo em texto quebraria a selecao nativa (menu so em
+link/imagem, page via clique direito ou menu da pagina);
+repeat de tecla abrindo/fechando aba em rajada; tooltip/
+selecao sem decodificar unicode do JS; reconexao com
+replay falhando em silencio, executor morto lancando na
+thread de leitura, socket zumbi apos fechar durante a
+reconexao; contextMenus.create com id duplicado
+substituindo em silencio (agora erra como o Chrome);
+windows.create sem teto de URLs; tabGroups.onCreated
+disparando ao entrar em grupo existente. Re-auditoria
+limpa nos pontos acima; residuais declarados em
+docs/EXTENSAO-MUSE.md (onDetached/onAttached/onReplaced
+nao disparam, onCommitted aproximado, marcador em aba
+atras pausada pode nao confirmar, sinal da roda e CDP real
+so o aparelho prova, socket CDP ligado expoe paginas
+logadas a outros apps — mitigado com confirmacao,
+auto-desligar e nao persistir, nao eliminado).
+
+Provas: suite Kotlin 318/318 (264 + 54 novos), ponte.js em
+Node 47/47, compilacao API 36, APK local
+0.6.0/versionCode 17, permissoes inalteradas (nenhuma
+nova), mesma chave de assinatura, nao depuravel,
+SHA-256 0e1bf64fa8ffabc2377396dbe9022dfff11dfd66371e14339
+77561eb3035f591. Sem push/CI/instalacao nesta rodada
+(coordenador faz no fim). Roteiro de teste:
+docs/TESTE-S22-0.6.0.md. So o S22/a conta dele prova: CDP
+real (Input/screenshot/Emulation), mouse/teclado fisicos,
+menu com a extensao oficial logada e se a Meta aceita
+este ambiente.
+
+
+## 0.7.0 — hospedeiro de extensoes, incremento 4 (2026-12-29)
+
+Ciclo de vida e bateria: servico em primeiro plano proprio
+da extensao (ExtensaoService, separado do da sessao de
+controle, specialUse justificado, START_NOT_STICKY,
+stopWithTask, notificacao pt-BR com Parar), alarme
+inexacto do Android para chrome.alarms em Doze, polling de
+manutencao adaptativo, fundo ocioso que dorme/acorda por
+evento com fila sem duplicar, porta longa e sessao de
+depuracao segurando vivo, teto de vida 12 h com reinicio
+limpo, watchdog de carga e renderer morto, portoes de
+captura fora da tela, recuperacao ao reabrir sem depuracao
+nem sessao CDP ressuscitando, modelo de bateria e
+contadores no diagnostico. Decisoes puras em CicloVida.kt.
+
+Auditoria integral do proprio diff, em cascata, com foco na
+superficie sensivel (servico em primeiro plano).
+Achados corrigidos na mesma rodada: servico tentaria subir
+no iniciar antes do onResume e registraria falha falsa
+(activity nasce visivel); re-sobe a cada onResume mesmo com
+a mesma notificacao (guard por nomes + servico ativo);
+instalar/atualizar/runtime.reload ressuscitariam o fundo
+parado na notificacao (guard central no ligarFundo: parado
+ou encerrando nao liga); evento/mensagem/porta durante o
+fundo LIGANDO caiam no vazio (fila tambem durante ligando,
+entrega apos a carga); sidePanel.open com a tela desligada
+respondia ok sem abrir (pendente unico, abre ao voltar);
+fundo 1x1 visivel clicavel no canto (nao clicavel, sem
+foco, fora da acessibilidade); fundo preso em LIGANDO
+seguraria a fila para sempre (watchdog de 2 min reinicia);
+renderer do fundo morto deixava estado VIVO falso
+(onRenderProcessGone religa limpo, painel so registra);
+alarme periodico reagendado nao persistia (morte do
+processo reentregaria o vencimento); reabrir apos Parar so
+religava fundo com service_worker (religa qualquer fundo
+ligado, servico continua so para quem precisa).
+Conferido sem achado: nenhuma permissao nova no manifesto
+(so componentes novos exported=false), POST_NOTIFICATIONS
+continua sem pedido em runtime, ferramentas manuais e
+sessao de controle inalcancaveis pelo servico/receiver
+novos (callbacks so encerram fundo/entregam alarme),
+depuracao nao religa ao reabrir nem sessao CDP ressuscita
+(plano de recuperacao testado), Parar para de verdade
+(fundos+servico+alarme do Android) e processo morto nao
+ressuscita (START_NOT_STICKY, sem receptor de boot),
+sem busy-loop (piso de manutencao testado) e sem wake
+lock. Re-auditoria limpa nos pontos acima; residuais
+declarados em docs/EXTENSAO-MUSE.md (sono de 30 min por
+nao enxergarmos o WebSocket, alarme inexacto atrasa em
+Doze e nao acorda processo morto, timers escondidos podem
+estrangular, sem acordar por volta da rede).
+
+Provas: suite Kotlin 374/374 (318 + 56 novos), ponte.js em
+Node 54/54 (47 + 7 novos), compilacao API 36, APK local
+0.7.0/versionCode 18, permissoes inalteradas (nenhuma
+nova), mesma chave de assinatura, nao depuravel. Sem
+push/CI/instalacao nesta rodada (coordenador faz no fim).
+Roteiro de teste: docs/TESTE-S22-0.7.0.md. So o S22/tempo
+real prova: servico/Doze/bateria/morte de processo no
+aparelho dele e o WebSocket da oficial vivo minimizado.
+
+## 0.8.0 — hospedeiro de extensoes, incremento 5 final (2026-12-29)
+
+Auditoria de seguranca completa de toda a superficie de
+extensoes + navegador (instalador com pacote hostil,
+hospedeiro/origem falsa/token/mundo isolado/fallback/
+ponte, CDP ligado, servico em primeiro plano,
+painel/popup/opcoes, DNR, storage particionado,
+diagnostico sem segredo, SSRF/DNS em navegacao manual,
+extensao, painel, redirect DNR e CDP, ferramentas
+manuais/scraping inalcancaveis remotamente e pela
+extensao, sessao de controle separada da extensao,
+permissoes do manifesto Android, backup/exportacao,
+logs/registro sem segredo), com correcoes na mesma rodada
+e re-auditoria em cascata. Regressao a cada versao da
+extensao e documentacao de uso entregues junto
+(docs/REGRESSAO-EXTENSAO.md, docs/USO-EXTENSAO-MUSE.md,
+docs/TESTE-S22-FINAL.md).
+
+### Alta/media-alta (corrigidos)
+
+- Pagina de extensao em aba comum ganhava contexto
+  privilegiado: qualquer .html da origem falsa era servido
+  e, sem token registrado, o hospedeiro criava contexto
+  PAINEL com token+ponte para aquela WebView. ID oficial e
+  conhecivel; navegar a aba para a origem falsa executava
+  a pagina com APIs de painel. Correcao: so https/porta
+  padrao/sem userinfo; aba comum so recebe
+  web_accessible_resources declarados (matches lidos do
+  manifesto) e sem injecao de token (pagina inerte);
+  __ginga/* bloqueado exceto ponte.js; aba aberta pela
+  propria extensao (tabs.create/tabs.update/windows.create
+  para a pagina dela) registra o contexto na WebView antes
+  de carregar. criarAbaReal nao usa mais contains() no
+  host (https://127.0.0.1/.extensao.ginga.local/ passava
+  pelo portao) e navegarAbaReal aceita a origem falsa
+  legitima (tabs.update para a propria pagina estava
+  quebrado em silencio).
+- Consentimento nao listava sites de content_scripts:
+  pacote com content script <all_urls> e sem
+  host_permissions mostrava "Nenhum site". Agora lista
+  "injeta codigo em" por match, com o mesmo aviso de
+  TODOS os sites, e o que muda em relacao a instalada.
+- limparSegredos vazava formatos comuns: JSON citado
+  ("access_token": "x"), Authorization Basic (removia so
+  a palavra), Cookie depois do primeiro par, userinfo em
+  URL e token em caminho longo. Reescrita com testes.
+- Content script alcancava runtime.connectNative pelo
+  prefixo "runtime.connect". Conjunto de APIs de conteudo
+  agora e exato.
+- Portas colidiam entre extensoes/contextos (mapa global
+  por id escolhido no JS, sobrescrita e entrega para quem
+  nao era extremo). Chave interna isolada por extensao e
+  so extremo da mesma extensao posta/desconecta.
+- Debugger/scripting/CSS/captura/content script podiam
+  atingir pagina de extensao (host <all_urls> casa a
+  origem falsa). Bloqueado por helper puro de URL de
+  pagina de extensao em attach por aba/targetId (alvo so
+  page comum), validarExecucaoScript (tambem so
+  http/https), insertCSS/removeCSS, captureVisibleTab,
+  injecao e bootstrap (guarda por hostname).
+- Metodos CDP destrutivos/fora da aba passavam dentro dos
+  dominios permitidos (Browser.close/crash, Page.crash,
+  Target.createTarget/closeTarget, Storage.
+  clearDataForOrigin, IO.read, Tracing.start) e URL em
+  Fetch.continueRequest/Network.loadNetworkResource nao
+  passava pelo SSRF. Blocklist estreita + urlsParaConferir
+  pelo mesmo portao da navegacao; Target.setAutoAttach
+  mantido (automacao pode usar).
+
+### Media (corrigidos)
+
+- DNR: regex compilada a cada pedido sem protecao contra
+  backtracking catastrofico (Chrome usa RE2), teto so por
+  chamada (updates repetidos passavam de 30 mil), condicao
+  nao suportada ignorada aplicando a regra mais amplo que
+  o declarado, dominio de ||DOMINIO sensivel a caixa.
+  Agora regex segura (tamanho, sem backreference/
+  lookaround/quantificador aninhado) com cache, mescla
+  com teto total dinamico/sessao sem aplicar parcial,
+  regra com condicao nao honrada nao aplica, filtro sem
+  caixa por padrao e ||dominio/caminho como prefixo.
+  Loop de redirect DNR A->B->A cortado (10 em 10 s por aba).
+- Nome/descricao/arquivo do pacote forjavam consentimento/
+  tela/log (quebras, bidi, zero-width, tamanho):
+  textoExibicaoSeguro aplicado em consentimento, arquivo,
+  tela de extensoes, diagnostico e log de despacho;
+  registro sem bidi/zero-width.
+- Instalacao conferia so nome/versao do manifesto no
+  disco: agora reanalisa os bytes e exige equivalencia
+  completa com o consentido (id, origem, permissoes,
+  sites, content scripts, service worker, chaves).
+- sidePanel.setOptions aceitava caminho sem validacao
+  (guardado e carregado depois): caminhoSeguro em
+  setOptions e em webViewParaPagina.
+- URL com userinfo passava no portao geral (phishing/
+  credencial em URL): recusada em Logic.urlPermitida,
+  valendo para manual, extensao, painel, DNR e download.
+- Nome de download podia ser "..", "." ou oculto
+  (.bashrc): Logic.nomeDownloadSeguro.
+- Flood/DoS de extensao consentida mas hostil/bugada:
+  teto de alarmes (500, nome 200, numeros finitos, periodo
+  ate 1 ano, vencidos periodicos por aritmetica sem loop
+  desde 1970), menus (200, titulo 200), badge por
+  extensao (16, antes global), storage restaurar
+  respeitando cota/contagem e copia profunda (referencia
+  nao fura cota), persistencias coalescidas por
+  extensao/tipo sem recriar pasta apos desinstalar,
+  leituras de dados do disco com teto (storage/sync/
+  alarmes/DNR/diagnostico/manifesto), arquivo de extensao
+  lido ate 8 MB e cache menor, log de despacho com rate
+  limit por extensao+API, fragmentos WebSocket do CDP com
+  teto total de 32 MB.
+- Alarmes nao recarregavam ao religar a extensao;
+  config JSON embutida escapando < (Json.escrever) alem
+  do </; ajustes de seguranca explicitos na WebView de
+  extensao (safeBrowsing, file/universal access off,
+  geolocation off); permissions.contains conferindo
+  origins; estado em memoria limpo ao desinstalar
+  (portas, pendentes, selo, persistencias); fundo nao e
+  criado sem service_worker; JSON recusando numero
+  infinito (1e999) e resposta nao serializavel virando
+  lastError em vez de promessa pendurada; RSA do CRX
+  minimo elevado de 1024 para 2048 bits (a loja usa
+  2048+).
+
+### Conferido sem achado novo
+
+Manifesto Android so com INTERNET, FOREGROUND_SERVICE,
+FOREGROUND_SERVICE_SPECIAL_USE e POST_NOTIFICATIONS
+declarada sem pedido em runtime; allowBackup=false,
+cleartext off, componentes internos exported=false,
+regras de backup/extracao excluindo tudo. Instalador
+(zip-slip, symlink, setuid, duplicados, executavel
+nativo, tetos, zip bomb, CRX3 com toda prova verificada
+e chave derivando o id), token amarrado a WebView,
+canal AndroidX conferindo token/WebView/origem, storage
+particionado por id, SSRF/DNS (privado/reservado/formas
+numericas/IPv6, DNS fora da UI com geracao anti-corrida),
+sessao de controle so na tailnet com comandos em lista
+fechada e ferramentas manuais fora dela e da extensao,
+servicos da sessao e da extensao separados, sem
+Log/println na superficie de extensoes, nativeMessaging
+com erro honesto sem fingir companheiro.
+
+### Residuais honestos (nao eliminados)
+
+- Socket CDP ligado expoe paginas abertas, inclusive
+  logadas, a outros apps do aparelho. Mitigado (nasce
+  desligado, confirmacao, auto-desligar em 30 min, nao
+  persiste), nao eliminado: e o desenho do
+  chrome.debugger sobre WebView.
+- WAR aberto em aba comum e servido inerte (sem token),
+  mas os matches declarados nao sao conferidos contra a
+  pagina que pede (shouldInterceptRequest nao da o
+  referer de forma confiavel); o privilegio, que era o
+  risco, nao vaza.
+- Contexto de conteudo reusa token apos atualizacao da
+  extensao: script antigo em pagina aberta opera sob o
+  manifesto novo ate recarregar a pagina.
+- WebSocket nao passa pela interceptacao SSRF; DNS
+  rebinding TOCTOU entre conferencia e conexao do WebView
+  e estrutural; redirect seguido pelo DownloadManager
+  nao e reconferido (dito na confirmacao do download).
+- Fallback sem mundo isolado compartilha chrome.*/
+  prototipos com a pagina (token em clausura); segunda
+  extensao na mesma pagina no fallback cruza a ponte.
+- Fundo e pagina WebView emulando service worker, origem
+  falsa nao e chrome-extension://, fetch do fundo/painel
+  passa pelo CORS do WebView, CSP da pagina da extensao
+  pode bloquear a config injetada, all_frames com
+  sender.frameId sempre 0, eventos listados em
+  docs/EXTENSAO-MUSE.md ainda nao disparam.
+- Concorrencia residual em listas mutaveis (registro de
+  abas/menus) entre threads; pacote grande (ate 50 MB)
+  ainda pode pressionar memoria na analise.
+- Chave de assinatura do APK publica no repositorio:
+  qualquer pessoa assina atualizacao aceita pelo Android.
+  Decisao anterior do Sandro registrada; instalar so de
+  fonte conhecida conferindo SHA-256.
+- verified_contents do header CRX nao conferido (a
+  assinatura do pacote e); ZIP64/multi-disco recusados.
+
+### Provas desta rodada
+
+Suite Kotlin 417/417 (374 + 43 novos: RegressaoAlvoTest
+13 + Incremento5Test 30), ponte em Node 88/88 (54 + 34
+novos de regressao do alvo), compilacao API 36
+(COMPILE_OK), APK local 0.8.0/versionCode 19 com
+permissoes inalteradas, mesma chave, nao depuravel e
+icone intacto (conferencia no relatorio da rodada). Sem
+push/CI/instalacao nesta rodada (coordenador faz no fim).
+So o S22/conta do Sandro prova: aceitacao pela Meta,
+pacote oficial real, caminho AndroidX do WebView dele,
+CDP real (Input/screenshot/Emulation), mouse/teclado
+fisicos, servico/Doze/bateria/morte de processo e
+WebSocket vivo minimizado/tela desligada por horas.

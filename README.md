@@ -1,10 +1,39 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.4.0** (0.4.0: incremento 1 do hospedeiro de
-extensoes MV3 — alvo unico e a extensao oficial do Muse
-funcionando aqui sem intermediarios; fundo emulado, ponte
-chrome.* do subconjunto que ela declara publicamente,
+do Sandro. Versao **0.8.0** (0.8.0: incremento 5, final, do
+hospedeiro de extensoes MV3 — auditoria de seguranca
+completa da superficie de extensoes + navegador com
+correcoes (pagina de extensao so com contexto registrado,
+WAR so declarado, portas isoladas, CDP sem metodo
+destrutivo e com SSRF, DNR com teto/regex segura,
+diagnostico sem segredo), regressao a cada versao da
+extensao (aviso fora do alvo no consentimento/diagnostico,
+diagnostico exportavel copiar/compartilhar, suite nomeada)
+e documentacao de uso. Guia: docs/USO-EXTENSAO-MUSE.md;
+regressao: docs/REGRESSAO-EXTENSAO.md; roteiro final no
+aparelho: docs/TESTE-S22-FINAL.md.
+0.7.0: incremento 4 — ciclo de vida e bateria: fundo da
+extensao vivo com o app minimizado/tela desligada com
+servico em primeiro plano proprio e notificacao com
+Parar, alarmes acordando em Doze, fundo ocioso que dorme
+e acorda por evento, recuperacao ao reabrir sem a
+depuracao religar sozinha. Roteiro: docs/TESTE-S22-0.7.0.md.
+0.6.0: incremento 3 do hospedeiro de extensoes MV3 — CDP
+confiavel (aba certa mesmo com URL repetida, sessao com
+dono, reconexao, depuracao com confirmacao e desligamento
+automatico apos 30 min sem uso) e comportamento tipo PC
+(mouse com hover/tooltip, clique direito com menu da
+pagina e das extensoes, teclado fisico com atalhos de
+navegador).
+0.5.0: incremento 2 do hospedeiro de
+extensoes MV3 — instalador de pacote pelo canal oficial
+(seletor de arquivos, CRX com assinatura verificada,
+consentimento em pt-BR), painel de login em tela cheia com
+diagnostico de erros sem segredo, e AndroidX WebKit com
+mundo isolado por extensao onde o WebView suporta.
+0.4.0: incremento 1 — fundo emulado, ponte chrome.* do
+subconjunto que a extensao oficial declara publicamente,
 extensao de teste nossa, menu Extensoes e depuracao CDP
 atras de interruptor do Sandro. Ver docs/EXTENSAO-MUSE.md.
 0.3.5: automacao mais perto da
@@ -55,10 +84,14 @@ docs/AUDITORIA.md).
   `confirm`/`prompt` da pagina sao negados sem dialogo.
 - WebView do sistema, interface programatica com visual proprio
   (claro/escuro seguindo o sistema, icones vetoriais), sem
-  AndroidX/Compose, sem telemetria e sem servico permanente: o
-  unico servico em segundo plano e o da sessao de controle, que
-  so existe enquanto a sessao que voce abriu esta aberta, com
-  notificacao visivel. APK de poucos MB, so arm64. Permissoes:
+  Compose e sem telemetria (AndroidX WebKit entrou no
+  incremento 2, so para mundo isolado/document_start das
+  extensoes). Sem servico permanente: os servicos em
+  primeiro plano sao o da sessao de controle (so enquanto a
+  sessao que voce abriu esta aberta) e o do fundo da
+  extensao (so com extensao ligada com fundo), os dois com
+  notificacao visivel e botao de parar. APK de poucos MB,
+  so arm64. Permissoes:
   INTERNET, servico em primeiro plano (e o tipo dele) e
   notificacoes declarada mas nunca pedida em runtime (ver
   "Controle pelo Ginga").
@@ -680,7 +713,7 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
   confirmacao/interruptor e registro de todo desfecho.
 
 
-## Extensoes (0.4.0, em construcao)
+## Extensoes (0.8.0, incrementos 1-5 entregues)
 
 Projeto: hospedar a extensao oficial do Muse neste
 navegador, falando direto com os servidores da Meta, sem
@@ -690,15 +723,81 @@ e requisito. Nao copiamos nem descompilamos codigo da Meta e
 nao contornamos autenticacao: construimos o hospedeiro, a
 extensao oficial entra pelo canal oficial e o login e seu.
 
-Hoje (incremento 1): menu **Extensoes** com a extensao de
-teste escrita por nos (fundo emulado em WebView oculta,
-content script, mensagens, storage, abas/grupos, alarmes,
-painel lateral) e o interruptor de **depuracao CDP**
-(`chrome.debugger`), desligado por padrao — enquanto ligado,
-qualquer app do aparelho pode alcancar o socket de depuracao
-das paginas abertas, por isso so ligue quando for usar a
-extensao. Detalhes, rotas pesquisadas, riscos e plano em
-`docs/EXTENSAO-MUSE.md`. A extensao oficial ainda nao entra
-nesta versao: instalador pelo canal oficial e o proximo
-incremento, e so o teste com a sua conta prova se a Meta
-aceita este ambiente.
+Como instalar a oficial: na tela **Extensoes**, o botao
+**Pagina oficial** abre https://muse.ai/chrome-extension
+(obtenha/instale no Chrome por la); depois **Instalar de
+arquivo (.crx/.zip)** abre o seletor do Android para voce
+escolher o pacote que obteve. Este app nao baixa pacote da
+loja por conta propria nem modifica o pacote: a assinatura
+do CRX e verificada (adulterado e recusado), ZIP entra sem
+assinatura com aviso, e uma tela de consentimento lista
+nome, versao, ID, permissoes e sites em linguagem clara
+antes de instalar. Atualizar preserva os dados da extensao;
+desinstalar apaga pacote e dados, com confirmacao.
+
+Painel de login em tela cheia: link externo e popup de
+autenticacao abrem em aba (o painel fecha para a aba
+aparecer; reabra o painel depois do login), cookies
+persistem no perfil. O botao **Diagnostico** de cada
+extensao mostra versao da extensao e do hospedeiro,
+permissoes, avisos fora do alvo conhecido, estado do
+fundo/bateria/contadores e os ultimos erros sem segredo
+(token, senha e query de URL omitidos), com **Copiar** e
+**Compartilhar** — e o que mandar para o Ginga quando uma
+versao nova da extensao quebrar. Se a versao nova pedir
+permissao/site/recurso fora do alvo conhecido, o
+consentimento de atualizacao e o diagnostico avisam antes
+de quebrar em silencio; a tela de Extensoes mostra as
+duas versoes e o aviso na linha da extensao.
+
+Content script roda em mundo isolado por extensao
+(AndroidX WebKit) onde o WebView do aparelho suporta; a
+tela de Extensoes diz se o seu suporta. Sem suporte, cai
+para document_start com token em clausura. Recarregue as
+paginas abertas depois de instalar/ligar uma extensao.
+
+O interruptor de **depuracao CDP** (`chrome.debugger`)
+continua desligado por padrao e agora pede confirmacao ao
+ligar — enquanto ligado, qualquer app do aparelho pode
+alcancar o socket de depuracao das paginas abertas,
+inclusive logadas, por isso so ligue quando for usar a
+extensao. Ele desliga sozinho apos 30 minutos sem uso e
+nao volta ligado ao reabrir o app. Com a depuracao ligada,
+a extensao anexa na aba certa mesmo com duas abas na mesma
+pagina, clica/digita/screenshot via CDP e, se o socket
+cair, a sessao reconecta repetindo os dominios ligados.
+
+Comportamento tipo PC: com mouse fisico, hover mostra o
+titulo (`title`) da pagina, clique direito abre o menu de
+contexto (copiar, abrir em nova aba, baixar imagem e os
+itens que as extensoes registrarem — tocar num item avisa
+a extensao de verdade), clique do meio abre link em aba
+atras e a roda rola a pagina. Toque longo em link/imagem
+ou menu > **Menu da pagina** abrem o mesmo menu sem mouse.
+Com teclado fisico: Ctrl+T/W/L/R, Ctrl+Shift+T reabre a
+aba fechada, Ctrl+Tab troca de aba, Ctrl+1..9 vai para a
+aba, Ctrl++/−/0 zoom, Alt+setas volta/avanca, F5
+recarrega, Esc para o carregamento.
+
+Fundo vivo minimizado (0.7.0): extensao ligada com fundo
+continua trabalhando com o app minimizado e a tela
+desligada, com notificacao visivel e botao **Parar** —
+parar encerra o fundo ate voce reabrir o app (a extensao
+continua ligada no registro), fechar o app tambem encerra,
+e processo morto nao ressuscita sozinho. Alarmes da
+extensao acordam o aparelho pelo alarme inexacto do
+Android (em Doze profundo pode atrasar minutos); fundo
+ocioso por 30 minutos dorme e acorda por evento (alarme,
+mensagem, aba). Ao reabrir, dados e alarmes voltam, mas a
+depuracao CDP nunca volta ligada sozinha. O **Diagnostico**
+mostra estado do fundo, modelo de bateria e contadores.
+Nenhuma permissao nova: sem a permissao de notificacoes do
+app, o aviso fica em "Apps ativos" e o fundo roda igual.
+
+Uso passo a passo em `docs/USO-EXTENSAO-MUSE.md`;
+regressao a cada versao da extensao (suite num comando +
+checklist) em `docs/REGRESSAO-EXTENSAO.md`; roteiro final
+de teste no S22 em `docs/TESTE-S22-FINAL.md`; detalhes,
+rotas pesquisadas e riscos em `docs/EXTENSAO-MUSE.md`;
+auditoria completa em `docs/AUDITORIA.md`. So o teste com
+a sua conta prova se a Meta aceita este ambiente no login.

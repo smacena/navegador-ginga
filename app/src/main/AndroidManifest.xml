@@ -80,5 +80,38 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-started remote-control session server for the device owner own browser automation; the session is opened, timed and closed by the user on the device, with a visible notification and a stop action." />
         </service>
+
+        <!-- Alarme inexacto do proximo chrome.alarms da
+             extensao (incremento 4): acorda o processo em Doze
+             para entregar o alarme, sem permissao nova, sem
+             exact alarm, sem wake lock. Exported=false: so o
+             PendingIntent do proprio app dispara. -->
+        <receiver
+            android:name=".AlarmeExtensaoReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action
+                    android:name="br.dev.navegadorginga.ALARME_EXTENSAO" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Fundo da extensao ligada (incremento 4): servico
+             proprio, separado do da sessao de controle, so
+             enquanto houver extensao ligada com
+             service_worker. START_NOT_STICKY no codigo:
+             processo morto nao ressuscita fundo. stopWithTask:
+             tirar o app dos recentes encerra o fundo
+             (minimizar nao encerra). Tipo specialUse pelo
+             mesmo motivo do da sessao; nenhuma permissao nova
+             alem das ja declaradas acima. -->
+        <service
+            android:name=".ExtensaoService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:stopWithTask="true">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Background host for a browser extension the device owner installed and enabled in this browser; keeps the extension service worker alive while the app is minimized, with a visible notification and a stop action, and ends when the user stops it, disables the extension or closes the app." />
+        </service>
     </application>
 </manifest>

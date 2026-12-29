@@ -11,8 +11,8 @@ android {
         applicationId = "br.dev.navegadorginga"
         minSdk = 26
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.4.0"
+        versionCode = 19
+        versionName = "0.8.0"
         // S22 Ultra e arm64; uma ABI so mantem o APK leve.
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -74,7 +74,10 @@ android {
 }
 
 dependencies {
-    // Sem AndroidX/Compose de proposito: interface programatica e
-    // WebView do sistema. Menos peso, menos superficie.
+    // AndroidX so o WebKit (incremento 2 das extensoes):
+    // document_start, canal de mensagens e mundo isolado por
+    // extensao, com feature-check e fallback. Interface segue
+    // programatica, sem Compose/AppCompat.
+    implementation(libs.androidx.webkit)
     testImplementation(libs.junit)
 }

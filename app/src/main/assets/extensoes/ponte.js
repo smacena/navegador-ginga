@@ -1,32 +1,105 @@
 // Ponte chrome.* do hospedeiro de extensoes do Navegador do Ginga.
 //
 // Injetada ANTES do script da extensao em cada contexto (fundo,
-// painel lateral, popup, content script). Fala com o Kotlin pela
-// interface GingaExt (metodo chamar com token da injecao) e
-// recebe respostas/eventos por funcoes globais que o hospedeiro
-// chama via evaluateJavascript.
+// painel lateral, popup, content script). Dois transportes:
+// - Content script: canal de mensagens do AndroidX
+//   (window.GingaExtMsg, addWebMessageListener) dentro do mundo
+//   isolado da extensao quando o WebView suporta; a pagina nao
+//   enxerga o canal nem o token. Sem mundo isolado, o canal
+//   ainda exige o token e a referencia e capturada aqui, antes
+//   de qualquer script da pagina (document_start).
+// - Fundo/painel/popup/opcoes (origem da propria extensao):
+//   interface GingaExt.chamar com token; respostas/eventos por
+//   funcoes globais com sufixo aleatorio por contexto, que a
+//   pagina nao adivinha.
 //
 // Alvo: subconjunto que a extensao oficial do Muse declara
 // publicamente (debugger, scripting, tabs, tabGroups,
 // webNavigation, sidePanel, nativeMessaging,
 // declarativeNetRequest, storage, alarms, contextMenus,
-// management opcional). API fora do subconjunto responde
-// lastError claro em vez de fingir que funcionou.
-//
-// O token fica numa clausura: script da pagina nao le o token.
-// Mesmo assim, content script roda no mundo principal do
-// WebView (sem isolated world) — limite declarado do
-// incremento 1; ver docs/EXTENSAO-MUSE.md.
+// management opcional). Metodo fora do subconjunto, mesmo
+// dentro de namespace alvo, responde lastError claro em vez de
+// quebrar com TypeError.
 (function () {
   'use strict';
-  var config = window.__gingaExtConfig || {};
-  // Token nao fica em global legivel pela pagina — nem na
-  // reinjecao (segunda fase/extensao na mesma pagina).
+  // INICIO-MATCHER
+  // Casamento de match pattern do Chrome, espelho do Kotlin
+  // (Extensoes.PadraoMatch): esquema, host e caminho com *.
+  function __gingaExtCasaCuringa(padrao, texto) {
+    var pp = 0, tt = 0, estrela = -1, marca = 0;
+    while (tt < texto.length) {
+      if (pp < padrao.length && padrao[pp] === texto[tt]) {
+        pp++; tt++;
+      } else if (pp < padrao.length && padrao[pp] === '*') {
+        estrela = pp++; marca = tt;
+      } else if (estrela >= 0) {
+        pp = estrela + 1; tt = ++marca;
+      } else {
+        return false;
+      }
+    }
+    while (pp < padrao.length && padrao[pp] === '*') pp++;
+    return pp === padrao.length;
+  }
+  function __gingaExtCasaPadrao(padrao, url) {
+    var m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^\/?#]*)([^?#]*)/.exec(url);
+    if (!m) return false;
+    var esquema = m[1].toLowerCase();
+    var autoridade = m[2].toLowerCase();
+    var caminho = m[3] || '/';
+    var arroba = autoridade.lastIndexOf('@');
+    if (arroba >= 0) autoridade = autoridade.slice(arroba + 1);
+    var host = autoridade.replace(/:\d+$/, '');
+    if (padrao === '<all_urls>') {
+      return ['http', 'https', 'file', 'ftp'].indexOf(esquema) >= 0;
+    }
+    var sep = padrao.indexOf('://');
+    if (sep <= 0) return false;
+    var esquemaPadrao = padrao.slice(0, sep).toLowerCase();
+    var resto = padrao.slice(sep + 3);
+    var barra = resto.indexOf('/');
+    if (barra < 0) return false;
+    var hostPadrao = resto.slice(0, barra).toLowerCase();
+    var caminhoPadrao = resto.slice(barra);
+    if (esquemaPadrao === '*') {
+      if (esquema !== 'http' && esquema !== 'https') return false;
+    } else if (esquema !== esquemaPadrao) {
+      return false;
+    }
+    if (esquemaPadrao === 'file') {
+      if (hostPadrao !== '') return false;
+    } else if (hostPadrao === '*') {
+      // qualquer host
+    } else if (hostPadrao.indexOf('*.') === 0) {
+      var dominio = hostPadrao.slice(2);
+      if (host !== dominio &&
+          host.slice(-(dominio.length + 1)) !== '.' + dominio) {
+        return false;
+      }
+    } else if (host !== hostPadrao) {
+      return false;
+    }
+    return __gingaExtCasaCuringa(caminhoPadrao, caminho);
+  }
+  function __gingaExtCasaAlgum(padroes, url) {
+    for (var i = 0; i < (padroes || []).length; i++) {
+      if (__gingaExtCasaPadrao(padroes[i], url)) return true;
+    }
+    return false;
+  }
+  // FIM-MATCHER
+  // Config por argumento de clausura (content script: nunca em
+  // global que a pagina possa capturar) ou por global apagado
+  // na leitura (paginas da propria extensao).
+  var config = (typeof __gingaExtConfigArg !== 'undefined' &&
+      __gingaExtConfigArg) || window.__gingaExtConfig || {};
   try { delete window.__gingaExtConfig; } catch (e) {
     window.__gingaExtConfig = undefined;
   }
-  if (window.__gingaExtPonteAtiva) return; // reinjecao
-  window.__gingaExtPonteAtiva = true;
+  var sufixo = config.sufixo || 'padrao';
+  var chaveGuarda = '__gingaExtPonteAtiva_' + sufixo;
+  if (window[chaveGuarda]) return; // reinjecao do mesmo contexto
+  window[chaveGuarda] = true;
   var token = config.token || '';
   var contexto = config.contexto || 'fundo';
   var idExtensao = config.id || '';
@@ -36,12 +109,25 @@
   var ouvintes = {}; // nome do evento -> [funcoes]
   var portas = {}; // id da porta -> objeto porta
 
-  function chamar(api, args, callback) {
+  // Canal de mensagens (content script): referencia capturada
+  // agora; pagina que troque o global depois nao desvia nada.
+  var canal = (window.GingaExtMsg &&
+      typeof window.GingaExtMsg.postMessage === 'function' &&
+      typeof window.GingaExtMsg.addEventListener === 'function')
+    ? window.GingaExtMsg : null;
+
+  function chamar(api, args, callback, interno) {
     var id = proximoCallback++;
     if (callback) pendentes[id] = callback;
     var falhaChamada = null;
     try {
-      window.GingaExt.chamar(token, id, api, JSON.stringify(args || []));
+      if (canal) {
+        canal.postMessage(JSON.stringify({
+          token: token, id: id, api: api, args: args || []
+        }));
+      } else {
+        window.GingaExt.chamar(token, id, api, JSON.stringify(args || []));
+      }
     } catch (e) {
       falhaChamada = String(e);
       delete pendentes[id];
@@ -52,6 +138,7 @@
         }
       }
     }
+    if (interno) return undefined;
     // Suporte a Promise (MV3): sem callback, devolve Promise.
     if (!callback) {
       return new Promise(function (resolve, reject) {
@@ -71,7 +158,11 @@
     return undefined;
   }
 
-  window.__gingaExtResponder = function (id, resultadoJson, erro) {
+  function chamarInterno(api, args) {
+    return chamar(api, args, null, true);
+  }
+
+  function responderInterno(id, resultadoJson, erro) {
     var callback = pendentes[id];
     delete pendentes[id];
     if (!callback) return;
@@ -84,7 +175,7 @@
     }
   };
 
-  window.__gingaExtEvento = function (nome, dadosJson) {
+  function eventoInterno(nome, dadosJson) {
     var dados;
     try { dados = dadosJson ? JSON.parse(dadosJson) : []; }
     catch (e) { dados = []; }
@@ -104,7 +195,22 @@
       return;
     }
     disparar(nome, dados);
-  };
+  }
+  window['__gingaExtResponder_' + sufixo] = responderInterno;
+  window['__gingaExtEvento_' + sufixo] = eventoInterno;
+  if (canal) {
+    canal.addEventListener('message', function (eventoMsg) {
+      var envelope;
+      try { envelope = JSON.parse(eventoMsg.data); } catch (e) { return; }
+      if (!envelope) return;
+      if (envelope.tipo === 'resposta') {
+        responderInterno(envelope.id, envelope.resultadoJson,
+          envelope.erro);
+      } else if (envelope.tipo === 'evento') {
+        eventoInterno(envelope.nome, envelope.dadosJson);
+      }
+    });
+  }
 
   function disparar(nome, args) {
     var lista = ouvintes[nome] || [];
@@ -122,11 +228,7 @@
 
   function avisarOuvintes() {
     var total = (ouvintes['runtime.onMessage'] || []).length;
-    try {
-      window.GingaExt.chamar(
-        token, 0, '__ouvintes', JSON.stringify([total])
-      );
-    } catch (e) {}
+    chamarInterno('__ouvintes', [total]);
   }
   function evento(nome) {
     return {
@@ -176,11 +278,11 @@
             'Attempting to use a disconnected port object'
           );
         }
-        chamar('__portaPostar', [idPorta, mensagem], null);
+        chamarInterno('__portaPostar', [idPorta, mensagem]);
       },
       disconnect: function () {
         porta._desconectada = true;
-        chamar('__portaDesconectar', [idPorta], null);
+        chamarInterno('__portaDesconectar', [idPorta]);
         delete portas[idPorta];
       },
       _entregar: function (mensagem) {
@@ -212,12 +314,12 @@
       var sendResponse = function (resposta) {
         if (respondido) return;
         respondido = true;
-        chamar('__responderMensagem', [idMensagem, resposta], null);
+        chamarInterno('__responderMensagem', [idMensagem, resposta]);
       };
       var lista = ouvintes[nome] || [];
       if (lista.length === 0) {
-        chamar('__responderMensagem',
-          [idMensagem, { __semOuvinte: true }], null);
+        chamarInterno('__responderMensagem',
+          [idMensagem, { __semOuvinte: true }]);
         return [];
       }
       var assincrono = false;
@@ -229,7 +331,7 @@
         } catch (e) {}
       });
       if (!assincrono && !respondido) {
-        chamar('__responderMensagem', [idMensagem, null], null);
+        chamarInterno('__responderMensagem', [idMensagem, null]);
       }
       return [];
     }
@@ -316,7 +418,7 @@
       onInstalled: evento('runtime.onInstalled'),
       onStartup: evento('runtime.onStartup'),
       onSuspend: evento('runtime.onSuspend'),
-      reload: function () { chamar('runtime.reload', [], null); },
+      reload: function () { chamarInterno('runtime.reload', []); },
       openOptionsPage: function (callback) {
         return chamar('runtime.openOptionsPage', [], callback);
       }
@@ -372,10 +474,35 @@
       ungroup: function (ids, callback) {
         return chamar('tabs.ungroup', [ids], callback);
       },
+      move: function (ids, propriedades, callback) {
+        return chamar('tabs.move',
+          [ids, propriedades || {}], callback);
+      },
+      reload: function () {
+        var args = Array.prototype.slice.call(arguments);
+        var callback = null;
+        if (typeof args[args.length - 1] === 'function') {
+          callback = args.pop();
+        }
+        return chamar('tabs.reload', args, callback);
+      },
+      goBack: function (id, callback) {
+        if (typeof id === 'function') { callback = id; id = null; }
+        return chamar('tabs.goBack', [id], callback);
+      },
+      goForward: function (id, callback) {
+        if (typeof id === 'function') { callback = id; id = null; }
+        return chamar('tabs.goForward', [id], callback);
+      },
       onCreated: evento('tabs.onCreated'),
       onRemoved: evento('tabs.onRemoved'),
       onUpdated: evento('tabs.onUpdated'),
-      onActivated: evento('tabs.onActivated')
+      onActivated: evento('tabs.onActivated'),
+      onMoved: evento('tabs.onMoved'),
+      onHighlighted: evento('tabs.onHighlighted'),
+      onDetached: evento('tabs.onDetached'),
+      onAttached: evento('tabs.onAttached'),
+      onReplaced: evento('tabs.onReplaced')
     },
     tabGroups: {
       TAB_GROUP_ID_NONE: -1,
@@ -388,9 +515,14 @@
       update: function (id, propriedades, callback) {
         return chamar('tabGroups.update', [id, propriedades || {}], callback);
       },
+      move: function (id, propriedades, callback) {
+        return chamar('tabGroups.move',
+          [id, propriedades || {}], callback);
+      },
       onCreated: evento('tabGroups.onCreated'),
       onUpdated: evento('tabGroups.onUpdated'),
-      onRemoved: evento('tabGroups.onRemoved')
+      onRemoved: evento('tabGroups.onRemoved'),
+      onMoved: evento('tabGroups.onMoved')
     },
     scripting: {
       executeScript: function (injecao, callback) {
@@ -547,6 +679,48 @@
       onEvent: evento('debugger.onEvent'),
       onDetach: evento('debugger.onDetach')
     },
+    windows: {
+      WINDOW_ID_NONE: -1,
+      WINDOW_ID_CURRENT: -2,
+      getCurrent: function (opcoes, callback) {
+        if (typeof opcoes === 'function') {
+          callback = opcoes; opcoes = null;
+        }
+        return chamar('windows.getCurrent', [opcoes || {}], callback);
+      },
+      getLastFocused: function (opcoes, callback) {
+        if (typeof opcoes === 'function') {
+          callback = opcoes; opcoes = null;
+        }
+        return chamar('windows.getLastFocused',
+          [opcoes || {}], callback);
+      },
+      getAll: function (opcoes, callback) {
+        if (typeof opcoes === 'function') {
+          callback = opcoes; opcoes = null;
+        }
+        return chamar('windows.getAll', [opcoes || {}], callback);
+      },
+      get: function (id, opcoes, callback) {
+        if (typeof opcoes === 'function') {
+          callback = opcoes; opcoes = null;
+        }
+        return chamar('windows.get', [id, opcoes || {}], callback);
+      },
+      create: function (opcoes, callback) {
+        return chamar('windows.create', [opcoes || {}], callback);
+      },
+      update: function (id, opcoes, callback) {
+        return chamar('windows.update',
+          [id, opcoes || {}], callback);
+      },
+      remove: function (id, callback) {
+        return chamar('windows.remove', [id], callback);
+      },
+      onCreated: evento('windows.onCreated'),
+      onRemoved: evento('windows.onRemoved'),
+      onFocusChanged: evento('windows.onFocusChanged')
+    },
     management: {
       getSelf: function (callback) {
         return chamar('management.getSelf', [], callback);
@@ -591,7 +765,7 @@
   // claro (melhor que undefined quebrando o service worker).
   ['cookies', 'identity', 'downloads', 'notifications', 'offscreen',
    'history', 'bookmarks', 'webRequest', 'declarativeContent',
-   'browsingData', 'windows', 'sessions', 'topSites', 'readingList',
+   'browsingData', 'sessions', 'topSites', 'readingList',
    'commands', 'omnibox', 'power', 'idle', 'tts', 'search',
    'pageCapture', 'proxy', 'privacy', 'contentSettings',
    'fontSettings', 'gcm', 'instanceID', 'platformKeys',
@@ -633,6 +807,68 @@
     }
   }
 
+  // Metodo fora do subconjunto dentro de namespace alvo nao
+  // quebra com TypeError: vai ao hospedeiro e volta lastError
+  // claro (ou evento, se for onAlgo). Propriedade existente
+  // passa intacta; 'then' fica undefined para nao fingir
+  // Promise ao dar await no namespace.
+  function comProxy(nome, objeto) {
+    if (typeof Proxy === 'undefined') return objeto;
+    return new Proxy(objeto, {
+      get: function (alvo, propriedade) {
+        if (typeof propriedade !== 'string') return undefined;
+        if (propriedade in alvo) return alvo[propriedade];
+        if (propriedade === 'then') return undefined;
+        if (propriedade.indexOf('on') === 0 &&
+            propriedade.length > 2) {
+          return evento(nome + '.' + propriedade);
+        }
+        return function () {
+          var args = Array.prototype.slice.call(arguments);
+          var callback = null;
+          if (typeof args[args.length - 1] === 'function') {
+            callback = args.pop();
+          }
+          return chamar(nome + '.' + propriedade, args, callback);
+        };
+      }
+    });
+  }
+  Object.keys(chrome).forEach(function (nome) {
+    if (chrome[nome] && typeof chrome[nome] === 'object') {
+      chrome[nome] = comProxy(nome, chrome[nome]);
+    }
+  });
+  ['local', 'session', 'sync'].forEach(function (area) {
+    chrome.storage[area] = comProxy(
+      'storage.' + area, chrome.storage[area]);
+  });
+
+  // Erros do fundo/painel/content script vao para a tela de
+  // diagnostico da extensao (com teto e sem repetir), para o
+  // teste caixa-preta mostrar onde quebrou. O hospedeiro limpa
+  // segredo antes de guardar.
+  var errosReportados = 0;
+  var ultimoErro = '';
+  function reportarErro(mensagem) {
+    var texto = String(mensagem || 'erro sem mensagem').slice(0, 500);
+    if (texto === ultimoErro || errosReportados >= 20) return;
+    ultimoErro = texto;
+    errosReportados++;
+    chamarInterno('__erroJs', [contexto, texto]);
+  }
+  window['__gingaExtReportarErro_' + sufixo] = reportarErro;
+  try {
+    window.addEventListener('error', function (e) {
+      reportarErro((e && e.message) || 'erro de script');
+    });
+    window.addEventListener('unhandledrejection', function (e) {
+      var motivo = e && e.reason;
+      reportarErro('Promise rejeitada: ' +
+        String((motivo && motivo.message) || motivo));
+    });
+  } catch (e) {}
+
   try {
     Object.defineProperty(window, 'chrome', {
       value: chrome, writable: true, configurable: true
@@ -640,5 +876,7 @@
   } catch (e) {
     window.chrome = chrome;
   }
-  window.__gingaExtContexto = contexto;
+  // Avisa o hospedeiro que o contexto vive (no canal de
+  // mensagens, e isto que entrega o caminho de volta).
+  chamarInterno('__pronto', [contexto]);
 })();

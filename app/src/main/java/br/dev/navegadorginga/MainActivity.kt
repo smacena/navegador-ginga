@@ -23,6 +23,7 @@ import android.os.Handler
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.os.SystemClock
 import android.os.Looper
 import android.util.Base64
@@ -69,6 +70,7 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.widget.CheckBox
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import org.json.JSONObject
@@ -169,6 +171,18 @@ class MainActivity : Activity() {
     // Hospedeiro de extensoes MV3 (incremento 1, alvo: extensao
     // oficial do Muse). Fundo emulado + ponte chrome.*.
     private var hospedeiro: HospedeiroExtensoes? = null
+    // Comportamento tipo PC (incremento 3): abas fechadas para
+    // Ctrl+Shift+T e tooltip de hover do mouse fisico.
+    private val abasFechadas = ArrayDeque<String>()
+    private var tooltipHover: TextView? = null
+    private var hoverPendente: Runnable? = null
+    private var hoverX = 0f
+    private var hoverY = 0f
+    // Paineis de extensao abertos, por id: desligar/desinstalar
+    // fecha de verdade.
+    private val paineisAbertos =
+        mutableMapOf<String, MutableSet<Dialog>>()
+    private val codigoSeletorPacote = 7101
     private val sessao = Logic.Sessao()
 
     // Activity encerrada: dialogo nenhum abre depois (orfao).
@@ -254,6 +268,8 @@ class MainActivity : Activity() {
     private val cacheDns = ConcurrentHashMap<String, Pair<Long, Boolean>>()
     private var ignorarInterruptor = false
     private val relogio = Handler(Looper.getMainLooper())
+    private val redirectsDnrPorAba =
+        HashMap<Long, ArrayDeque<Long>>()
     private val registro = ArrayDeque<String>()
 
     @Volatile
@@ -1463,6 +1479,10 @@ class MainActivity : Activity() {
         val contador = geracaoDoAlvo(rapido, alvoNavegacao(rapido, aba))
         val geracao = contador.novaNavegacao()
         if (url == "about:blank") return false
+        // Pagina de extensao: servida do pacote pela
+        // interceptacao (WAR inerte ou contexto registrado);
+        // nunca vai para a rede nem para DNS.
+        if (Extensoes.ehUrlPaginaExtensao(url)) return false
         if (!Logic.urlPermitida(url)) {
             bloquearNavegacao(url, rapido, aba)
             return true
@@ -1478,6 +1498,8 @@ class MainActivity : Activity() {
     private fun configurarWebView(aba: Aba) {
         val view = aba.view
         aplicarAjustes(view, rapido = false)
+        configurarMousePc(aba)
+        hospedeiro?.prepararWebViewAba(view, aba.id.toInt())
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
         // Toque fisico abre a janela de midia com som (ver
@@ -1522,6 +1544,9 @@ class MainActivity : Activity() {
             ) {
                 // Erro de certificado nunca e ignorado.
                 handler?.cancel()
+                hospedeiro?.aoErroPagina(
+                    aba.id.toInt(), erro?.url ?: aba.url, -11,
+                )
                 aba.carregando = false
                 registrarPagina("Erro de certificado; pagina bloqueada", aba.url)
                 if (aba.id == estadoAbas.ativaId) {
@@ -1537,6 +1562,11 @@ class MainActivity : Activity() {
                 erro: android.webkit.WebResourceError?,
             ) {
                 if (pedido?.isForMainFrame == true) {
+                    hospedeiro?.aoErroPagina(
+                        aba.id.toInt(),
+                        pedido.url?.toString() ?: aba.url,
+                        erro?.errorCode ?: -1,
+                    )
                     aba.carregando = false
                     if (aba.id == estadoAbas.ativaId) {
                         carregando = false
@@ -1595,6 +1625,32 @@ class MainActivity : Activity() {
                             urlPermitidaExtensao(decisao.url) &&
                             decisao.url != url
                         ) {
+                            // Loop A->B->A de regra DNR nao gira
+                            // para sempre (auditoria 5).
+                            val agoraDnr =
+                                SystemClock.elapsedRealtime()
+                            val filaDnr = synchronized(
+                                redirectsDnrPorAba,
+                            ) {
+                                val fila = redirectsDnrPorAba
+                                    .getOrPut(aba.id) {
+                                        ArrayDeque()
+                                    }
+                                while (fila.isNotEmpty() &&
+                                    agoraDnr - fila.first() > 10_000
+                                ) {
+                                    fila.removeFirst()
+                                }
+                                fila.addLast(agoraDnr)
+                                fila.size
+                            }
+                            if (filaDnr > 10) {
+                                registrarPagina(
+                                    "Redirect DNR em loop bloqueado",
+                                    url,
+                                )
+                                return respostaBloqueada()
+                            }
                             relogio.post {
                                 aba.view.loadUrl(decisao.url)
                             }
@@ -1677,6 +1733,12 @@ class MainActivity : Activity() {
                 if (!url.isNullOrBlank()) {
                     aba.url = url
                     if (aba.id == estadoAbas.ativaId) urlAtual = url
+                    // SPA/fragmento viram webNavigation
+                    // onHistoryStateUpdated/
+                    // onReferenceFragmentUpdated no hospedeiro.
+                    hospedeiro?.aoHistoricoAtualizado(
+                        aba.id.toInt(), url, isReload,
+                    )
                 }
                 runOnUiThread { atualizarCallbackVoltar() }
             }
@@ -1694,15 +1756,33 @@ class MainActivity : Activity() {
         }
         view.webChromeClient = clienteChrome(aba)
         view.setDownloadListener { url, agente, disposicao, tipo, _ ->
+            pedirDownload(aba, url, agente, disposicao, tipo)
+        }
+    }
+
+    /**
+     * Download de verdade para a pasta Downloads, sempre com a
+     * confirmacao dele (clique em download, menu de contexto
+     * "Baixar imagem/link"). chrome.downloads nao existe de
+     * proposito: a extensao-alvo nao declara a permissao.
+     */
+    private fun pedirDownload(
+        aba: Aba,
+        url: String,
+        agente: String?,
+        disposicao: String?,
+        tipo: String?,
+    ) {
             if (!Logic.urlPermitida(url)) {
                 registrarPagina("Download bloqueado", url)
                 if (aba.id == estadoAbas.ativaId) {
                     avisarCurto("Download bloqueado: so http/https publico")
                 }
-                return@setDownloadListener
+                return
             }
-            val nome = URLUtil.guessFileName(url, disposicao, tipo)
-                .replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
+            val nome = Logic.nomeDownloadSeguro(
+                URLUtil.guessFileName(url, disposicao, tipo),
+            )
             val origem = Logic.urlParaRegistro(url)
             // DNS conferido antes de confirmar/enfileirar, fora da
             // UI thread. Redirect que o DownloadManager seguir
@@ -1789,7 +1869,7 @@ class MainActivity : Activity() {
                     avisarCurto("Download recusado: muitos pedidos de uma vez")
                 }
             }
-        }
+
     }
 
     private fun recriarWebView(aba: Aba) {
@@ -1929,6 +2009,10 @@ class MainActivity : Activity() {
     }
 
     private fun fecharAba(aba: Aba) {
+        if (aba.url.isNotBlank() && aba.url != "about:blank") {
+            abasFechadas.addLast(aba.url)
+            while (abasFechadas.size > 10) abasFechadas.removeFirst()
+        }
         hospedeiro?.aoFecharAba(aba.id.toInt())
         if (abaTelaCheia === aba) sairTelaCheia(avisarWebView = true)
         aba.restaurarMidia?.let { relogio.removeCallbacks(it) }
@@ -1960,6 +2044,508 @@ class MainActivity : Activity() {
             atualizarContadorAbas()
             atualizarCallbackVoltar()
         }
+    }
+
+    // --------------------------------- comportamento tipo PC
+    //
+    // Incremento 3: teclado fisico com atalhos de navegador
+    // (Ctrl+T/W/L/R, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T, zoom,
+    // Alt+setas, F5, Esc), mouse fisico (hover com tooltip de
+    // title, clique direito abre menu de contexto da pagina +
+    // itens das extensoes, clique do meio abre link em aba
+    // atras, botoes voltar/avancar, roda rolando suave pelo
+    // proprio WebView). A traducao pura esta em
+    // Extensoes.MouseFisico/TecladoFisico (testada); aqui so o
+    // gesto de verdade. Ferramentas manuais continuam so do
+    // toque dele: nada disto e alcancavel remotamente.
+
+    override fun dispatchKeyEvent(evento: KeyEvent): Boolean {
+        if (evento.action == KeyEvent.ACTION_DOWN &&
+            ::webView.isInitialized && dialogosAbertos.none {
+                it.isShowing
+            }
+        ) {
+            val acao = Extensoes.TecladoFisico.acao(
+                evento.keyCode, evento.metaState,
+                evento.unicodeChar,
+            )
+            val repetida = evento.repeatCount > 0 && acao in setOf(
+                "nova_aba", "fechar_aba", "reabrir_aba",
+            )
+            if (acao != null && !repetida &&
+                executarAtalhoPc(acao)
+            ) {
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(evento)
+    }
+
+    /** True se o atalho foi executado (tecla consumida). */
+    private fun executarAtalhoPc(acao: String): Boolean {
+        when (acao) {
+            "nova_aba" -> {
+                val nova = criarAba(ativar = true)
+                if (nova == null) {
+                    avisarCurto(
+                        "Limite de ${Logic.MAX_ABAS} abas; " +
+                            "feche uma antes"
+                    )
+                } else {
+                    nova.view.loadUrl("about:blank")
+                    barraEndereco.requestFocus()
+                    barraEndereco.selectAll()
+                }
+            }
+            "fechar_aba" -> fecharAba(abaAtiva)
+            "reabrir_aba" -> {
+                val url = abasFechadas.removeLastOrNull()
+                    ?: return false
+                val nova = criarAba(ativar = true) ?: run {
+                    abasFechadas.addLast(url)
+                    avisarCurto(
+                        "Limite de ${Logic.MAX_ABAS} abas; " +
+                            "feche uma antes"
+                    )
+                    return true
+                }
+                carregarComDnsValidado(url, rapido = false, aba = nova)
+            }
+            "recarregar" -> recarregarManual()
+            "foco_endereco" -> {
+                barraEndereco.requestFocus()
+                barraEndereco.selectAll()
+            }
+            "proxima_aba", "aba_anterior" -> {
+                if (abas.size < 2) return false
+                val atual = abas.indexOfFirst {
+                    it.id == estadoAbas.ativaId
+                }
+                val passo = if (acao == "proxima_aba") 1 else -1
+                val destino = abas[
+                    (atual + passo + abas.size) % abas.size
+                ]
+                mostrarAba(destino)
+            }
+            "voltar" -> voltarManual()
+            "avancar" -> avancarManual()
+            "zoom_mais" -> webView.zoomIn()
+            "zoom_menos" -> webView.zoomOut()
+            "zoom_padrao" -> {
+                // Volta a escala inicial da pagina.
+                webView.setInitialScale(0)
+                webView.reload()
+            }
+            "cancelar" -> {
+                when {
+                    barraEndereco.isFocused ->
+                        barraEndereco.clearFocus()
+                    carregando -> webView.stopLoading()
+                    else -> return false
+                }
+            }
+            else -> {
+                if (acao.startsWith("aba_")) {
+                    val n = acao.removePrefix("aba_")
+                        .toIntOrNull() ?: return false
+                    // Ctrl+9 = ultima aba, como no Chrome.
+                    val indice = if (n == 9) {
+                        abas.size - 1
+                    } else {
+                        n - 1
+                    }
+                    val destino = abas.getOrNull(indice)
+                        ?: return false
+                    mostrarAba(destino)
+                } else {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Mouse fisico na pagina: hover (tooltip), clique direito
+     * (menu), meio (link em aba atras), voltar/avancar. Roda
+     * e hover de :hover sao do proprio WebView (retorna false
+     * e ele rola/pinta como num PC).
+     */
+    private fun configurarMousePc(aba: Aba) {
+        val view = aba.view
+        view.setOnGenericMotionListener { _, evento ->
+            val gesto = Extensoes.MouseFisico.gesto(
+                evento.action, evento.actionButton,
+            )
+            when (gesto) {
+                Extensoes.MouseFisico.Gesto.HOVER -> {
+                    agendarTooltipHover(aba, evento.x, evento.y)
+                    false
+                }
+                Extensoes.MouseFisico.Gesto.MENU_CONTEXTO -> {
+                    esconderTooltipHover()
+                    mostrarMenuContextoPagina(
+                        aba, evento.x, evento.y,
+                    )
+                    true
+                }
+                Extensoes.MouseFisico.Gesto.CLIQUE_MEIO -> {
+                    abrirLinkEmAbaAtras(aba, evento.x, evento.y)
+                    true
+                }
+                Extensoes.MouseFisico.Gesto.VOLTAR -> {
+                    voltarManual()
+                    true
+                }
+                Extensoes.MouseFisico.Gesto.AVANCAR -> {
+                    avancarManual()
+                    true
+                }
+                else -> {
+                    esconderTooltipHover()
+                    false
+                }
+            }
+        }
+        // Toque longo: link/imagem abre o menu (como o Chrome
+        // no Android); texto continua selecionando nativo.
+        view.setOnLongClickListener {
+            val resultado = view.hitTestResult
+            when (resultado.type) {
+                WebView.HitTestResult.SRC_ANCHOR_TYPE,
+                WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE,
+                WebView.HitTestResult.IMAGE_TYPE -> {
+                    mostrarMenuContextoPagina(
+                        aba, hoverX, hoverY,
+                    )
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun agendarTooltipHover(aba: Aba, x: Float, y: Float) {
+        hoverX = x
+        hoverY = y
+        hoverPendente?.let { relogio.removeCallbacks(it) }
+        val tarefa = Runnable {
+            if (aba.id != estadoAbas.ativaId) return@Runnable
+            val view = aba.view
+            if (view.width <= 0 || view.height <= 0) {
+                return@Runnable
+            }
+            // Fracao da tela: o JS converte para CSS px, sem
+            // depender de densidade/zoom da pagina.
+            val fx = x / view.width
+            val fy = y / view.height
+            view.evaluateJavascript(
+                "(function(){var el=document.elementFromPoint(" +
+                    "innerWidth*$fx,innerHeight*$fy);" +
+                    "var dono=el&&el.closest?el.closest('[title]')" +
+                    ":null;return dono?dono.title:'';})()",
+            ) { bruto ->
+                val titulo = Extensoes.MouseFisico.tituloTooltip(
+                    decodificarTextoJs(bruto),
+                )
+                if (titulo != null &&
+                    aba.id == estadoAbas.ativaId
+                ) {
+                    mostrarTooltipHover(titulo, x, y)
+                } else {
+                    esconderTooltipHover()
+                }
+            }
+        }
+        hoverPendente = tarefa
+        relogio.postDelayed(tarefa, 600)
+    }
+
+    private fun mostrarTooltipHover(
+        titulo: String,
+        x: Float,
+        y: Float,
+    ) {
+        val tooltip = tooltipHover ?: TextView(this).apply {
+            textSize = 13f
+            setTextColor(corTexto)
+            background = fundoArredondado(corSuperficie, 8, corBorda)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+            tooltipHover = this
+        }
+        tooltip.text = titulo
+        if (tooltip.parent == null) {
+            recipienteWebView.addView(tooltip)
+        }
+        tooltip.translationX = x + dp(14)
+        tooltip.translationY = y + dp(18)
+        tooltip.visibility = View.VISIBLE
+        tooltip.bringToFront()
+    }
+
+    private fun esconderTooltipHover() {
+        hoverPendente?.let { relogio.removeCallbacks(it) }
+        hoverPendente = null
+        tooltipHover?.visibility = View.GONE
+    }
+
+    /** Clique do meio: link sob o cursor abre em aba atras. */
+    private fun abrirLinkEmAbaAtras(aba: Aba, x: Float, y: Float) {
+        // requestFocusNodeHref usa o ultimo toque/hover e
+        // responde pelo Handler da mensagem.
+        val tratador = Handler(Looper.getMainLooper()) { mensagem ->
+            val href = mensagem.data?.getString("url")
+            if (!href.isNullOrBlank() && Logic.urlPermitida(href)) {
+                val nova = criarAba(ativar = false)
+                if (nova == null) {
+                    avisarCurto(
+                        "Limite de ${Logic.MAX_ABAS} abas; " +
+                            "feche uma antes"
+                    )
+                } else {
+                    carregarComDnsValidado(
+                        href, rapido = false, aba = nova,
+                    )
+                    avisarCurto("Link aberto em aba atras")
+                }
+            }
+            true
+        }
+        aba.view.requestFocusNodeHref(tratador.obtainMessage())
+    }
+
+    /**
+     * Menu de contexto da pagina (clique direito/toque longo):
+     * itens nativos (link/imagem/selecao) + itens das
+     * extensoes (contextMenus), que disparam onClicked de
+     * verdade ao tocar.
+     */
+    private fun mostrarMenuContextoPagina(
+        aba: Aba,
+        x: Float,
+        y: Float,
+    ) {
+        if (aba.id != estadoAbas.ativaId || encerrada) return
+        val resultado = aba.view.hitTestResult
+        val extra = resultado.extra
+        val urlLink = when (resultado.type) {
+            WebView.HitTestResult.SRC_ANCHOR_TYPE,
+            WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> extra
+            else -> null
+        }
+        val urlImagem = when (resultado.type) {
+            WebView.HitTestResult.IMAGE_TYPE,
+            WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ->
+                // No anchor+imagem o extra e o link; a imagem
+                // vem pelo JS abaixo quando der.
+                if (resultado.type ==
+                    WebView.HitTestResult.IMAGE_TYPE
+                ) {
+                    extra
+                } else {
+                    null
+                }
+            else -> null
+        }
+        val editavel = resultado.type ==
+            WebView.HitTestResult.EDIT_TEXT_TYPE
+        // Selecao atual (para itens de selection e copiar).
+        aba.view.evaluateJavascript(
+            "String(window.getSelection?window.getSelection():'')",
+        ) { bruto ->
+            val selecao = decodificarTextoJs(bruto)
+                ?.takeIf { it.isNotBlank() }
+            montarMenuContextoPagina(
+                aba, urlLink, urlImagem, selecao, editavel,
+            )
+        }
+    }
+
+    private fun montarMenuContextoPagina(
+        aba: Aba,
+        urlLink: String?,
+        urlImagem: String?,
+        selecao: String?,
+        editavel: Boolean,
+    ) {
+        if (encerrada || isFinishing) return
+        val contexto = Extensoes.MenusContexto.ContextoClique(
+            urlPagina = aba.url,
+            urlLink = urlLink,
+            urlMidia = urlImagem,
+            tipoMidia = if (urlImagem != null) "image" else null,
+            textoSelecao = selecao,
+            editavel = editavel,
+            idAba = aba.id.toInt(),
+        )
+        val itensExtensao = hospedeiro
+            ?.menusParaPagina(contexto) ?: emptyList()
+        val dialogo = Dialog(this)
+        dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val folha = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = fundoArredondado(corSuperficie, 24, corBorda)
+            setPadding(dp(20), dp(18), dp(20), dp(14))
+        }
+        folha.addView(
+            textoEstilo(
+                Logic.hostDaUrl(aba.url) ?: "Pagina",
+                16f, corTexto, negrito = true,
+            )
+        )
+        fun itemMenu(
+            rotulo: String,
+            indentado: Boolean = false,
+            acao: () -> Unit,
+        ) {
+            folha.addView(Button(this).apply {
+                text = rotulo
+                isAllCaps = false
+                textSize = 15f
+                minHeight = dp(48)
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setPadding(
+                    if (indentado) dp(36) else dp(12),
+                    dp(8), dp(12), dp(8),
+                )
+                background = fundoToque(14)
+                setTextColor(corTexto)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+                setOnClickListener {
+                    dialogo.dismiss()
+                    acao()
+                }
+            })
+        }
+        if (urlLink != null && Logic.urlPermitida(urlLink)) {
+            itemMenu("Abrir link em nova aba") {
+                val nova = criarAba(ativar = true)
+                if (nova == null) {
+                    avisarCurto(
+                        "Limite de ${Logic.MAX_ABAS} abas; " +
+                            "feche uma antes"
+                    )
+                } else {
+                    carregarComDnsValidado(
+                        urlLink, rapido = false, aba = nova,
+                    )
+                }
+            }
+            itemMenu("Copiar link") {
+                copiarTexto("link", urlLink)
+            }
+        }
+        if (urlImagem != null && Logic.urlPermitida(urlImagem)) {
+            itemMenu("Baixar imagem") {
+                pedirDownload(
+                    aba, urlImagem, aba.view.settings.userAgentString,
+                    null, null,
+                )
+            }
+            itemMenu("Copiar endereco da imagem") {
+                copiarTexto("imagem", urlImagem)
+            }
+        }
+        if (!selecao.isNullOrBlank()) {
+            itemMenu("Copiar texto selecionado") {
+                copiarTexto("texto", selecao)
+            }
+        }
+        itemMenu("Copiar endereco da pagina") {
+            copiarTexto("endereco", aba.url)
+        }
+        itemMenu("Recarregar") { recarregarManual() }
+        if (itensExtensao.isNotEmpty()) {
+            folha.addView(
+                textoEstilo("Extensoes", 13f, corSuave)
+                    .apply { setPadding(0, dp(12), 0, dp(4)) }
+            )
+            var extensaoAnterior: String? = null
+            for (item in itensExtensao) {
+                if (item.extensaoId != extensaoAnterior) {
+                    extensaoAnterior = item.extensaoId
+                    folha.addView(
+                        textoEstilo(
+                            item.nomeExtensao, 13f, corSuave,
+                            negrito = true,
+                        ).apply {
+                            setPadding(0, dp(8), 0, dp(2))
+                        }
+                    )
+                }
+                val separador = item.item["type"] == "separator"
+                if (separador) {
+                    folha.addView(View(this).apply {
+                        setBackgroundColor(corBorda)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            dp(1),
+                        ).apply {
+                            topMargin = dp(6)
+                            bottomMargin = dp(6)
+                        }
+                    })
+                } else {
+                    val marcado = item.item["checked"] == true
+                    val rotulo = (if (marcado) "✓ " else "") +
+                        item.titulo
+                    itemMenu(
+                        rotulo,
+                        indentado = item.profundidade > 0,
+                    ) {
+                        hospedeiro?.cliqueMenuContexto(
+                            item, contexto,
+                        )
+                    }
+                }
+            }
+        }
+        aplicarInsetsInferiores(folha, dp(14))
+        dialogo.setContentView(
+            ScrollView(this).apply { addView(folha) }
+        )
+        dialogo.window?.apply {
+            setBackgroundDrawableResource(
+                android.R.color.transparent
+            )
+            setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            setGravity(Gravity.BOTTOM)
+        }
+        dialogo.setOnDismissListener {
+            dialogosAbertos.remove(dialogo)
+            relogio.post { atualizarCallbackVoltar() }
+        }
+        mostrarDialogo(dialogo)
+    }
+
+    /** Resultado de evaluateJavascript (JSON) -> texto puro. */
+    private fun decodificarTextoJs(bruto: String?): String? {
+        val texto = bruto?.trim() ?: return null
+        if (texto == "null" || texto.isEmpty()) return null
+        return try {
+            org.json.JSONArray("[$texto]").optString(0)
+                .takeIf { it.isNotEmpty() }
+        } catch (e: Exception) {
+            texto.removeSurrounding("\"")
+        }
+    }
+
+    private fun copiarTexto(rotulo: String, texto: String) {
+        val prancheta = getSystemService(ClipboardManager::class.java)
+        prancheta?.setPrimaryClip(
+            ClipData.newPlainText(rotulo, texto)
+        )
+        avisarCurto("Copiado")
     }
 
     /** Lista de abas: tocar troca, X fecha, botao abre nova. */
@@ -2198,9 +2784,16 @@ class MainActivity : Activity() {
         }
 
         override fun onReceivedTitle(view: WebView?, titulo: String?) {
+            // Marcador temporario do attach CDP nao e titulo.
+            if (titulo?.startsWith("ginga-cdp-") == true) return
             if (aba != null) aba.titulo = titulo.orEmpty().take(300)
             if (aba != null && aba.id == estadoAbas.ativaId) {
                 tituloAtual = titulo.orEmpty().take(300)
+            }
+            if (aba != null) {
+                hospedeiro?.aoTituloMudou(
+                    aba.id.toInt(), titulo.orEmpty().take(300),
+                )
             }
         }
 
@@ -2616,19 +3209,30 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         activityPausada = true
+        // Fundo da extensao continua minimizado (servico
+        // proprio); o hospedeiro so muda o regime de polling.
+        hospedeiro?.aoPausarActivity()
         relogio.removeCallbacks(tiqueVelocidade)
         pulsoEsqueleto?.pause()
         giroRecarregar?.pause()
-        // Com a sessao aberta (servico em primeiro plano de pe),
-        // a pagina da aba ativa NAO pausa: e o ponto da 0.3.5 —
-        // a automacao delegada continua com o app em segundo
-        // plano. Toque/arrastar continuam recusando fora da
-        // tela (gesto as cegas, nao); clique por nome/id segue
-        // o regime do interruptor. Sem sessao, pausa como
+        // Com trabalho delegado vivo, a pagina da aba ativa
+        // NAO pausa: sessao de controle aberta (0.3.5) ou
+        // extensao com sessao de depuracao anexada e servico
+        // de fundo de pe (incremento 4) — a automacao continua
+        // com o app em segundo plano, e pausar o renderer no
+        // meio quebraria clique/screenshot em silencio. Toque/
+        // arrastar continuam recusando fora da tela (gesto as
+        // cegas, nao). Sem trabalho delegado, pausa como
         // sempre. Tela desligada ainda pode dormir a CPU (sem
         // wake lock, declarado) e pausar a renderizacao.
         if (::webView.isInitialized &&
-            !sessao.ativa(SystemClock.elapsedRealtime())
+            CicloVida.pausarAbaAtivaAoMinimizar(
+                sessaoControleAtiva =
+                    sessao.ativa(SystemClock.elapsedRealtime()),
+                depuracaoComSessao =
+                    hospedeiro?.depuracaoComSessao() == true,
+                servicoFundoAtivo = ExtensaoService.ativo,
+            )
         ) {
             webView.onPause()
         }
@@ -2637,6 +3241,9 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         activityPausada = false
+        // Reabrir religa fundo parado na notificacao, sobe o
+        // servico se faltava e entrega alarme vencido.
+        hospedeiro?.aoRetomarActivity()
         // Primeiro sinal de acordar: se o prazo venceu com a
         // CPU dormindo e o alarme inexacto ainda nao fechou,
         // fecha agora (servico/notificacao nao ficam alem do
@@ -3165,9 +3772,17 @@ class MainActivity : Activity() {
             }
             textoSessao.text = "desligado"
             // Sessao fechada com o app em segundo plano: a pagina
-            // volta a pausar como qualquer app fora da tela (o
-            // onPause nao pausou porque a sessao estava aberta).
-            if (activityPausada && ::webView.isInitialized) {
+            // volta a pausar como qualquer app fora da tela,
+            // salvo se a extensao ainda tiver sessao de
+            // depuracao viva com o servico de fundo de pe.
+            if (activityPausada && ::webView.isInitialized &&
+                CicloVida.pausarAbaAtivaAoMinimizar(
+                    sessaoControleAtiva = false,
+                    depuracaoComSessao =
+                        hospedeiro?.depuracaoComSessao() == true,
+                    servicoFundoAtivo = ExtensaoService.ativo,
+                )
+            ) {
                 webView.onPause()
             }
         }
@@ -3260,14 +3875,34 @@ class MainActivity : Activity() {
                     url: String,
                     ativar: Boolean,
                 ): Int? {
-                    val paginaExtensao = url.contains(".extensao.ginga.local/")
+                    // Aba nova (link externo do painel, login)
+                    // precisa aparecer: painel em tela cheia
+                    // fecha, ele reabre depois com o estado
+                    // guardado pela extensao.
+                    if (ativar && paineisAbertos.values
+                            .any { it.isNotEmpty() }
+                    ) {
+                        runOnUiThread {
+                            paineisAbertos.values.flatten()
+                                .forEach { it.dismiss() }
+                        }
+                    }
+                    // Origem falsa so por host exato de pagina
+                    // de extensao; contains() deixava passar
+                    // https://127.0.0.1/.extensao.ginga.local/
+                    // (auditoria 5).
+                    val paginaExtensao =
+                        Extensoes.ehUrlPaginaExtensao(url)
                     if (!paginaExtensao &&
                         !urlPermitidaExtensao(url)
                     ) {
                         return null
                     }
                     val aba = criarAba(ativar) ?: return null
-                    aba.view.loadUrl(url)
+                    // Pagina de extensao: quem carrega e o
+                    // hospedeiro, depois de registrar o
+                    // contexto com token nesta WebView.
+                    if (!paginaExtensao) aba.view.loadUrl(url)
                     return aba.id.toInt()
                 }
 
@@ -3284,7 +3919,11 @@ class MainActivity : Activity() {
                 }
 
                 override fun navegarAbaReal(id: Int, url: String) {
-                    if (!urlPermitidaExtensao(url)) return
+                    if (!Extensoes.ehUrlPaginaExtensao(url) &&
+                        !urlPermitidaExtensao(url)
+                    ) {
+                        return
+                    }
                     abas.firstOrNull { it.id.toInt() == id }
                         ?.view?.loadUrl(url)
                 }
@@ -3292,6 +3931,43 @@ class MainActivity : Activity() {
                 override fun urlPermitidaParaExtensao(
                     url: String,
                 ): Boolean = urlPermitidaExtensao(url)
+
+                override fun moverAbasReais(
+                    ids: List<Int>,
+                    indice: Int,
+                ): Boolean {
+                    val movidas = ids.mapNotNull { id ->
+                        abas.firstOrNull { it.id.toInt() == id }
+                    }
+                    if (movidas.isEmpty()) return false
+                    abas.removeAll(movidas.toSet())
+                    val destino = if (indice < 0) {
+                        abas.size
+                    } else {
+                        indice.coerceIn(0, abas.size)
+                    }
+                    abas.addAll(destino, movidas)
+                    estadoAbas.reordenar(abas.map { it.id })
+                    atualizarContadorAbas()
+                    return true
+                }
+
+                override fun recarregarAbaReal(id: Int) {
+                    abas.firstOrNull { it.id.toInt() == id }
+                        ?.view?.reload()
+                }
+
+                override fun voltarAbaReal(id: Int) {
+                    abas.firstOrNull { it.id.toInt() == id }
+                        ?.view?.let { if (it.canGoBack()) it.goBack() }
+                }
+
+                override fun avancarAbaReal(id: Int) {
+                    abas.firstOrNull { it.id.toInt() == id }
+                        ?.view?.let {
+                            if (it.canGoForward()) it.goForward()
+                        }
+                }
 
                 override fun webViewDaAba(id: Int): WebView? =
                     abas.firstOrNull { it.id.toInt() == id }?.view
@@ -3329,10 +4005,44 @@ class MainActivity : Activity() {
                 override fun avisar(texto: String) {
                     avisarCurto(texto)
                 }
+
+                override fun fecharPaineisDaExtensao(id: String) {
+                    runOnUiThread {
+                        paineisAbertos[id]?.toList()
+                            ?.forEach { it.dismiss() }
+                    }
+                }
+
+                override fun webViewParaPopupAutenticacao(): WebView? {
+                    // Popup de login do painel vira aba visivel,
+                    // com os cookies do perfil compartilhados.
+                    val aba = criarAba(ativar = true) ?: run {
+                        avisarCurto(
+                            "Limite de abas; feche uma para o " +
+                                "login da extensao"
+                        )
+                        return null
+                    }
+                    registrar(
+                        "Extensoes: popup de autenticacao em aba nova"
+                    )
+                    paineisAbertos.values.flatten()
+                        .forEach { it.dismiss() }
+                    avisarDireto(
+                        "Login aberto em aba; depois reabra o " +
+                            "painel da extensao"
+                    )
+                    return aba.view
+                }
             },
         )
         this.hospedeiro = hospedeiro
         hospedeiro.iniciar(recipienteWebView)
+        // Abas criadas antes do hospedeiro tambem recebem
+        // content script registrado (document_start).
+        for (aba in abas) {
+            hospedeiro.prepararWebViewAba(aba.view, aba.id.toInt())
+        }
     }
 
     /**
@@ -3347,12 +4057,23 @@ class MainActivity : Activity() {
         return Logic.urlPermitida(url) && dnsPublicoComCache(url)
     }
 
+    /**
+     * Painel/popup/opcoes da extensao em tela cheia utilizavel
+     * (login incluido): cabecalho com nome, recarregar,
+     * diagnostico e fechar; voltar navega dentro do painel
+     * antes de fechar. Link externo e window.open abrem em
+     * aba (hospedeiro), cookies persistem no perfil.
+     */
     private fun mostrarPainelExtensao(
         extensao: HospedeiroExtensoes.ExtensaoInstalada,
         caminho: String,
         tipo: Extensoes.Contexto = Extensoes.Contexto.PAINEL,
     ) {
         val hospedeiro = this.hospedeiro ?: return
+        if (!extensao.ativa) {
+            avisarDireto("Extensao desligada")
+            return
+        }
         val dialogo = Dialog(this)
         dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val folha = LinearLayout(this).apply {
@@ -3373,33 +4094,138 @@ class MainActivity : Activity() {
                 )
             }
         )
+        val webViewPainel = hospedeiro.webViewParaPagina(
+            extensao, caminho, tipo,
+        )
+        cabecalho.addView(
+            botaoIcone(R.drawable.ic_recarregar, "Recarregar painel") {
+                webViewPainel.reload()
+            }
+        )
+        cabecalho.addView(
+            botaoIcone(R.drawable.ic_registro, "Diagnostico da extensao") {
+                mostrarDiagnosticoExtensao(extensao)
+            }
+        )
         cabecalho.addView(
             botaoIcone(R.drawable.ic_fechar, "Fechar painel") {
                 dialogo.dismiss()
             }
         )
         folha.addView(cabecalho)
-        val webViewPainel = hospedeiro.webViewParaPagina(
-            extensao, caminho, tipo,
-        )
         webViewPainel.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(520),
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
         )
         folha.addView(webViewPainel)
+        aplicarInsets(folha)
         dialogo.setContentView(folha)
         dialogo.window?.apply {
             setLayout(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            setGravity(Gravity.BOTTOM)
         }
+        dialogo.setOnKeyListener { _, codigo, evento ->
+            if (codigo == KeyEvent.KEYCODE_BACK &&
+                evento.action == KeyEvent.ACTION_UP &&
+                webViewPainel.canGoBack()
+            ) {
+                webViewPainel.goBack()
+                true
+            } else {
+                false
+            }
+        }
+        paineisAbertos.getOrPut(extensao.id) { mutableSetOf() }
+            .add(dialogo)
         dialogo.setOnDismissListener {
             dialogosAbertos.remove(dialogo)
-            hospedeiro?.aoFecharPainel(webViewPainel)
+            paineisAbertos[extensao.id]?.remove(dialogo)
+            hospedeiro.aoFecharPainel(webViewPainel)
             webViewPainel.destroy()
             relogio.post { atualizarCallbackVoltar() }
         }
+        mostrarDialogo(dialogo)
+        if (!dialogo.isShowing) {
+            paineisAbertos[extensao.id]?.remove(dialogo)
+            hospedeiro.aoFecharPainel(webViewPainel)
+            webViewPainel.destroy()
+        }
+    }
+
+    /** Aviso sem o teto de toast das paginas (resultado dele). */
+    private fun avisarDireto(mensagem: String) {
+        runOnUiThread {
+            Toast.makeText(this, mensagem, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun mostrarDiagnosticoExtensao(
+        extensao: HospedeiroExtensoes.ExtensaoInstalada,
+    ) {
+        val hospedeiro = this.hospedeiro ?: return
+        val texto = hospedeiro.diagnosticoTexto(extensao)
+        val rolagem = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(420),
+            )
+            addView(textoEstilo(texto, 12f, corTexto).apply {
+                typeface = Typeface.MONOSPACE
+                setTextIsSelectable(true)
+            })
+        }
+        val dialogo = dialogoPadrao(
+            titulo = "Diagnostico: " +
+                PacoteExtensao.textoExibicaoSeguro(
+                    extensao.nomeResolvido, 60,
+                ),
+            mensagem = "Ultimos erros do fundo/painel, sem " +
+                "segredo (token e query de URL sao omitidos).",
+            conteudo = rolagem,
+            botoes = listOf(
+                Triple("Limpar", false) {
+                    hospedeiro.limparDiagnostico(extensao)
+                    avisarDireto("Diagnostico limpo")
+                },
+                Triple("Copiar", false) {
+                    val prancheta = getSystemService(
+                        ClipboardManager::class.java
+                    )
+                    prancheta?.setPrimaryClip(
+                        ClipData.newPlainText(
+                            "diagnostico extensao", texto,
+                        )
+                    )
+                    avisarDireto("Diagnostico copiado")
+                },
+                Triple("Compartilhar", false) {
+                    // Exportavel sem segredo: ele manda para o
+                    // Ginga quando uma versao nova quebra.
+                    val envio = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(
+                            Intent.EXTRA_SUBJECT,
+                            "Diagnostico extensao " +
+                                extensao.manifesto.versao,
+                        )
+                        putExtra(Intent.EXTRA_TEXT, texto)
+                    }
+                    try {
+                        startActivity(
+                            Intent.createChooser(
+                                envio, "Enviar diagnostico",
+                            )
+                        )
+                    } catch (e: Exception) {
+                        avisarDireto(
+                            "Nenhum app para compartilhar; " +
+                                "use Copiar"
+                        )
+                    }
+                },
+                Triple("Fechar", true) {},
+            ),
+        )
         mostrarDialogo(dialogo)
     }
 
@@ -3424,12 +4250,68 @@ class MainActivity : Activity() {
         )
         folha.addView(
             textoEstilo(
-                "Hospedeiro MV3 em construcao. Alvo: a extensao " +
-                    "oficial do Muse funcionando aqui, sem " +
-                    "intermediarios. Por enquanto roda a extensao " +
-                    "de teste escrita por nos.",
+                "Navegador do Ginga (hospedeiro) " +
+                    hospedeiro.versaoHospedeiro(),
+                12f, corSuave,
+            ).apply { setPadding(0, dp(2), 0, dp(2)) }
+        )
+        folha.addView(
+            textoEstilo(
+                "Alvo: a extensao oficial do Muse funcionando " +
+                    "aqui, sem intermediarios. Ela entra pelo " +
+                    "canal oficial: obtenha/instale no Chrome " +
+                    "pela pagina oficial e traga o arquivo " +
+                    "(.crx) para ca pelo botao abaixo. Este app " +
+                    "nao baixa pacote da loja por conta propria " +
+                    "nem modifica o pacote; a assinatura do CRX " +
+                    "e verificada e voce confirma as permissoes " +
+                    "antes de instalar.",
                 13f, corSuave,
             ).apply { setPadding(0, dp(6), 0, dp(10)) }
+        )
+        val linhaInstalar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        linhaInstalar.addView(Button(this).apply {
+            text = "Pagina oficial"
+            setOnClickListener {
+                dialogo.dismiss()
+                val aba = criarAba(ativar = true)
+                aba?.view?.loadUrl(PacoteExtensao.URL_OFICIAL)
+            }
+        })
+        linhaInstalar.addView(Button(this).apply {
+            text = "Instalar de arquivo (.crx/.zip)"
+            setOnClickListener {
+                dialogo.dismiss()
+                escolherPacoteExtensao()
+            }
+        })
+        folha.addView(linhaInstalar)
+        folha.addView(
+            textoEstilo(
+                "Extensao ligada com fundo continua trabalhando " +
+                    "com o app minimizado, com notificacao " +
+                    "visivel e botao Parar (parar encerra o " +
+                    "fundo ate reabrir o app; fechar o app " +
+                    "tambem encerra). Sem a permissao de " +
+                    "notificacoes do app, o aviso fica em " +
+                    "\"Apps ativos\".",
+                12f, corSuave,
+            ).apply { setPadding(0, dp(8), 0, dp(4)) }
+        )
+        folha.addView(
+            textoEstilo(
+                "Mundo isolado: " +
+                    (if (hospedeiro.suportaMundoIsolado) {
+                        "sim (content script separado da pagina)"
+                    } else {
+                        "nao neste WebView (fallback com token " +
+                            "em clausura; recarregue a pagina " +
+                            "apos instalar/ligar)"
+                    }),
+                12f, corSuave,
+            ).apply { setPadding(0, dp(8), 0, dp(4)) }
         )
         for (extensao in hospedeiro.instaladas) {
             val linha = LinearLayout(this).apply {
@@ -3445,15 +4327,28 @@ class MainActivity : Activity() {
             }
             textos.addView(
                 textoEstilo(
-                    extensao.nomeResolvido, 16f, corTexto,
-                    negrito = true,
+                    PacoteExtensao.textoExibicaoSeguro(
+                        extensao.nomeResolvido, 80,
+                    ),
+                    16f, corTexto, negrito = true,
                 )
+            )
+            val avisosAlvo = Extensoes.avisosForaDoAlvo(
+                extensao.manifesto,
             )
             textos.addView(
                 textoEstilo(
                     "versao ${extensao.manifesto.versao} - " +
-                        extensao.manifesto.permissoes
-                            .joinToString(", "),
+                        extensao.id + "\n" +
+                        extensao.manifesto.permissoes.sorted()
+                            .joinToString(", ") + "\n" +
+                        hospedeiro.resumoCicloVida(extensao) +
+                        if (avisosAlvo.isEmpty()) {
+                            ""
+                        } else {
+                            "\nFora do alvo conhecido: " +
+                                avisosAlvo.joinToString("; ")
+                        },
                     12f, corSuave,
                 )
             )
@@ -3461,7 +4356,7 @@ class MainActivity : Activity() {
             linha.addView(Switch(this).apply {
                 isChecked = extensao.ativa
                 contentDescription =
-                    "Ligar ${extensao.manifesto.nome}"
+                    "Ligar ${extensao.nomeResolvido}"
                 setOnCheckedChangeListener { _, ligado ->
                     hospedeiro.alternarAtiva(extensao, ligado)
                 }
@@ -3470,14 +4365,61 @@ class MainActivity : Activity() {
             val botoes = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
-            botoes.addView(Button(this).apply {
-                text = "Abrir painel"
+            fun botao(rotulo: String, acao: () -> Unit) {
+                botoes.addView(Button(this).apply {
+                    text = rotulo
+                    setOnClickListener { acao() }
+                })
+            }
+            if (extensao.manifesto.paginaPainelLateral != null) {
+                botao("Painel") {
+                    dialogo.dismiss()
+                    mostrarPainelExtensao(
+                        extensao,
+                        extensao.manifesto.paginaPainelLateral!!,
+                    )
+                }
+            }
+            if (extensao.manifesto.popupAcao != null) {
+                botao("Popup") {
+                    dialogo.dismiss()
+                    mostrarPainelExtensao(
+                        extensao, extensao.manifesto.popupAcao!!,
+                        Extensoes.Contexto.POPUP,
+                    )
+                }
+            }
+            if (extensao.manifesto.paginaOpcoes != null) {
+                botao("Opcoes") {
+                    dialogo.dismiss()
+                    mostrarPainelExtensao(
+                        extensao, extensao.manifesto.paginaOpcoes!!,
+                        Extensoes.Contexto.OPCOES,
+                    )
+                }
+            }
+            botao("Acao") {
+                dialogo.dismiss()
+                hospedeiro.clicarAcao(extensao)
+            }
+            botao("Diagnostico") {
+                mostrarDiagnosticoExtensao(extensao)
+            }
+            folha.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(botoes)
+            })
+            val botoes2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            botoes2.addView(Button(this).apply {
+                text = "Desinstalar"
                 setOnClickListener {
                     dialogo.dismiss()
-                    hospedeiro.clicarAcao(extensao)
+                    confirmarDesinstalar(extensao)
                 }
             })
-            folha.addView(botoes)
+            folha.addView(botoes2)
         }
         // Depuracao CDP: desligada por padrao, com o aviso real.
         val linhaDepuracao = LinearLayout(this).apply {
@@ -3503,25 +4445,57 @@ class MainActivity : Activity() {
                     "como num PC. Enquanto ligado, qualquer app " +
                     "do aparelho pode alcancar o socket de " +
                     "depuracao das paginas abertas. Ligue so " +
-                    "quando for usar a extensao.",
+                    "quando for usar a extensao; desliga " +
+                    "sozinha apos 30 min sem uso.",
                 12f, corSuave,
             )
         )
         linhaDepuracao.addView(textosDepuracao)
-        linhaDepuracao.addView(Switch(this).apply {
+        val interruptorDepuracao = Switch(this).apply {
             isChecked = hospedeiro.depuracaoLigada
             contentDescription = "Ligar depuracao CDP"
-            setOnCheckedChangeListener { _, ligado ->
-                hospedeiro.depuracaoLigada = ligado
-                avisarCurto(
-                    if (ligado) {
-                        "Depuracao CDP ligada"
-                    } else {
-                        "Depuracao CDP desligada"
-                    }
+        }
+        interruptorDepuracao.setOnCheckedChangeListener {
+                _, ligado ->
+            if (!ligado) {
+                if (hospedeiro.depuracaoLigada) {
+                    hospedeiro.depuracaoLigada = false
+                    avisarCurto("Depuracao CDP desligada")
+                }
+            } else if (!hospedeiro.depuracaoLigada) {
+                // Confirmacao com o risco escrito: o socket
+                // expoe as paginas logadas a outros apps.
+                val confirmacao = dialogoPadrao(
+                    titulo = "Ligar depuracao CDP?",
+                    mensagem = "A extensao precisa disto para " +
+                        "clicar, digitar e tirar screenshot " +
+                        "como num PC.\n\nEnquanto estiver " +
+                        "ligada, qualquer app do aparelho pode " +
+                        "alcancar o socket de depuracao das " +
+                        "paginas abertas, inclusive logadas. " +
+                        "Ela desliga sozinha apos 30 minutos " +
+                        "sem uso e nao volta ligada ao reabrir " +
+                        "o app.\n\nLigar agora?",
+                    botoes = listOf(
+                        Triple("Nao ligar", false) {
+                            interruptorDepuracao.isChecked = false
+                        },
+                        Triple("Ligar", true) {
+                            hospedeiro.depuracaoLigada = true
+                            avisarCurto("Depuracao CDP ligada")
+                        },
+                    ),
+                    aoCancelar = {
+                        interruptorDepuracao.isChecked = false
+                    },
                 )
+                mostrarDialogo(confirmacao)
+                if (!confirmacao.isShowing) {
+                    interruptorDepuracao.isChecked = false
+                }
             }
-        })
+        }
+        linhaDepuracao.addView(interruptorDepuracao)
         folha.addView(linhaDepuracao)
 
         val rolagem = ScrollView(this).apply {
@@ -3541,6 +4515,237 @@ class MainActivity : Activity() {
             dialogosAbertos.remove(dialogo)
             relogio.post { atualizarCallbackVoltar() }
         }
+        mostrarDialogo(dialogo)
+    }
+
+    // -------------------------------- instalador de pacote (SAF)
+
+    /**
+     * Seletor de arquivos do Android (SAF), sem permissao nova:
+     * ele escolhe o .crx obtido pelo canal oficial (ou .zip de
+     * teste). Nada e baixado pelo app.
+     */
+    private fun escolherPacoteExtensao() {
+        val intencao = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Sem filtro de MIME: .crx tem tipo desconhecido em
+            // varios seletores e sumiria da lista. Quem valida
+            // o conteudo e a analise do pacote, nao o nome.
+            type = "*/*"
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intencao, codigoSeletorPacote)
+        } catch (e: Exception) {
+            avisarDireto("Nenhum seletor de arquivos disponivel")
+            registrar("Extensoes: seletor SAF falhou: ${e.message}")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != codigoSeletorPacote) return
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            registrar("Extensoes: selecao de pacote cancelada")
+            return
+        }
+        lerEAnalisarPacote(uri)
+    }
+
+    private fun lerEAnalisarPacote(uri: Uri) {
+        avisarDireto("Conferindo o pacote...")
+        Thread {
+            val nomeArquivo = try {
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null, null, null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        cursor.getString(0)
+                    } else {
+                        null
+                    }
+                }
+            } catch (e: Exception) {
+                null
+            }?.let {
+                PacoteExtensao.textoExibicaoSeguro(it, 120)
+            } ?: "pacote"
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use { entrada ->
+                    val saida = ByteArrayOutputStream()
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = entrada.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > PacoteExtensao.TETO_PACOTE_BYTES) {
+                            throw IllegalStateException(
+                                "Pacote grande demais (teto de 50 MB)."
+                            )
+                        }
+                        saida.write(buffer, 0, n)
+                    }
+                    saida.toByteArray()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!encerrada) {
+                        avisarDireto(
+                            "Nao consegui ler o arquivo: ${e.message}"
+                        )
+                    }
+                }
+                return@Thread
+            }
+            if (bytes == null) {
+                runOnUiThread {
+                    if (!encerrada) {
+                        avisarDireto("Nao consegui ler o arquivo.")
+                    }
+                }
+                return@Thread
+            }
+            val analise = PacoteExtensao.analisarPacote(bytes)
+            runOnUiThread {
+                if (encerrada || isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                if (!analise.ok) {
+                    registrar(
+                        "Extensoes: pacote recusado ($nomeArquivo): " +
+                            analise.erro
+                    )
+                    val dialogo = dialogoPadrao(
+                        titulo = "Pacote recusado",
+                        mensagem = analise.erro,
+                        botoes = listOf(
+                            Triple("Entendi", true) {},
+                        ),
+                    )
+                    mostrarDialogo(dialogo)
+                } else {
+                    mostrarConsentimentoInstalacao(
+                        bytes, analise.valor!!, nomeArquivo,
+                    )
+                }
+            }
+        }.apply {
+            name = "ginga-instalador"
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
+     * Consentimento em pt-BR: permissoes e sites em linguagem
+     * clara antes de qualquer escrita. Cancelar nao instala
+     * nada (a analise foi so em memoria).
+     */
+    private fun mostrarConsentimentoInstalacao(
+        bytes: ByteArray,
+        analise: PacoteExtensao.AnalisePacote,
+        nomeArquivo: String,
+    ) {
+        val hospedeiro = this.hospedeiro ?: return
+        val consentimento = PacoteExtensao.montarConsentimento(
+            analise, hospedeiro.versaoInstalada(analise.id),
+            hospedeiro.manifestoInstalado(analise.id),
+        )
+        val texto = StringBuilder()
+        texto.append("Arquivo: ").append(
+            PacoteExtensao.textoExibicaoSeguro(nomeArquivo, 120),
+        ).append("\n\n")
+        texto.append(consentimento.linhas.joinToString("\n"))
+        if (consentimento.avisos.isNotEmpty()) {
+            texto.append("\n\nATENCAO:\n")
+            for (aviso in consentimento.avisos) {
+                texto.append("- ").append(aviso).append("\n")
+            }
+        }
+        val rolagem = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(460),
+            )
+            addView(textoEstilo(texto.toString(), 14f, corTexto)
+                .apply { setLineSpacing(0f, 1.3f) })
+        }
+        val dialogo = dialogoPadrao(
+            titulo = consentimento.titulo,
+            conteudo = rolagem,
+            botoes = listOf(
+                Triple("Cancelar", false) {
+                    registrar(
+                        "Extensoes: instalacao cancelada no " +
+                            "consentimento (${analise.id})"
+                    )
+                },
+                Triple(consentimento.rotuloConfirmar, true) {
+                    hospedeiro.instalarPacote(bytes, analise) { erro ->
+                        if (encerrada || isFinishing || isDestroyed) {
+                            return@instalarPacote
+                        }
+                        if (erro != null) {
+                            avisarDireto("Instalacao falhou: $erro")
+                            registrar(
+                                "Extensoes: instalacao falhou: $erro"
+                            )
+                        } else {
+                            avisarDireto(
+                                "${analise.nomeResolvido} " +
+                                    "${analise.manifesto.versao} " +
+                                    "instalada. Abra o painel para " +
+                                    "o login; recarregue as paginas " +
+                                    "abertas para o content script."
+                            )
+                            mostrarExtensoes()
+                        }
+                    }
+                },
+            ),
+        )
+        mostrarDialogo(dialogo)
+    }
+
+    private fun confirmarDesinstalar(
+        extensao: HospedeiroExtensoes.ExtensaoInstalada,
+    ) {
+        val hospedeiro = this.hospedeiro ?: return
+        val dialogo = dialogoPadrao(
+            titulo = "Desinstalar ${extensao.nomeResolvido}?",
+            mensagem = "Apaga o pacote e todos os dados " +
+                "guardados pela extensao neste navegador " +
+                "(incluindo o login dela aqui). Nao da para " +
+                "desfazer.",
+            botoes = listOf(
+                Triple("Cancelar", false) { mostrarExtensoes() },
+                Triple("Desinstalar", true) {
+                    hospedeiro.desinstalar(extensao) { erro ->
+                        if (encerrada || isFinishing || isDestroyed) {
+                            return@desinstalar
+                        }
+                        if (erro != null) {
+                            avisarDireto(erro)
+                        } else {
+                            avisarDireto(
+                                "${extensao.nomeResolvido} " +
+                                    "desinstalada"
+                            )
+                        }
+                        mostrarExtensoes()
+                    }
+                },
+            ),
+        )
         mostrarDialogo(dialogo)
     }
 
@@ -3764,6 +4969,10 @@ class MainActivity : Activity() {
         }
         item(R.drawable.ic_recarregar, "Recarregar", "Busca a pagina de novo") {
             recarregarManual()
+        }
+        item(R.drawable.ic_menu, "Menu da pagina",
+            "Clique direito: copiar, baixar e itens das extensoes") {
+            mostrarMenuContextoPagina(abaAtiva, 0f, 0f)
         }
 
         secao("Salvar para estudar")
