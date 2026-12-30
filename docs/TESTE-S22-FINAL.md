@@ -1,4 +1,4 @@
-# Teste final no S22 — extensao oficial (0.8.0)
+# Teste final no S22 — extensao oficial (0.8.1)
 
 Roteiro unico, consolidando 0.6/0.7. Curto e clique a
 clique. Guia completo: `docs/USO-EXTENSAO-MUSE.md`.
@@ -6,10 +6,10 @@ Checklist de atualizacao: `docs/REGRESSAO-EXTENSAO.md`.
 
 ## 1. Instalar
 
-- [ ] Instalar o APK 0.8.0 por cima da versao anterior
+- [ ] Instalar o APK 0.8.1 por cima da versao anterior
       (sem desinstalar). Abrir o app uma vez.
 - [ ] Menu (☰) > **Extensoes**: a tela mostra
-      "Navegador do Ginga (hospedeiro) 0.8.0" e se o
+      "Navegador do Ginga (hospedeiro) 0.8.1" e se o
       mundo isolado e suportado neste WebView.
 
 ## 2. Pacote oficial
@@ -63,7 +63,7 @@ Checklist de atualizacao: `docs/REGRESSAO-EXTENSAO.md`.
 ## 7. Diagnostico
 
 - [ ] **Diagnostico** mostra versao da extensao, versao
-      do hospedeiro (0.8.0), Android/WebView, permissoes,
+      do hospedeiro (0.8.1), Android/WebView, permissoes,
       estado do fundo e ultimos erros, sem token/senha.
 - [ ] **Copiar** e **Compartilhar** funcionam.
 - [ ] Se algo falhou nos passos acima: mandar o

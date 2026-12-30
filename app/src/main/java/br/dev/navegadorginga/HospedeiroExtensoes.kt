@@ -365,6 +365,11 @@ class HospedeiroExtensoes(
         ConcurrentHashMap<String, CicloVida.EstadoFundo>()
     private val ultimaAtividadeFundo = ConcurrentHashMap<String, Long>()
     private val ligadoDesdeFundo = ConcurrentHashMap<String, Long>()
+    // Mortes seguidas do renderer por extensao (backoff do
+    // religar; zera quando o fundo fica vivo de verdade).
+    private val mortesRendererSeguidas =
+        ConcurrentHashMap<String, Int>()
+    private val fundoVivoDesdeMs = ConcurrentHashMap<String, Long>()
     private val filaPorExtensao =
         ConcurrentHashMap<String, CicloVida.Fila<() -> Unit>>()
     private val semaforoServico = CicloVida.SemaforoServico()
@@ -624,6 +629,9 @@ class HospedeiroExtensoes(
     }
 
     fun alternarAtiva(extensao: ExtensaoInstalada, ativa: Boolean) {
+        // Ligar/desligar na mao zera o backoff do renderer:
+        // acao dele nao fica presa ao teto anterior.
+        mortesRendererSeguidas.remove(extensao.id)
         if (ativa && paradoPeloUsuario) {
             // Ligar na tela depois de parar na notificacao e
             // consentimento explicito para o fundo voltar.
@@ -814,6 +822,7 @@ class HospedeiroExtensoes(
             CicloVida.EstadoFundo.DESLIGADO,
         manterFila: Boolean = false,
     ) {
+        fundoVivoDesdeMs.remove(id)
         estadoFundoPorExtensao[id] = estadoFinal
         if (!manterFila) filaDe(id).limpar()
         // runtime.onSuspend antes de morrer, com uma graca
@@ -1490,7 +1499,22 @@ class HospedeiroExtensoes(
                 request: WebResourceRequest?,
             ): WebResourceResponse? {
                 val url = request?.url?.toString() ?: return null
-                servirArquivoExtensao(extensao, url, view)?.let {
+                servirArquivoExtensao(
+                    extensao, url, view,
+                    apenasWar = Logic.ehDocumentoEmoldurado(
+                        request?.isForMainFrame == true,
+                        Logic.cabecalho(
+                            request?.requestHeaders,
+                            "Sec-Fetch-Dest",
+                        ),
+                    ),
+                    origemPagina = view?.url,
+                    refererPagina = Logic.cabecalho(
+                        request?.requestHeaders, "Referer",
+                    ),
+                    framePrincipal =
+                        request?.isForMainFrame == true,
+                )?.let {
                     return it
                 }
                 // Fundo/painel nao furam SSRF/DNS: mesma regra
@@ -1518,6 +1542,8 @@ class HospedeiroExtensoes(
                 if (fundos[extensao.id] !== view) return
                 estadoFundoPorExtensao[extensao.id] =
                     CicloVida.EstadoFundo.VIVO
+                fundoVivoDesdeMs[extensao.id] =
+                    System.currentTimeMillis()
                 marcarAtividadeFundo(extensao.id)
                 val chave = instalacaoPendente.remove(extensao.id)
                 if (chave != null) {
@@ -1577,6 +1603,18 @@ class HospedeiroExtensoes(
                             " (sistema matou)"
                         },
                 )
+                if (tipo != Extensoes.Contexto.FUNDO) {
+                    // Painel/popup/opcoes com renderer morto:
+                    // destroi a WebView (exigencia do Android
+                    // apos este callback) e fecha o painel em
+                    // vez de deixar dialogo com view morta.
+                    try {
+                        (view?.parent as? ViewGroup)?.removeView(view)
+                        view?.destroy()
+                    } catch (e: Exception) {
+                    }
+                    retorno.fecharPaineisDaExtensao(extensao.id)
+                }
                 if (tipo == Extensoes.Contexto.FUNDO &&
                     fundos[extensao.id] === view
                 ) {
@@ -1592,11 +1630,40 @@ class HospedeiroExtensoes(
                     if (extensao.ativa && !paradoPeloUsuario &&
                         !encerrando
                     ) {
-                        relogio.postDelayed({
-                            acordarFundo(
-                                extensao, "renderer morreu",
+                        // So zera o backoff quem ficou vivo de
+                        // verdade (>= 60 s); carregar e morrer
+                        // em seguida continua escalando.
+                        val vivoDesde = fundoVivoDesdeMs
+                            .remove(extensao.id)
+                        if (vivoDesde != null &&
+                            System.currentTimeMillis() -
+                            vivoDesde >= 60_000
+                        ) {
+                            mortesRendererSeguidas.remove(
+                                extensao.id,
                             )
-                        }, 350)
+                        }
+                        val mortes = (mortesRendererSeguidas[
+                            extensao.id
+                        ] ?: 0) + 1
+                        mortesRendererSeguidas[extensao.id] = mortes
+                        val atraso = CicloVida
+                            .atrasoReligarRenderer(mortes)
+                        if (atraso == null) {
+                            registrarDiagnostico(
+                                extensao.id, "ciclo de vida",
+                                "renderer morreu $mortes vezes " +
+                                    "seguidas; fundo fica " +
+                                    "dormindo ate evento ou " +
+                                    "reabrir o app",
+                            )
+                        } else {
+                            relogio.postDelayed({
+                                acordarFundo(
+                                    extensao, "renderer morreu",
+                                )
+                            }, atraso)
+                        }
                     }
                 }
                 return true
@@ -1653,6 +1720,20 @@ class HospedeiroExtensoes(
             ): Boolean {
                 val url = request?.url?.toString() ?: return true
                 if (url.startsWith(origem(extensao.id))) return false
+                // Subframe do painel nao e link externo: nao abre
+                // aba nem sai do painel (mesmo bug da loja na
+                // 0.8.0, aqui sequestrando o painel). Esquema
+                // inerte e http/https permitido seguem no iframe;
+                // o resto bloqueia em silencio. Fundo continua
+                // sem navegar para fora em nenhum frame.
+                if (request?.isForMainFrame == false &&
+                    tipo != Extensoes.Contexto.FUNDO
+                ) {
+                    return Logic.decidirNavegacao(
+                        url, framePrincipal = false,
+                        cachePositivo = false,
+                    ) != Logic.DecisaoNavegacao.PERMITIR
+                }
                 if (tipo == Extensoes.Contexto.FUNDO) {
                     registrarDiagnostico(
                         extensao.id, "fundo",
@@ -1720,6 +1801,10 @@ class HospedeiroExtensoes(
         extensao: ExtensaoInstalada,
         url: String,
         view: WebView? = null,
+        apenasWar: Boolean = false,
+        origemPagina: String? = null,
+        refererPagina: String? = null,
+        framePrincipal: Boolean = true,
     ): WebResourceResponse? {
         val uri = try {
             java.net.URI(url)
@@ -1743,10 +1828,27 @@ class HospedeiroExtensoes(
                 ByteArrayInputStream(ByteArray(0)),
             )
         }
+        val refererHost = try {
+            java.net.URI(refererPagina ?: "").host?.lowercase()
+        } catch (e: Exception) {
+            null
+        }
         var caminho = (uri.rawPath ?: "/").removePrefix("/")
             .substringBefore('?').substringBefore('#')
         if (caminho.isBlank()) caminho = "index.html"
         if (caminho == "__ginga/ponte.js") {
+            // Ponte e subrecurso da pagina privilegiada:
+            // libera pelo Referer da propria origem; iframe
+            // atacante (Referer externo) nao baixa.
+            if (!extensao.ativa ||
+                refererHost !=
+                    "${extensao.id}.extensao.ginga.local"
+            ) {
+                return WebResourceResponse(
+                    "text/plain", "utf-8", 403, "Forbidden", null,
+                    ByteArrayInputStream(ByteArray(0)),
+                )
+            }
             val ponte = contexto.assets.open("extensoes/ponte.js")
                 .readBytes()
             return WebResourceResponse(
@@ -1773,7 +1875,15 @@ class HospedeiroExtensoes(
             synchronized(tokensPorWebView) { tokensPorWebView[view] }
         }
         val vivoRegistrado = registrado?.first?.let { contextos[it] }
-        val ehWebViewExtensao = extensao.ativa &&
+        // Subframe em aba: so WAR inerte, nunca pagina
+        // privilegiada com ponte/token emoldurada por pagina
+        // atacante (re-auditoria 0.8.1 rodada 2).
+        // Subrecurso nao-WAR so para documento da propria
+        // origem (Referer); iframe atacante em view
+        // registrada cai no portao WAR.
+        val ehWebViewExtensao = !apenasWar && extensao.ativa &&
+            (framePrincipal || refererHost ==
+                "${extensao.id}.extensao.ginga.local") &&
             vivoRegistrado != null &&
             vivoRegistrado.extensaoId == extensao.id &&
             vivoRegistrado.contexto != Extensoes.Contexto.CONTEUDO
@@ -1786,6 +1896,19 @@ class HospedeiroExtensoes(
         if (!ehWebViewExtensao) {
             val acessivel = extensao.manifesto.recursosDetalhados
                 .any { recurso ->
+                    !recurso.soExtensoes &&
+                    recurso.matches.any { padraoOrigem ->
+                        // Sem Referer fora do frame principal
+                        // nao herda o topo: fail-closed.
+                        val origem = refererPagina
+                            ?.takeIf { refererHost !=
+                                "${extensao.id}.extensao.ginga.local" }
+                            ?: origemPagina?.takeIf {
+                                framePrincipal
+                            }
+                        origem != null &&
+                            padraoOrigem.casa(origem)
+                    } &&
                     recurso.arquivos.any { padrao ->
                         Extensoes.PadraoMatch.casaCuringa(
                             padrao, caminho,
@@ -6103,6 +6226,8 @@ class HospedeiroExtensoes(
         aoTerminar: (String?) -> Unit,
     ) {
         val id = extensao.id
+        mortesRendererSeguidas.remove(id)
+        fundoVivoDesdeMs.remove(id)
         fecharSessoesDebugger("canceled_by_user", extensaoId = id)
         if (extensao.ativa) {
             extensao.ativa = false

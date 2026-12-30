@@ -1484,7 +1484,34 @@ class MainActivity : Activity() {
      */
     private fun decidirNavegacaoPrincipal(
         url: String, rapido: Boolean, aba: Aba? = null,
+        framePrincipal: Boolean = true,
     ): Boolean {
+        // Subframe (iframe) NAO e navegacao da aba: nao
+        // incrementa geracao, nao segura para DNS, nao carrega
+        // no topo e nao avisa na tela. Era o bug da pagina
+        // oficial/loja na 0.8.0: iframe de host frio era
+        // segurado e depois loadUrl jogava a URL do iframe no
+        // frame principal, em tempestade. A barreira SSRF/DNS
+        // continua na interceptacao de cada pedido.
+        if (!framePrincipal) {
+            // Iframe da propria origem da extensao (WAR) segue
+            // servido do pacote pela interceptacao.
+            if (Extensoes.ehUrlPaginaExtensao(url)) return false
+            return when (
+                Logic.decidirNavegacao(
+                    url, framePrincipal = false,
+                    cachePositivo = false,
+                )
+            ) {
+                Logic.DecisaoNavegacao.PERMITIR -> false
+                else -> {
+                    registrarPagina(
+                        "Subframe bloqueado", url,
+                    )
+                    true
+                }
+            }
+        }
         val contador = geracaoDoAlvo(rapido, alvoNavegacao(rapido, aba))
         val geracao = contador.novaNavegacao()
         if (url == "about:blank") return false
@@ -1492,13 +1519,22 @@ class MainActivity : Activity() {
         // interceptacao (WAR inerte ou contexto registrado);
         // nunca vai para a rede nem para DNS.
         if (Extensoes.ehUrlPaginaExtensao(url)) return false
-        if (!Logic.urlPermitida(url)) {
-            bloquearNavegacao(url, rapido, aba)
-            return true
+        return when (
+            Logic.decidirNavegacao(
+                url, framePrincipal = true,
+                cachePositivo = hostEmCachePositivo(url),
+            )
+        ) {
+            Logic.DecisaoNavegacao.PERMITIR -> false
+            Logic.DecisaoNavegacao.SEGURAR_DNS -> {
+                carregarComDnsValidado(url, rapido, aba, geracao)
+                true
+            }
+            else -> {
+                bloquearNavegacao(url, rapido, aba)
+                true
+            }
         }
-        if (hostEmCachePositivo(url)) return false
-        carregarComDnsValidado(url, rapido, aba, geracao)
-        return true
     }
 
     private fun respostaBloqueada(): WebResourceResponse =
@@ -1543,7 +1579,10 @@ class MainActivity : Activity() {
                 // So http/https publico navega; file:, content:,
                 // javascript:, intent:, tel:, mailto: e rede interna
                 // ficam fora, com DNS validado antes de carregar.
-                return decidirNavegacaoPrincipal(url, rapido = false, aba = aba)
+                return decidirNavegacaoPrincipal(
+                    url, rapido = false, aba = aba,
+                    framePrincipal = pedido?.isForMainFrame ?: true,
+                )
             }
 
             override fun onReceivedSslError(
@@ -1621,6 +1660,19 @@ class MainActivity : Activity() {
                 if (extensao != null) {
                     return hospedeiro?.servirArquivoExtensao(
                         extensao, url, view,
+                        apenasWar = Logic.ehDocumentoEmoldurado(
+                        pedido?.isForMainFrame == true,
+                        Logic.cabecalho(
+                            pedido?.requestHeaders,
+                            "Sec-Fetch-Dest",
+                        ),
+                    ),
+                        origemPagina = view?.url,
+                        refererPagina = Logic.cabecalho(
+                            pedido?.requestHeaders, "Referer",
+                        ),
+                        framePrincipal =
+                            pedido?.isForMainFrame == true,
                     ) ?: respostaBloqueada()
                 }
                 // declarativeNetRequest da extensao (GET).
@@ -4282,6 +4334,73 @@ class MainActivity : Activity() {
         mostrarDialogo(dialogo)
     }
 
+    /**
+     * Pagina oficial da extensao: abre no navegador EXTERNO
+     * dele (Chrome), que e onde a loja instala de verdade.
+     * Dentro do nosso WebView ela foi o crash da 0.8.0
+     * (subframe sequestrando a aba, corrigido na decisao de
+     * navegacao) e, mesmo corrigida, a loja nao entrega o
+     * pacote para um WebView. Exclui o proprio app do
+     * seletor para nao cair de volta aqui; sem navegador
+     * externo, abre dentro pelo caminho validado de sempre.
+     * Nunca crasha: qualquer falha vira aviso com o link.
+     */
+    private fun abrirPaginaOficial() {
+        val url = PacoteExtensao.URL_OFICIAL
+        val intencao = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+        // O seletor do Android "abre" mesmo sem nenhum app
+        // externo (mostra tela vazia), entao o fallback so e
+        // alcancavel conferindo antes quem resolve a intencao
+        // fora do proprio app (re-auditoria 0.8.1).
+        val temExterno = try {
+            packageManager.queryIntentActivities(
+                intencao,
+                android.content.pm.PackageManager
+                    .MATCH_DEFAULT_ONLY,
+            ).any { it.activityInfo.packageName != packageName }
+        } catch (e: Exception) {
+            false
+        }
+        try {
+            if (!temExterno) {
+                throw android.content.ActivityNotFoundException(
+                    "sem navegador externo",
+                )
+            }
+            val seletor = Intent.createChooser(
+                intencao, "Abrir pagina oficial em",
+            ).apply {
+                putExtra(
+                    Intent.EXTRA_EXCLUDE_COMPONENTS,
+                    arrayOf(
+                        android.content.ComponentName(
+                            packageName,
+                            MainActivity::class.java.name,
+                        ),
+                    ),
+                )
+            }
+            startActivity(seletor)
+            registrar("Pagina oficial: seletor de navegador externo aberto")
+            return
+        } catch (e: Exception) {
+            registrar(
+                "Pagina oficial: sem navegador externo " +
+                    "(${e.javaClass.simpleName}); abrindo aqui",
+            )
+        }
+        val aba = criarAba(ativar = true)
+        if (aba == null) {
+            avisar(
+                "Limite de ${Logic.MAX_ABAS} abas; feche uma " +
+                    "antes ou abra $url no Chrome",
+            )
+            return
+        }
+        carregarComDnsValidado(url, rapido = false, aba = aba)
+    }
+
     private fun mostrarExtensoes() {
         val hospedeiro = this.hospedeiro ?: return
         val dialogo = Dialog(this)
@@ -4326,11 +4445,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
         linhaInstalar.addView(Button(this).apply {
-            text = "Pagina oficial"
+            text = "Pagina oficial (abre no Chrome)"
             setOnClickListener {
                 dialogo.dismiss()
-                val aba = criarAba(ativar = true)
-                aba?.view?.loadUrl(PacoteExtensao.URL_OFICIAL)
+                abrirPaginaOficial()
             }
         })
         linhaInstalar.addView(Button(this).apply {
@@ -6762,7 +6880,10 @@ class MainActivity : Activity() {
                 pedido: WebResourceRequest?,
             ): Boolean {
                 val url = pedido?.url?.toString().orEmpty()
-                return decidirNavegacaoPrincipal(url, rapido = true)
+                return decidirNavegacaoPrincipal(
+                    url, rapido = true,
+                    framePrincipal = pedido?.isForMainFrame ?: true,
+                )
             }
 
             override fun onReceivedSslError(

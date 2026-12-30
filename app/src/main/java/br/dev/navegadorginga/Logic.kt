@@ -786,6 +786,88 @@ object Logic {
     }
 
     /**
+     * Decisao de navegacao (bug real 0.8.0, pagina oficial da
+     * extensao no S22): shouldOverrideUrlLoading recebe tambem
+     * navegacao de SUBFRAME (iframe). Tratar iframe como frame
+     * principal sequestrava a aba: host frio era segurado para
+     * DNS e depois carregado com loadUrl, que so carrega no
+     * topo — a aba saia da loja para a URL do iframe, gerava
+     * novos subframes e entrava em tempestade de navegacao,
+     * com toast de bloqueio repetido para data:/blob:/intent:
+     * de iframe. Subframe nunca segura, nunca carrega no topo
+     * e nunca avisa na tela: http/https publico e os esquemas
+     * inertes do proprio documento (data:, blob:, about:)
+     * seguem no iframe (a barreira SSRF/DNS/DNR continua na
+     * interceptacao de cada pedido); o resto e bloqueado em
+     * silencio, so com registro.
+     */
+    /**
+     * Subframe documento (iframe) vs subrecurso: so o
+     * documento emoldurado cai no regime WAR; script/style
+     * da propria pagina privilegiada segue normal. Sem
+     * Sec-Fetch-Dest, fail-closed (trata como documento).
+     */
+    fun cabecalho(
+        cabecalhos: Map<String, String>?,
+        nome: String,
+    ): String? = cabecalhos?.entries?.firstOrNull {
+        it.key.equals(nome, ignoreCase = true)
+    }?.value
+
+    fun ehDocumentoEmoldurado(
+        framePrincipal: Boolean,
+        secFetchDest: String?,
+    ): Boolean {
+        if (framePrincipal) return false
+        // Allowlist de subrecurso: object/embed/frame/
+        // fencedframe e qualquer destino desconhecido caem
+        // no regime WAR (fail-closed).
+        return secFetchDest !in setOf(
+            "script", "style", "image", "font", "empty",
+            "worker", "sharedworker", "serviceworker",
+            "audio", "video", "track", "manifest", "json",
+        )
+    }
+
+    enum class DecisaoNavegacao {
+        /** Deixa o WebView carregar (retorna false). */
+        PERMITIR,
+        /** Frame principal de host frio: segurar e validar DNS. */
+        SEGURAR_DNS,
+        /** Bloquear avisando na tela (frame principal). */
+        BLOQUEAR_AVISO,
+        /** Bloquear em silencio, so registro (subframe). */
+        BLOQUEAR_SILENCIOSO,
+    }
+
+    fun decidirNavegacao(
+        url: String,
+        framePrincipal: Boolean,
+        cachePositivo: Boolean,
+    ): DecisaoNavegacao {
+        val limpa = url.trim()
+        if (limpa == "about:blank") return DecisaoNavegacao.PERMITIR
+        if (!framePrincipal) {
+            val esquema = limpa.substringBefore(':', "")
+                .lowercase()
+            return when {
+                esquema in setOf("data", "blob", "about") ->
+                    DecisaoNavegacao.PERMITIR
+                urlPermitida(limpa) -> DecisaoNavegacao.PERMITIR
+                else -> DecisaoNavegacao.BLOQUEAR_SILENCIOSO
+            }
+        }
+        if (!urlPermitida(limpa)) {
+            return DecisaoNavegacao.BLOQUEAR_AVISO
+        }
+        return if (cachePositivo) {
+            DecisaoNavegacao.PERMITIR
+        } else {
+            DecisaoNavegacao.SEGURAR_DNS
+        }
+    }
+
+    /**
      * Nome de download seguro: sem caminho, sem nome oculto
      * (.bashrc), sem so pontos/espacos, com teto. O
      * DownloadManager recebe isto, nunca o nome cru do site.

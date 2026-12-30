@@ -600,3 +600,27 @@ regressao acima.
   sender.frameId e sempre 0. document_idle entra ao terminar
   a pagina (sem evento AndroidX proprio). Extensao ligada com
   a pagina ja aberta e mundo isolado so vale na recarga.
+
+## Correcao 0.8.1: crash da pagina oficial/loja no S22
+
+Bug real (2026-12-30): 0.8.0 instalada, tocar "Pagina
+oficial" fechava o navegador com erros continuos. Causa
+deterministica no codigo: shouldOverrideUrlLoading nao lia
+isForMainFrame e tratava navegacao de SUBFRAME (iframes da
+loja) como frame principal — host frio era segurado para
+DNS e depois carregado com loadUrl no topo, sequestrando a
+aba em tempestade de navegacao, com toast de bloqueio
+repetido para data:/blob:/intent: de iframe. Correcao na
+causa: decisao pura Logic.decidirNavegacao (subframe nunca
+segura, nunca carrega no topo, nunca avisa; barreira
+SSRF/DNS/DNR continua na interceptacao de cada pedido),
+aplicada nos tres clientes (aba, modo rapido, painel).
+Loja vira pagina restrita como no Chrome: nenhum content
+script nem scripting em chromewebstore.google.com. Botao
+"Pagina oficial (abre no Chrome)" abre no navegador
+externo dele (excluindo o proprio app do seletor), com
+queda segura para dentro pelo caminho validado e aviso se
+nao houver aba livre — nunca crasha. Fundo da extensao
+religa apos morte do renderer com backoff e teto (5 mortes
+seguidas dorme ate evento/reabertura). Testes novos em
+Correcao081Test. So o S22 prova a pagina real sem crash.

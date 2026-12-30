@@ -1901,3 +1901,59 @@ SHA-256 c9c02f687bd16c6ff0aa94c6fd7c46dc50aae88fd2877b89e216
 dd62dc92f245. Sem push/CI/instalacao (coordenador faz); so o
 CI do GitHub prova o lintDebug do Gradle e so o S22 prova a
 captura real nos dois caminhos.
+
+## Correcao 0.8.1 (crash pagina oficial/loja)
+
+Auditoria do caminho inteiro (botao, criarAba, clientes
+WebView, hospedeiro, DNR/DNS, renderer) achou a causa:
+subframe tratado como frame principal sequestrando a aba.
+Corrigido na decisao de navegacao dos tres clientes, loja
+como pagina restrita sem content script/scripting, botao
+abrindo no navegador externo com fallback validado e
+backoff/teto no religar do fundo apos morte do renderer.
+Regressao em Correcao081Test (decisao pura, pagina
+restrita, backoff). Residual honesto: sem logcat do S22,
+morte nativa do renderer na loja nao e provavel daqui; a
+correcao elimina o defeito deterministico e o caminho do
+botao nao depende mais do WebView interno.
+
+Re-auditoria em cascata da 0.8.1: rodada 1 achou fallback do
+botao inalcancavel (seletor sempre existe), backoff zerando a
+cada onPageFinished, guard da loja furavel por ponto final,
+subframe da origem da extensao bloqueado, painel com renderer
+morto sem destroy, clausula morta e /webstore sem fronteira.
+Rodada 2 achou backoff zerando na morte pre-onPageFinished
+(vivoDesde ausente), falta de <queries> no manifesto para
+queryIntentActivities enxergar o Chrome, e subframe de pagina
+privilegiada emolduravel em aba registrada. Todos corrigidos:
+query com MATCH_DEFAULT_ONLY + <queries> VIEW/BROWSABLE/https,
+backoff so zera apos 60 s vivo (ausencia nao zera; desligar,
+dormir e desinstalar limpam; alternarAtiva zera), subframe em
+aba so recebe WAR inerte sem ponte/token, bootstrap da loja
+com fronteira e trim de pontos. Suite local: 427 testes, 1
+flake pre-existente de prazo sob CPU lenta (deadline 3 s,
+medido 3,5 s); CI e a prova final.
+Rodada 3: portao WAR ignorava matches/extension_ids e a
+ponte era servida com extensao desligada. Corrigido: WAR so
+para origem que casa os matches declarados, extension_ids
+sem matches nunca vai para pagina web, ponte exige extensao
+ativa e frame principal. Baixas registradas: iframe proprio
+nao-WAR em aba da extensao recebe 403; path percent-encoded
+da loja diverge Kotlin/bootstrap (host coberto nos dois).
+Rodada 4: cliente interno painel/fundo nao passava
+apenasWar/origem. Corrigido nos dois chamadores distinguindo
+documento emoldurado (Sec-Fetch-Dest iframe/document ou
+ausente) de subrecurso da pagina privilegiada; ponte libera
+pelo Referer da propria origem.
+Rodada 5: object/embed/frame furavam o regime WAR e a
+ponte so conferia Referer em WAR. Corrigido: allowlist de
+destinos de subrecurso (desconhecido cai em WAR), ponte
+exige Referer da propria origem sempre, headers lidos sem
+caixa.
+Rodada 6 (baixos): subrecurso nao-WAR conferindo quem pede
+(frame principal ou Referer da propria origem) e matches
+do WAR pelo Referer externo quando presente.
+Rodada 7 (baixo residual): WAR sem Referer fora do frame
+principal nao herda mais o topo, fail-closed. Limite
+declarado: matches WAR com caminho especifico nao casam
+Referer cross-origin truncado a origem.

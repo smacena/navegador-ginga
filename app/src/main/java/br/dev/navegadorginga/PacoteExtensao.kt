@@ -1539,6 +1539,22 @@ object PacoteExtensao {
             "if(location.hostname.endsWith(" +
                 "'.extensao.ginga.local'))return;\n"
         )
+        // Nem na Chrome Web Store: o Chrome recusa extensao
+        // la mesmo com <all_urls> (regra em
+        // Extensoes.paginaRestrita; aqui e o bootstrap
+        // registrado no AndroidX, que entra por regra de
+        // origem ampla).
+        sb.append(
+            "if(location.hostname.replace(/\\.+$/,'')===" +
+                "'chromewebstore.google.com')return;\n"
+        )
+        sb.append(
+            "if(location.hostname.replace(/\\.+$/,'')===" +
+                "'chrome.google.com'&&" +
+                "(location.pathname==='/webstore'||" +
+                "location.pathname.indexOf('/webstore/')===0))" +
+                "return;\n"
+        )
         sb.append(matcherJs).append('\n')
         sb.append("var __padroes=")
             .append(Extensoes.Json.escrever(padroes)).append(";\n")

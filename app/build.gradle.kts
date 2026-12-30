@@ -11,8 +11,8 @@ android {
         applicationId = "br.dev.navegadorginga"
         minSdk = 26
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.8.0"
+        versionCode = 20
+        versionName = "0.8.1"
         // S22 Ultra e arm64; uma ABI so mantem o APK leve.
         ndk {
             abiFilters += listOf("arm64-v8a")

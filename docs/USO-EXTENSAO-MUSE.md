@@ -1,6 +1,6 @@
 # Como usar a extensao oficial do Muse aqui
 
-Guia curto, clique a clique. Versao do navegador: 0.8.0.
+Guia curto, clique a clique. Versao do navegador: 0.8.1.
 
 ## O que e isto, em uma frase
 

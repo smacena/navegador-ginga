@@ -464,6 +464,9 @@ object Extensoes {
     data class RecursoAcessivel(
         val arquivos: List<String>,
         val matches: List<PadraoMatch>,
+        // Declarado so para outras extensoes (extension_ids
+        // sem matches): pagina web nunca recebe.
+        val soExtensoes: Boolean = false,
     )
 
     data class Manifesto(
@@ -498,7 +501,13 @@ object Extensoes {
 
         /** Scripts de conteudo que devem injetar nesta URL/fase. */
         fun scriptsPara(url: String, fase: String): List<ScriptConteudo> =
-            scriptsConteudo.filter { it.runAt == fase && it.casa(url) }
+            if (paginaRestrita(url)) {
+                emptyList()
+            } else {
+                scriptsConteudo.filter {
+                    it.runAt == fase && it.casa(url)
+                }
+            }
     }
 
     /** Resultado da leitura do manifesto: manifesto ou erros. */
@@ -660,7 +669,12 @@ object Extensoes {
                     }
                     recursos += validos
                     if (validos.isNotEmpty()) {
-                        detalhados += RecursoAcessivel(validos, matchesWar)
+                        val ids = item["extension_ids"] as? List<*>
+                        detalhados += RecursoAcessivel(
+                            validos, matchesWar,
+                            soExtensoes = matchesWar.isEmpty() &&
+                                !ids.isNullOrEmpty(),
+                        )
                     }
                 }
             }
@@ -833,6 +847,28 @@ object Extensoes {
 
     fun ehUrlPaginaExtensao(url: String): Boolean =
         idPaginaExtensao(url) != null
+
+    /**
+     * Pagina onde o Chrome nao deixa extensao nenhuma rodar:
+     * a Chrome Web Store (content script e scripting sao
+     * recusados la, mesmo com <all_urls>). Injetar a Eco (ou
+     * qualquer extensao) na loja era parte do caminho do
+     * crash da 0.8.0; aqui a regra e a mesma do Chrome.
+     */
+    fun paginaRestrita(url: String): Boolean {
+        val uri = try {
+            URI(url)
+        } catch (e: Exception) {
+            return false
+        }
+        val host = uri.host?.lowercase()?.trimEnd('.')
+            ?: return false
+        if (host == "chromewebstore.google.com") return true
+        val caminho = uri.path ?: ""
+        return host == "chrome.google.com" &&
+            (caminho == "/webstore" ||
+                caminho.startsWith("/webstore/"))
+    }
 
     /**
      * Avisos de regressao do alvo: o que esta versao do
@@ -1457,6 +1493,9 @@ object Extensoes {
         // de scripting, mesmo com host <all_urls> (auditoria 5).
         if (ehUrlPaginaExtensao(urlAlvo)) {
             return "Cannot access contents of an extension page."
+        }
+        if (paginaRestrita(urlAlvo)) {
+            return "The extensions gallery cannot be scripted."
         }
         val esquema = try {
             URI(urlAlvo).scheme?.lowercase()

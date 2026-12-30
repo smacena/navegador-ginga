@@ -1,7 +1,10 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.8.0** (0.8.0: incremento 5, final, do
+do Sandro. Versao **0.8.1** (0.8.1: correcao do crash real da pagina
+oficial/loja no S22 — subframe nao sequestra mais a aba,
+loja e pagina restrita sem content script, botao abre no
+Chrome externo; sobre a 0.8.0, incremento 5, final, do
 hospedeiro de extensoes MV3 — auditoria de seguranca
 completa da superficie de extensoes + navegador com
 correcoes (pagina de extensao so com contexto registrado,
@@ -713,7 +716,7 @@ producao nem de loja. Fingerprint SHA-256 do certificado:
   confirmacao/interruptor e registro de todo desfecho.
 
 
-## Extensoes (0.8.0, incrementos 1-5 entregues)
+## Extensoes (0.8.1, incrementos 1-5 entregues)
 
 Projeto: hospedar a extensao oficial do Muse neste
 navegador, falando direto com os servidores da Meta, sem
@@ -724,8 +727,10 @@ nao contornamos autenticacao: construimos o hospedeiro, a
 extensao oficial entra pelo canal oficial e o login e seu.
 
 Como instalar a oficial: na tela **Extensoes**, o botao
-**Pagina oficial** abre https://muse.ai/chrome-extension
-(obtenha/instale no Chrome por la); depois **Instalar de
+**Pagina oficial (abre no Chrome)** abre
+https://muse.ai/chrome-extension no navegador externo
+(obtenha/instale no Chrome por la); sem navegador externo,
+abre aqui pelo caminho validado; depois **Instalar de
 arquivo (.crx/.zip)** abre o seletor do Android para voce
 escolher o pacote que obteve. Este app nao baixa pacote da
 loja por conta propria nem modifica o pacote: a assinatura

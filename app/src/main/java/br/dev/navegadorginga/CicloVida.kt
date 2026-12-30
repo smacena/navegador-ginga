@@ -97,6 +97,26 @@ object CicloVida {
      */
     const val LIGANDO_TETO_MS = 2 * 60_000L
 
+    /**
+     * Atraso para religar o fundo apos morte do renderer
+     * (bug 0.8.0): religar em 350 ms sem freio vira ciclo
+     * morrer-religar que produz "erros continuos" e pode
+     * escalar para o sistema matar o processo. Backoff
+     * crescente e teto: depois de 5 mortes seguidas sem o
+     * fundo ficar vivo, nao religa sozinho (null) — fica
+     * dormindo e acorda por evento/reabertura, com
+     * diagnostico. Morte isolada continua religando rapido.
+     */
+    fun atrasoReligarRenderer(mortesSeguidas: Int): Long? =
+        when (mortesSeguidas) {
+            1 -> 350L
+            2 -> 2_000L
+            3 -> 10_000L
+            4 -> 60_000L
+            5 -> 300_000L
+            else -> null
+        }
+
     fun deveReiniciarLigando(
         estado: EstadoFundo,
         ligadoDesdeMs: Long,
