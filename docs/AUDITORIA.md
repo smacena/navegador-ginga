@@ -1957,3 +1957,7 @@ Rodada 7 (baixo residual): WAR sem Referer fora do frame
 principal nao herda mais o topo, fail-closed. Limite
 declarado: matches WAR com caminho especifico nao casam
 Referer cross-origin truncado a origem.
+CI da 0.8.1 (run 52863541414): rust e android verdes
+(testes, lint, assemble), publicar falhou no upload da
+release latest, que ficou sem assets. Novo push desta nota
+para republicar.
