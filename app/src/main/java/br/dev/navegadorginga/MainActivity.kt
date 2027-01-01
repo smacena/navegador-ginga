@@ -316,6 +316,18 @@ class MainActivity : Activity() {
     private fun sessaoOk(geracao: Long): Boolean =
         sessao.valida(geracao, SystemClock.elapsedRealtime())
 
+    // Arranque endurecido (0.8.2): a 0.8.1 instalada do zero
+    // fechava ao abrir sem explicacao. Cada etapa falha
+    // isolada e vira tela legivel; contador de arranques
+    // seguidos sem estabilizar liga o modo seguro (sem
+    // WebView nem hospedeiro ate ele mandar tentar).
+    private var modoSeguroArranque = false
+    private var falhaArranqueAtual: Logic.FalhaArranque? = null
+    private var webViewIndisponivel = false
+    private var placeholderArranque: View? = null
+    private var telaErroArranque = false
+    private var intentPendenteArranque: Intent? = null
+
     /**
      * A aba capturada na decisao ainda vale no instante do efeito?
      * Mesma aba ativa, ainda em abas e mesmo WebView. Rechecado
@@ -339,19 +351,364 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        montarInterface()
-        iniciarHospedeiroExtensoes()
-        carregarRegistro()
-        tratarIntent(intent)
-        atualizarCallbackVoltar()
-        if (!intentTratado && urlAtual.isBlank()) {
-            webView.loadUrl("about:blank")
+        // Contador de arranques seguidos sem estabilizar:
+        // incrementa ja (commit, nao apply: se o processo
+        // morrer no arranque, o numero fica) e zera quando a
+        // tela estabiliza. Dois seguidos = proxima abertura em
+        // modo seguro, com tela de recuperacao em vez de
+        // repetir o fechamento em silencio.
+        val falhasSeguidas = try {
+            Logic.contadorArranqueValido(
+                getSharedPreferences("ginga", MODE_PRIVATE)
+                    .getInt("arranque-falhas-seguidas", 0),
+            )
+        } catch (e: Exception) {
+            0
         }
+        modoSeguroArranque =
+            Logic.modoArranque(falhasSeguidas) ==
+                Logic.ModoArranque.SEGURO
+        try {
+            val gravou = getSharedPreferences("ginga", MODE_PRIVATE)
+                .edit()
+                .putInt(
+                    "arranque-falhas-seguidas",
+                    Logic.proximoContadorArranque(falhasSeguidas),
+                )
+                .commit()
+            if (!gravou) {
+                // Disco cheio: sem contador persistido, loop de
+                // crash nao ligaria o modo seguro. Registro
+                // depois que o registro carregar (abaixo).
+                falhaArranqueAtual = Logic.falhaArranque(
+                    Logic.EtapaArranque.REGISTRO,
+                    "CommitArranque",
+                    "contador de arranque nao gravou",
+                )
+            }
+        } catch (e: Exception) {
+            // Sem contador, o resto do arranque segue igual.
+        }
+
+        val interfaceOk = etapaArranque(
+            Logic.EtapaArranque.INTERFACE,
+        ) {
+            montarInterface()
+            true
+        } ?: false
+        if (!interfaceOk) {
+            mostrarTelaErroArranque()
+            return
+        }
+        etapaArranque(Logic.EtapaArranque.REGISTRO) {
+            carregarRegistro()
+        }
+        if (modoSeguroArranque) {
+            if (intent?.action == Intent.ACTION_VIEW ||
+                intent?.action == Intent.ACTION_SEND
+            ) {
+                intentPendenteArranque = intent
+            }
+            registrar(
+                "Arranque em modo seguro apos " +
+                    "$falhasSeguidas aberturas sem estabilizar",
+            )
+        } else {
+            val hospedeiroOk = etapaArranque(
+                Logic.EtapaArranque.HOSPEDEIRO,
+            ) {
+                iniciarHospedeiroExtensoes()
+                true
+            } ?: false
+            if (!hospedeiroOk) {
+                // Extensao nao derruba o navegador: sem
+                // hospedeiro, abas e controle seguem. Encerra
+                // antes de anular: fundo/servico orfao nao fica
+                // vivo sem dono nem duplica no recreate.
+                try { hospedeiro?.encerrar() } catch (e: Exception) { }
+                hospedeiro = null
+            }
+            if (webViewIndisponivel &&
+                (intent?.action == Intent.ACTION_VIEW ||
+                    intent?.action == Intent.ACTION_SEND)
+            ) {
+                // Link nao some: trata ao recuperar.
+                intentPendenteArranque = intent
+            } else {
+                etapaArranque(Logic.EtapaArranque.INTENT) {
+                    tratarIntent(intent)
+                }
+            }
+        }
+        try {
+            atualizarCallbackVoltar()
+        } catch (e: Exception) {
+            // Voltar do sistema segue o padrao sem callback.
+        }
+        if (!intentTratado && urlAtual.isBlank() &&
+            ::webView.isInitialized
+        ) {
+            etapaArranque(Logic.EtapaArranque.WEBVIEW) {
+                webView.loadUrl("about:blank")
+            }
+        }
+        falhaArranqueAtual?.let { falha ->
+            registrar(
+                "Arranque: falha ao ${falha.etapa.rotulo} " +
+                    "(${falha.tipoErro})",
+            )
+            // Placeholder ja explica na tela; dialogo so para
+            // falha que nao tem tela propria (hospedeiro etc.).
+            if (placeholderArranque == null) {
+                relogio.post {
+                    try {
+                        mostrarDialogoFalhaArranque(falha)
+                    } catch (e: Exception) {
+                        registrar("Arranque: dialogo de falha nao abriu")
+                    }
+                }
+            }
+        }
+        if (!modoSeguroArranque && falhaArranqueAtual == null &&
+            placeholderArranque == null
+        ) {
+            // Tela de pe por 3 s sem falha = estabilizou. Com
+            // falha/placeholder, o contador fica: fechar e
+            // reabrir nao finge que estabilizou.
+            relogio.postDelayed({
+                if (!encerrada) zerarContadorArranque()
+            }, 3_000)
+        }
+    }
+
+    /**
+     * Uma etapa do arranque: falha vira FalhaArranque saneada
+     * e null, nunca fecha o app. VirtualMachineError (OOM)
+     * nao e capturado: tela de erro tambem precisaria de
+     * memoria que nao ha.
+     */
+    private fun <T> etapaArranque(
+        etapa: Logic.EtapaArranque,
+        bloco: () -> T,
+    ): T? = try {
+        bloco()
+    } catch (e: Exception) {
+        anotarFalhaArranque(etapa, e)
+        null
+    } catch (e: LinkageError) {
+        anotarFalhaArranque(etapa, e)
+        null
+    }
+
+    private fun anotarFalhaArranque(
+        etapa: Logic.EtapaArranque,
+        erro: Throwable,
+    ) {
+        val falha = Logic.falhaArranque(
+            etapa, erro.javaClass.name, erro.message,
+        )
+        val atual = falhaArranqueAtual
+        if (atual != null &&
+            !(etapa == Logic.EtapaArranque.WEBVIEW &&
+                atual.etapa != Logic.EtapaArranque.WEBVIEW)
+        ) {
+            return
+        }
+        falhaArranqueAtual = falha
+        try {
+            File(filesDir, "arranque-erro.txt").writeText(
+                "${falha.etapa.name} ${falha.tipoErro} " +
+                    "${falha.detalhe}\n",
+            )
+        } catch (e: Exception) {
+            // Sem arquivo, a tela ainda mostra a falha.
+        }
+    }
+
+    private fun zerarContadorArranque() {
+        try {
+            getSharedPreferences("ginga", MODE_PRIVATE).edit()
+                .putInt("arranque-falhas-seguidas", 0)
+                .commit()
+        } catch (e: Exception) {
+            // Contador velho so antecipa o modo seguro.
+        }
+    }
+
+    /**
+     * Limpa o estado proprio (extensoes, registro, prefs,
+     * cache) e reabre. Logins do perfil WebView ficam: quem
+     * esta quebrado pode ser o provedor, nao o perfil dele.
+     */
+    private fun limparEstadoEReabrir() {
+        // Hospedeiro encerrado antes: fundo/persistencia
+        // pendente nao recria o que foi apagado.
+        try { hospedeiro?.encerrar() } catch (e: Throwable) { }
+        hospedeiro = null
+        var parcial = false
+        fun apagar(alvo: File) {
+            try {
+                if (alvo.exists() && !alvo.deleteRecursively()) {
+                    parcial = true
+                }
+            } catch (e: Exception) {
+                parcial = true
+            }
+        }
+        apagar(File(filesDir, "extensoes"))
+        apagar(File(filesDir, "extensoes-dados"))
+        apagar(File(filesDir, "registro.txt"))
+        apagar(File(filesDir, "arranque-erro.txt"))
+        apagar(cacheDir)
+        try {
+            if (!getSharedPreferences("extensoes", MODE_PRIVATE)
+                    .edit().clear().commit()
+            ) {
+                parcial = true
+            }
+        } catch (e: Exception) {
+            parcial = true
+        }
+        if (parcial) {
+            avisar(
+                "Limpeza parcial: algo nao apagou; " +
+                    "reabrindo mesmo assim",
+            )
+        }
+        zerarContadorArranque()
+        recreate()
+    }
+
+    private fun mostrarDialogoFalhaArranque(
+        falha: Logic.FalhaArranque,
+    ) {
+        if (encerrada || isFinishing || isDestroyed) return
+        mostrarDialogo(
+            dialogoPadrao(
+                titulo = Logic.tituloErroArranque(falha),
+                mensagem = Logic.textoErroArranque(falha),
+                botoes = listOf(
+                    Triple("Entendi", true) { },
+                    Triple("Limpar estado e reabrir", false) {
+                        confirmarLimparEstado()
+                    },
+                ),
+            ),
+        )
+    }
+
+    /**
+     * Tela minima quando nem a interface monta: texto legivel
+     * e saidas, com cores fixas (recurso pode ser a causa).
+     */
+    private fun mostrarTelaErroArranque() {
+        telaErroArranque = true
+        try {
+            mostrarTelaErroArranqueInterna()
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            // Nem a tela de erro montou: fecha registrado, sem
+            // loop de excecao no looper.
+            try {
+                File(filesDir, "arranque-erro.txt").appendText(
+                    "tela de erro nao montou: " +
+                        "${e.javaClass.simpleName}\n",
+                )
+            } catch (e2: Exception) { }
+            finish()
+        }
+    }
+
+    private fun confirmarLimparEstado() {
+        mostrarDialogo(
+            dialogoPadrao(
+                titulo = "Limpar o estado do app?",
+                mensagem = "Some: extensoes instaladas e os " +
+                    "dados delas (storage, alarmes, regras), " +
+                    "registro de acoes, preferencias das " +
+                    "extensoes e cache; abas e sessao de " +
+                    "controle fecham ao reabrir, e a Eco de " +
+                    "teste volta sozinha. A extensao oficial " +
+                    "precisara ser instalada e logada de " +
+                    "novo. Fica: logins dos sites no perfil " +
+                    "do navegador e preferencias do app.",
+                botoes = listOf(
+                    Triple("Limpar e reabrir", true) {
+                        limparEstadoEReabrir()
+                    },
+                    Triple("Cancelar", false) { },
+                ),
+            ),
+        )
+    }
+
+    private fun mostrarTelaErroArranqueInterna() {
+        val falha = falhaArranqueAtual ?: Logic.falhaArranque(
+            Logic.EtapaArranque.INTERFACE, null, null,
+        )
+        val caixa = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(24), dp(32), dp(24), dp(24))
+        }
+        caixa.addView(TextView(this).apply {
+            text = Logic.tituloErroArranque(falha)
+            textSize = 20f
+            setTextColor(Color.BLACK)
+            typeface = Typeface.create(
+                Typeface.DEFAULT, Typeface.BOLD,
+            )
+        })
+        caixa.addView(TextView(this).apply {
+            text = Logic.textoErroArranque(falha)
+            textSize = 15f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, dp(12), 0, dp(20))
+            setLineSpacing(0f, 1.3f)
+        })
+        caixa.addView(Button(this).apply {
+            text = "Tentar de novo"
+            isAllCaps = false
+            minHeight = dp(52)
+            setOnClickListener { recreate() }
+        })
+        caixa.addView(Button(this).apply {
+            text = "Limpar estado do app e reabrir"
+            isAllCaps = false
+            minHeight = dp(52)
+            setOnClickListener { confirmarLimparEstado() }
+        })
+        caixa.addView(Button(this).apply {
+            text = "Fechar"
+            isAllCaps = false
+            minHeight = dp(52)
+            setOnClickListener { finish() }
+        })
+        setContentView(ScrollView(this).apply { addView(caixa) })
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        tratarIntent(intent)
+        setIntent(intent)
+        if (telaErroArranque) {
+            registrar("Link externo ignorado: tela de erro de arranque")
+            avisar("Link nao aberto: o navegador esta em tela de erro")
+            return
+        }
+        if (modoSeguroArranque || webViewIndisponivel) {
+            // Modo seguro nao cria WebView por link de fora;
+            // guarda e trata quando ele mandar tentar.
+            if (intentPendenteArranque != null) {
+                avisar("Link anterior guardado foi substituido")
+            }
+            intentPendenteArranque = intent
+            registrar("Link externo guardado ate sair da recuperacao")
+            avisar("Link guardado; toque em Tentar abrir normal")
+            return
+        }
+        etapaArranque(Logic.EtapaArranque.INTENT) {
+            tratarIntent(intent)
+        }
     }
 
 
@@ -824,7 +1181,202 @@ class MainActivity : Activity() {
         raiz.addView(recipienteWebView)
         montarSobreposicoesVelocidade()
         setContentView(raiz)
-        criarAba(ativar = true)
+        if (modoSeguroArranque) {
+            // Modo seguro: nenhum WebView nasce ate ele mandar
+            // tentar; a tela de recuperacao ocupa o recipiente.
+            mostrarPlaceholderArranque(modoSeguro = true)
+        } else if (criarAba(ativar = true) == null) {
+            mostrarPlaceholderArranque(modoSeguro = false)
+        }
+    }
+
+    /**
+     * Recuperacao no lugar da pagina: WebView nao nasceu ou
+     * modo seguro. Explica e da saidas; nunca fecha em
+     * silencio nem fica tela branca sem texto.
+     */
+    private fun mostrarPlaceholderArranque(modoSeguro: Boolean) {
+        webViewIndisponivel = true
+        if (abas.isEmpty()) {
+            // Status nao mente: sem aba, caches zerados.
+            urlAtual = ""
+            tituloAtual = ""
+            carregando = false
+        } else if (::webView.isInitialized) {
+            // Pagina viva atras da recuperacao pausa.
+            try { webView.onPause() } catch (e: Exception) { }
+        }
+        atualizarContadorAbas()
+        try { atualizarCallbackVoltar() } catch (e: Exception) { }
+        placeholderArranque?.let {
+            recipienteWebView.removeView(it)
+        }
+        val falha = falhaArranqueAtual
+        val titulo = if (modoSeguro) {
+            "Modo seguro de abertura"
+        } else if (falha != null) {
+            Logic.tituloErroArranque(falha)
+        } else {
+            "A pagina nao abriu"
+        }
+        val texto = if (modoSeguro) {
+            "O navegador nao estabilizou nas ultimas " +
+                "aberturas, entao " +
+                "desta vez ele abriu sem pagina e sem " +
+                "extensoes, para nao repetir o fechamento. " +
+                "Nada foi apagado. Toque em tentar para abrir " +
+                "normal; se fechar de novo, limpe o estado do " +
+                "app (extensoes e dados delas somem; logins " +
+                "de site ficam) ou atualize o WebView do " +
+                "aparelho."
+        } else if (falha != null) {
+            Logic.textoErroArranque(falha)
+        } else {
+            "A pagina nao nasceu desta vez. Nada foi apagado."
+        }
+        val caixa = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(corFundo)
+            setPadding(dp(24), dp(32), dp(24), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        caixa.addView(textoEstilo(titulo, 20f, corTexto, negrito = true))
+        caixa.addView(textoEstilo(texto, 15f, corSuave).apply {
+            setPadding(0, dp(12), 0, dp(20))
+            setLineSpacing(0f, 1.3f)
+        })
+        fun botao(rotulo: String, acao: () -> Unit) {
+            caixa.addView(Button(this).apply {
+                text = rotulo
+                isAllCaps = false
+                textSize = 15f
+                minHeight = dp(52)
+                background = fundoArredondado(
+                    corSuperficie, 24, corBorda,
+                )
+                setTextColor(corTexto)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(52),
+                ).apply { topMargin = dp(10) }
+                setOnClickListener { acao() }
+            })
+        }
+        botao("Tentar abrir normal") {
+            tentarRecuperarNaTela()
+        }
+        botao("Limpar estado do app e reabrir") {
+            confirmarLimparEstado()
+        }
+        botao("Configuracoes do WebView") {
+            abrirConfiguracoesWebView()
+        }
+        // Rolagem: paisagem/fonte grande nao esconde botoes.
+        val rolagem = ScrollView(this).apply {
+            setBackgroundColor(corFundo)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            addView(caixa)
+        }
+        placeholderArranque = rolagem
+        recipienteWebView.addView(rolagem)
+        trazerSobreposicoesParaFrente()
+    }
+
+    /**
+     * Tentar de novo sem recriar a activity: sai do modo
+     * seguro, cria a aba, sobe o hospedeiro se faltava e
+     * trata o link guardado. Se o WebView continua sem
+     * nascer, a recuperacao volta com a falha nova.
+     */
+    private fun tentarRecuperarNaTela() {
+        // Contador so zera depois de estabilizar: se o
+        // processo morrer nesta tentativa, a proxima
+        // abertura volta ao modo seguro.
+        modoSeguroArranque = false
+        if (falhaArranqueAtual?.etapa ==
+            Logic.EtapaArranque.WEBVIEW
+        ) {
+            falhaArranqueAtual = null
+        }
+        val aba = if (abas.isEmpty()) {
+            criarAba(ativar = true)
+        } else {
+            abas.firstOrNull { it.id == estadoAbas.ativaId }
+                ?.also { mostrarAba(it) }
+        }
+        if (aba == null) {
+            mostrarPlaceholderArranque(modoSeguro = false)
+            return
+        }
+        if (hospedeiro == null) {
+            val ok = etapaArranque(Logic.EtapaArranque.HOSPEDEIRO) {
+                iniciarHospedeiroExtensoes()
+                true
+            } ?: false
+            if (!ok) {
+                try { hospedeiro?.encerrar() } catch (e: Exception) { }
+                hospedeiro = null
+                falhaArranqueAtual?.let { mostrarDialogoFalhaArranque(it) }
+            }
+        }
+        val pendente = intentPendenteArranque
+        intentPendenteArranque = null
+        if (pendente != null) {
+            val okIntent = etapaArranque(
+                Logic.EtapaArranque.INTENT,
+            ) {
+                tratarIntent(pendente)
+                true
+            } ?: false
+            if (!okIntent) {
+                falhaArranqueAtual?.let {
+                    try {
+                        mostrarDialogoFalhaArranque(it)
+                    } catch (e: Exception) { }
+                }
+            }
+        } else if (aba.url.isBlank()) {
+            etapaArranque(Logic.EtapaArranque.WEBVIEW) {
+                aba.view.loadUrl("about:blank")
+            }
+        }
+        try {
+            atualizarCallbackVoltar()
+        } catch (e: Exception) { }
+        if (!webViewIndisponivel) {
+            relogio.postDelayed({
+                if (!encerrada && !webViewIndisponivel) {
+                    zerarContadorArranque()
+                }
+            }, 3_000)
+        }
+    }
+
+    /** Detalhes do provedor WebView nas configuracoes. */
+    private fun abrirConfiguracoesWebView() {
+        for (pacote in listOf(
+            "com.google.android.webview",
+            "com.android.chrome",
+        )) {
+            try {
+                startActivity(
+                    Intent(
+                        android.provider.Settings
+                            .ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$pacote"),
+                    ),
+                )
+                return
+            } catch (e: Exception) {
+                // Proximo candidato.
+            }
+        }
+        avisarCurto("Nao achei as configuracoes do WebView")
     }
 
     /**
@@ -1330,21 +1882,24 @@ class MainActivity : Activity() {
      * a segurada a toa.
      */
     private fun voltarManual() {
-        if (!::webView.isInitialized || !webView.canGoBack()) return
+        if (webViewIndisponivel || abas.isEmpty() ||
+            !::webView.isInitialized || !webView.canGoBack()) return
         abaAtiva.geracaoNavegacao.novaNavegacao()
         mostrarEsperaNavegacao("Voltando", Logic.hostDaUrl(urlAtual))
         webView.goBack()
     }
 
     private fun avancarManual() {
-        if (!::webView.isInitialized || !webView.canGoForward()) return
+        if (webViewIndisponivel || abas.isEmpty() ||
+            !::webView.isInitialized || !webView.canGoForward()) return
         abaAtiva.geracaoNavegacao.novaNavegacao()
         mostrarEsperaNavegacao("Avancando", Logic.hostDaUrl(urlAtual))
         webView.goForward()
     }
 
     private fun recarregarManual() {
-        if (!::webView.isInitialized) return
+        if (webViewIndisponivel || abas.isEmpty() ||
+            !::webView.isInitialized) return
         abaAtiva.geracaoNavegacao.novaNavegacao()
         mostrarEsperaNavegacao("Recarregando", Logic.hostDaUrl(urlAtual))
         webView.reload()
@@ -1544,7 +2099,16 @@ class MainActivity : Activity() {
         val view = aba.view
         aplicarAjustes(view, rapido = false)
         configurarMousePc(aba)
-        hospedeiro?.prepararWebViewAba(view, aba.id.toInt())
+        try {
+            hospedeiro?.prepararWebViewAba(view, aba.id.toInt())
+        } catch (e: Exception) {
+            // Extensao nao derruba a aba (0.8.2): sem preparo,
+            // a pagina abre sem content script desta vez.
+            registrar(
+                "Extensoes: preparo da aba falhou " +
+                    "(${e.javaClass.simpleName})",
+            )
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
         // Toque fisico abre a janela de midia com som (ver
@@ -1947,19 +2511,56 @@ class MainActivity : Activity() {
         aba.url = ""
         aba.titulo = ""
         aba.carregando = false
-        aba.view = novoWebView()
-        configurarWebView(aba)
+        try {
+            aba.view = novoWebView()
+            configurarWebView(aba)
+        } catch (e: LinkageError) {
+            anotarFalhaArranque(Logic.EtapaArranque.WEBVIEW, e)
+            try { aba.view.destroy() } catch (e2: Exception) { }
+            abas.remove(aba)
+            estadoAbas.remover(aba.id)
+            if (eraAtiva) {
+                val proxima = abas.firstOrNull {
+                    it.id == estadoAbas.ativaId
+                }
+                if (proxima != null) {
+                    mostrarAba(proxima)
+                } else {
+                    mostrarPlaceholderArranque(modoSeguro = false)
+                }
+            }
+            atualizarContadorAbas()
+            atualizarCallbackVoltar()
+            return
+        } catch (e: Exception) {
+            // Renderer morreu e o substituto nao nasce
+            // (provedor quebrado): recuperacao na tela em
+            // vez de fechar o app (0.8.2).
+            anotarFalhaArranque(Logic.EtapaArranque.WEBVIEW, e)
+            try { aba.view.destroy() } catch (e2: Exception) { }
+            abas.remove(aba)
+            estadoAbas.remover(aba.id)
+            if (eraAtiva) {
+                val proxima = abas.firstOrNull {
+                    it.id == estadoAbas.ativaId
+                }
+                if (proxima != null) {
+                    mostrarAba(proxima)
+                } else {
+                    mostrarPlaceholderArranque(modoSeguro = false)
+                }
+            }
+            atualizarContadorAbas()
+            atualizarCallbackVoltar()
+            return
+        }
         if (abaTelaCheia === aba) sairTelaCheia(avisarWebView = true)
         if (eraAtiva) {
-            webView = aba.view
-            urlAtual = ""
-            tituloAtual = ""
-            carregando = false
+            // mostrarAba desfaz placeholder/flag se havia.
+            mostrarAba(aba)
             limparMapa()
             barraEndereco.setText("")
             esconderCarregando()
-            recipienteWebView.addView(aba.view)
-            trazerSobreposicoesParaFrente()
             aba.view.loadUrl("about:blank")
             atualizarCallbackVoltar()
             avisar("A pagina travou e a aba foi reaberta")
@@ -2017,11 +2618,34 @@ class MainActivity : Activity() {
     private fun criarAba(ativar: Boolean): Aba? {
         val anterior = estadoAbas.ativaId
         val id = estadoAbas.abrir() ?: return null
-        val aba = Aba(id, novoWebView())
+        // WebView que nao nasce (provedor quebrado, 0.8.2)
+        // nao fecha o app: desfaz o id e devolve null; quem
+        // chamou mostra a recuperacao ou avisa.
+        var parcial: WebView? = null
+        val aba = try {
+            val view = novoWebView()
+            parcial = view
+            Aba(id, view).also { configurarWebView(it) }
+        } catch (e: Exception) {
+            anotarFalhaArranque(Logic.EtapaArranque.WEBVIEW, e)
+            try { parcial?.destroy() } catch (e2: Exception) { }
+            estadoAbas.remover(id)
+            if (anterior > 0) estadoAbas.ativar(anterior)
+            return null
+        } catch (e: LinkageError) {
+            anotarFalhaArranque(Logic.EtapaArranque.WEBVIEW, e)
+            try { parcial?.destroy() } catch (e2: Exception) { }
+            estadoAbas.remover(id)
+            if (anterior > 0) estadoAbas.ativar(anterior)
+            return null
+        }
         abas.add(aba)
-        configurarWebView(aba)
-        hospedeiro?.aoCriarAbaManual(aba.id.toInt(), "about:blank")
-        if (ativar) {
+        try {
+            hospedeiro?.aoCriarAbaManual(aba.id.toInt(), "about:blank")
+        } catch (e: Exception) {
+            registrar("Extensoes: aviso de aba nova falhou")
+        }
+        if (ativar || anterior <= 0) {
             mostrarAba(aba)
         } else {
             // abrir() ativou a nova no estado; sem mostrar, a ativa
@@ -2035,6 +2659,19 @@ class MainActivity : Activity() {
 
     /** Poe a aba na tela e pausa a anterior (sem som vazando). */
     private fun mostrarAba(aba: Aba) {
+        // Aba de verdade na tela aposenta a recuperacao
+        // (0.8.2): placeholder sai e a pagina volta a valer.
+        placeholderArranque?.let {
+            recipienteWebView.removeView(it)
+            placeholderArranque = null
+        }
+        webViewIndisponivel = false
+        if (falhaArranqueAtual?.etapa ==
+            Logic.EtapaArranque.WEBVIEW
+        ) {
+            falhaArranqueAtual = null
+        }
+        atualizarContadorAbas()
         if (vistaTelaCheia != null && abaTelaCheia !== aba) {
             sairTelaCheia(avisarWebView = true)
         }
@@ -2043,7 +2680,11 @@ class MainActivity : Activity() {
             webView.onPause()
         }
         estadoAbas.ativar(aba.id)
-        hospedeiro?.aoAtivarAba(aba.id.toInt())
+        try {
+            hospedeiro?.aoAtivarAba(aba.id.toInt())
+        } catch (e: Exception) {
+            registrar("Extensoes: aviso de aba ativa falhou")
+        }
         webView = aba.view
         if (aba.view.parent == null) recipienteWebView.addView(aba.view)
         trazerSobreposicoesParaFrente()
@@ -2094,9 +2735,31 @@ class MainActivity : Activity() {
         }
         if (abas.isEmpty()) {
             // Fechou a unica: Logic.Abas ja abriu o id substituto.
-            val nova = Aba(ativaDepois, novoWebView())
+            var parcialFechar: WebView? = null
+            val nova = try {
+                val view = novoWebView()
+                parcialFechar = view
+                Aba(ativaDepois, view).also {
+                    configurarWebView(it)
+                }
+            } catch (e: Exception) {
+                anotarFalhaArranque(Logic.EtapaArranque.WEBVIEW, e)
+                try { parcialFechar?.destroy() } catch (e2: Exception) { }
+                estadoAbas.remover(ativaDepois)
+                null
+            } catch (e: LinkageError) {
+                anotarFalhaArranque(Logic.EtapaArranque.WEBVIEW, e)
+                try { parcialFechar?.destroy() } catch (e2: Exception) { }
+                estadoAbas.remover(ativaDepois)
+                null
+            }
+            if (nova == null) {
+                mostrarPlaceholderArranque(modoSeguro = false)
+                atualizarContadorAbas()
+                atualizarCallbackVoltar()
+                return
+            }
             abas.add(nova)
-            configurarWebView(nova)
             mostrarAba(nova)
             nova.view.loadUrl("about:blank")
         } else if (eraAtiva) {
@@ -2122,6 +2785,7 @@ class MainActivity : Activity() {
 
     override fun dispatchKeyEvent(evento: KeyEvent): Boolean {
         if (evento.action == KeyEvent.ACTION_DOWN &&
+            !webViewIndisponivel && abas.isNotEmpty() &&
             ::webView.isInitialized && dialogosAbertos.none {
                 it.isShowing
             }
@@ -2148,10 +2812,7 @@ class MainActivity : Activity() {
             "nova_aba" -> {
                 val nova = criarAba(ativar = true)
                 if (nova == null) {
-                    avisarCurto(
-                        "Limite de ${Logic.MAX_ABAS} abas; " +
-                            "feche uma antes"
-                    )
+                    avisarNovaAbaFalhou()
                 } else {
                     nova.view.loadUrl("about:blank")
                     barraEndereco.requestFocus()
@@ -2164,10 +2825,7 @@ class MainActivity : Activity() {
                     ?: return false
                 val nova = criarAba(ativar = true) ?: run {
                     abasFechadas.addLast(url)
-                    avisarCurto(
-                        "Limite de ${Logic.MAX_ABAS} abas; " +
-                            "feche uma antes"
-                    )
+                    avisarNovaAbaFalhou()
                     return true
                 }
                 carregarComDnsValidado(url, rapido = false, aba = nova)
@@ -2363,10 +3021,7 @@ class MainActivity : Activity() {
             if (!href.isNullOrBlank() && Logic.urlPermitida(href)) {
                 val nova = criarAba(ativar = false)
                 if (nova == null) {
-                    avisarCurto(
-                        "Limite de ${Logic.MAX_ABAS} abas; " +
-                            "feche uma antes"
-                    )
+                    avisarNovaAbaFalhou()
                 } else {
                     carregarComDnsValidado(
                         href, rapido = false, aba = nova,
@@ -2489,10 +3144,7 @@ class MainActivity : Activity() {
             itemMenu("Abrir link em nova aba") {
                 val nova = criarAba(ativar = true)
                 if (nova == null) {
-                    avisarCurto(
-                        "Limite de ${Logic.MAX_ABAS} abas; " +
-                            "feche uma antes"
-                    )
+                    avisarNovaAbaFalhou()
                 } else {
                     carregarComDnsValidado(
                         urlLink, rapido = false, aba = nova,
@@ -2610,7 +3262,23 @@ class MainActivity : Activity() {
     }
 
     /** Lista de abas: tocar troca, X fecha, botao abre nova. */
+    /** Aviso honesto quando criarAba devolve null. */
+    private fun avisarNovaAbaFalhou() {
+        if (abas.size >= Logic.MAX_ABAS) {
+            avisar("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
+        } else {
+            avisar("A pagina nova nao nasceu (WebView); veja a tela")
+            if (abas.isEmpty()) {
+                mostrarPlaceholderArranque(modoSeguro = false)
+            }
+        }
+    }
+
     private fun mostrarAbas() {
+        if (webViewIndisponivel || modoSeguroArranque) {
+            mostrarMenu()
+            return
+        }
         val dialogo = Dialog(this)
         dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val folha = LinearLayout(this).apply {
@@ -2720,7 +3388,11 @@ class MainActivity : Activity() {
                 // esqueleto de pagina em branco, sem esperar nada.
                 val nova = criarAba(ativar = true)
                 if (nova == null) {
-                    avisar("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
+                    if (abas.size >= Logic.MAX_ABAS) {
+                        avisar("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
+                    } else {
+                        mostrarPlaceholderArranque(modoSeguro = false)
+                    }
                 } else {
                     nova.view.loadUrl("about:blank")
                     mostrarEsqueleto(null)
@@ -2889,7 +3561,7 @@ class MainActivity : Activity() {
                 }
             val nova = criarAba(ativar = true) ?: run {
                 registrarPagina("Janela nova recusada (limite de abas)", aba.url)
-                avisarCurto("Limite de ${Logic.MAX_ABAS} abas; feche uma antes")
+                avisarNovaAbaFalhou()
                 return false
             }
             transporte.webView = nova.view
@@ -3081,6 +3753,13 @@ class MainActivity : Activity() {
     }
 
     private fun abrirEndereco(entrada: String) {
+        if (webViewIndisponivel || abas.isEmpty()) {
+            avisar(
+                "Pagina indisponivel nesta abertura; " +
+                    "use Tentar abrir normal na tela",
+            )
+            return
+        }
         val url = Logic.normalizarEndereco(entrada)
         if (url != "about:blank" && !Logic.urlPermitida(url)) {
             // Tentativa bloqueada antes de carregar: a segurada
@@ -3125,11 +3804,12 @@ class MainActivity : Activity() {
 
     /** Link de fora nao pisa na pagina aberta: aba nova. */
     private fun abaParaLinkExterno(): Aba? {
+        if (abas.isEmpty()) return criarAba(ativar = true)
         val atual = abaAtiva
         if (atual.url.isBlank() || atual.url == "about:blank") return atual
         val nova = criarAba(ativar = true)
         if (nova == null) {
-            avisar("Limite de ${Logic.MAX_ABAS} abas; link nao aberto")
+            avisarNovaAbaFalhou()
         }
         return nova
     }
@@ -3192,7 +3872,8 @@ class MainActivity : Activity() {
         // sensivel vira "Nao"), nunca navega atras dele.
         val podeVoltar = vistaTelaCheia != null ||
             dialogosAbertos.any { it.isShowing } ||
-            (::webView.isInitialized && webView.canGoBack())
+            (!webViewIndisponivel && abas.isNotEmpty() &&
+                ::webView.isInitialized && webView.canGoBack())
         if (podeVoltar && !callbackVoltarRegistrado) {
             val callback = OnBackInvokedCallback {
                 val dialogo = synchronized(dialogosAbertos) {
@@ -3244,7 +3925,9 @@ class MainActivity : Activity() {
         }
         if (dialogo != null) {
             dialogo.cancel()
-        } else if (webView.canGoBack()) {
+        } else if (!webViewIndisponivel && abas.isNotEmpty() &&
+            ::webView.isInitialized && webView.canGoBack()
+        ) {
             voltarManual()
         } else {
             super.onBackPressed()
@@ -3272,7 +3955,7 @@ class MainActivity : Activity() {
         activityPausada = true
         // Fundo da extensao continua minimizado (servico
         // proprio); o hospedeiro so muda o regime de polling.
-        hospedeiro?.aoPausarActivity()
+        try { hospedeiro?.aoPausarActivity() } catch (e: Exception) { }
         relogio.removeCallbacks(tiqueVelocidade)
         pulsoEsqueleto?.pause()
         giroRecarregar?.pause()
@@ -3304,7 +3987,7 @@ class MainActivity : Activity() {
         activityPausada = false
         // Reabrir religa fundo parado na notificacao, sobe o
         // servico se faltava e entrega alarme vencido.
-        hospedeiro?.aoRetomarActivity()
+        try { hospedeiro?.aoRetomarActivity() } catch (e: Exception) { }
         // Primeiro sinal de acordar: se o prazo venceu com a
         // CPU dormindo e o alarme inexacto ainda nao fechou,
         // fecha agora (servico/notificacao nao ficam alem do
@@ -3335,7 +4018,7 @@ class MainActivity : Activity() {
         pulsoEsqueleto?.cancel()
         giroRecarregar?.cancel()
         cancelarConfirmacaoPendente()
-        hospedeiro?.encerrar()
+        try { hospedeiro?.encerrar() } catch (e: Exception) { }
         servidor.parar()
         cancelarAlarmeVencimento()
         pararServicoSessao()
@@ -4122,10 +4805,7 @@ class MainActivity : Activity() {
                     // Popup de login do painel vira aba visivel,
                     // com os cookies do perfil compartilhados.
                     val aba = criarAba(ativar = true) ?: run {
-                        avisarCurto(
-                            "Limite de abas; feche uma para o " +
-                                "login da extensao"
-                        )
+                        avisarNovaAbaFalhou()
                         return null
                     }
                     registrar(
@@ -4146,7 +4826,14 @@ class MainActivity : Activity() {
         // Abas criadas antes do hospedeiro tambem recebem
         // content script registrado (document_start).
         for (aba in abas) {
-            hospedeiro.prepararWebViewAba(aba.view, aba.id.toInt())
+            try {
+                hospedeiro.prepararWebViewAba(aba.view, aba.id.toInt())
+            } catch (e: Exception) {
+                registrar(
+                    "Extensoes: preparo da aba falhou " +
+                        "(${e.javaClass.simpleName})",
+                )
+            }
         }
     }
 
@@ -4174,7 +4861,10 @@ class MainActivity : Activity() {
         caminho: String,
         tipo: Extensoes.Contexto = Extensoes.Contexto.PAINEL,
     ) {
-        val hospedeiro = this.hospedeiro ?: return
+        val hospedeiro = this.hospedeiro ?: run {
+            avisar("Extensoes indisponiveis: hospedeiro nao subiu")
+            return
+        }
         if (!extensao.ativa) {
             avisarDireto("Extensao desligada")
             return
@@ -4199,9 +4889,13 @@ class MainActivity : Activity() {
                 )
             }
         )
-        val webViewPainel = hospedeiro.webViewParaPagina(
-            extensao, caminho, tipo,
-        )
+        val webViewPainel = try {
+            hospedeiro.webViewParaPagina(extensao, caminho, tipo)
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            avisar("Painel da extensao nao abriu (WebView)")
+            return
+        }
         cabecalho.addView(
             botaoIcone(R.drawable.ic_recarregar, "Recarregar painel") {
                 webViewPainel.reload()
@@ -4392,17 +5086,17 @@ class MainActivity : Activity() {
         }
         val aba = criarAba(ativar = true)
         if (aba == null) {
-            avisar(
-                "Limite de ${Logic.MAX_ABAS} abas; feche uma " +
-                    "antes ou abra $url no Chrome",
-            )
+            avisarNovaAbaFalhou()
             return
         }
         carregarComDnsValidado(url, rapido = false, aba = aba)
     }
 
     private fun mostrarExtensoes() {
-        val hospedeiro = this.hospedeiro ?: return
+        val hospedeiro = this.hospedeiro ?: run {
+            avisar("Extensoes indisponiveis: hospedeiro nao subiu")
+            return
+        }
         val dialogo = Dialog(this)
         dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val folha = LinearLayout(this).apply {
@@ -4935,6 +5629,28 @@ class MainActivity : Activity() {
     // clique fica no registro.
 
     private fun mostrarMenu() {
+        if (webViewIndisponivel || abas.isEmpty()) {
+            // Sem pagina, o menu completo assumiria WebView;
+            // aqui so o que funciona sem ele.
+            mostrarDialogo(
+                dialogoPadrao(
+                    titulo = "Pagina indisponivel",
+                    mensagem = "Nesta abertura a pagina nao " +
+                        "nasceu (veja a tela). O registro " +
+                        "continua acessivel.",
+                    botoes = listOf(
+                        Triple("Registro de acoes", true) {
+                            mostrarRegistro()
+                        },
+                        Triple("Tentar abrir normal", false) {
+                            tentarRecuperarNaTela()
+                        },
+                        Triple("Fechar", false) { },
+                    ),
+                ),
+            )
+            return
+        }
         val dialogo = Dialog(this)
         dialogo.requestWindowFeature(Window.FEATURE_NO_TITLE)
 
@@ -6168,9 +6884,38 @@ class MainActivity : Activity() {
         try {
             val arquivo = File(filesDir, "registro.txt")
             if (arquivo.exists()) {
-                arquivo.readLines().takeLast(200).forEach {
-                    registro.addLast(Logic.limparMensagemRegistro(it))
+                // Teto de leitura (0.8.2): registro corrompido
+                // ou gigante nao estoura memoria no arranque;
+                // so o fim do arquivo interessa.
+                val tamanho = arquivo.length()
+                val texto = if (tamanho <= 256_000) {
+                    arquivo.readText()
+                } else {
+                    arquivo.inputStream().use { entrada ->
+                        var pular = tamanho - 256_000
+                        while (pular > 0) {
+                            val pulou = entrada.skip(pular)
+                            if (pulou <= 0) break
+                            pular -= pulou
+                        }
+                        val buffer = ByteArray(256_000)
+                        var lidos = 0
+                        while (lidos < buffer.size) {
+                            val n = entrada.read(
+                                buffer, lidos, buffer.size - lidos,
+                            )
+                            if (n < 0) break
+                            lidos += n
+                        }
+                        String(buffer, 0, lidos, Charsets.UTF_8)
+                    }
                 }
+                texto.lineSequence().toList().takeLast(200)
+                    .forEach {
+                        registro.addLast(
+                            Logic.limparMensagemRegistro(it),
+                        )
+                    }
             }
         } catch (e: Exception) {
             // comeca vazio
@@ -6485,6 +7230,17 @@ class MainActivity : Activity() {
             // Status le o cache; nao espera na fila dos comandos.
             return if (sessaoOk(geracao)) status() else erroSessao()
         }
+        if (webViewIndisponivel) {
+            // Sem pagina nesta abertura (0.8.2): erro claro,
+            // nunca excecao nem resposta vazia.
+            return JSONObject().put("ok", false)
+                .put(
+                    "erro",
+                    "pagina indisponivel nesta abertura " +
+                        "(WebView nao nasceu ou modo seguro)",
+                )
+                .put("erro_tipo", "webview_indisponivel")
+        }
         // Fila com teto: esperou alem do deadline do comando,
         // recusa em vez de executar tarde (watchdog ja fechou o
         // socket; executar assim mesmo seria efeito orfao).
@@ -6629,6 +7385,8 @@ class MainActivity : Activity() {
             .put("url", Logic.urlSemUserinfoFragmento(urlAtual))
             .put("titulo", tituloAtual.take(300))
             .put("carregando", carregando)
+            .put("webview_indisponivel", webViewIndisponivel)
+            .put("modo_seguro_arranque", modoSeguroArranque)
             .put("abas", contagemAbasCache)
             .put("aba_ativa", indiceAtivaCache + 1)
             .put("nucleo_rust", Core.nativoCarregado())

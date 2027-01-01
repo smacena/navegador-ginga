@@ -1,7 +1,15 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.8.1** (0.8.1: correcao do crash real da pagina
+do Sandro. Versao **0.8.2** (0.8.2: arranque endurecido —
+a 0.8.1 instalada do zero fechava ao abrir no S22 sem
+explicacao; agora cada etapa do arranque falha isolada com
+tela legivel e saidas (tentar de novo, limpar estado do app
+mantendo logins, configuracoes do WebView), WebView que nao
+nasce vira tela de recuperacao em vez de fechamento, e dois
+arranques seguidos sem estabilizar ligam o modo seguro de
+abertura, sem pagina nem extensoes ate ele mandar tentar;
+sobre a 0.8.1: correcao do crash real da pagina
 oficial/loja no S22 — subframe nao sequestra mais a aba,
 loja e pagina restrita sem content script, botao abre no
 Chrome externo; sobre a 0.8.0, incremento 5, final, do

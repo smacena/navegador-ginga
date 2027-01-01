@@ -2161,6 +2161,27 @@ object Logic {
             }
             return ativaId
         }
+
+        /**
+         * Remove sem substituta (0.8.2): desfaz o abrir() quando
+         * o WebView da aba nao nasce (provedor quebrado). Pode
+         * deixar zero abas: a tela de recuperacao ocupa o lugar
+         * ate ele mandar tentar de novo. Retorna false se o id
+         * nao existia.
+         */
+        fun remover(id: Long): Boolean {
+            val indice = ids.indexOf(id)
+            if (indice < 0) return false
+            ids.removeAt(indice)
+            if (ativaId == id) {
+                ativaId = if (ids.isEmpty()) {
+                    -1L
+                } else {
+                    ids[minOf(indice, ids.size - 1)]
+                }
+            }
+            return true
+        }
     }
 
     // --------------------------------------------------------- midia
@@ -2191,4 +2212,140 @@ object Logic {
             .substringAfter('@').ifBlank { return null }
         return host.lowercase().removePrefix("www.")
     }
+
+    // ------------------------------------------------------- arranque
+    //
+    // Correcao 0.8.2: a 0.8.1 instalada do zero no S22 fechava ao
+    // abrir, sem explicacao. Sem logcat, a causa pontual nao e
+    // deterministica daqui (o suspeito maior e o provedor
+    // WebView do aparelho, que o proprio Android culpou no crash
+    // anterior: criar o primeiro WebView pode lancar
+    // MissingWebViewPackageException ou matar o processo). O
+    // defeito a eliminar e fechar em silencio: cada etapa do
+    // arranque falha isolada, com tela legivel e saida, e um
+    // contador de arranques seguidos sem estabilizar liga o
+    // modo seguro (sem WebView nem hospedeiro ate ele mandar
+    // tentar), para loop de crash nativo tambem ter saida.
+
+    /** Etapa do arranque que pode falhar isolada. */
+    enum class EtapaArranque(val rotulo: String) {
+        INTERFACE("montar a tela"),
+        WEBVIEW("criar a pagina (WebView)"),
+        HOSPEDEIRO("ligar as extensoes"),
+        REGISTRO("carregar o registro"),
+        INTENT("abrir o link recebido"),
+    }
+
+    /** Falha de arranque saneada: sem caminho, sem segredo. */
+    data class FalhaArranque(
+        val etapa: EtapaArranque,
+        val tipoErro: String,
+        val detalhe: String,
+    ) {
+        /** O provedor WebView do aparelho e o suspeito? */
+        val suspeitaWebView: Boolean
+            get() = tipoErro.contains("WebView", ignoreCase = true) ||
+                detalhe.contains("webview", ignoreCase = true) ||
+                etapa == EtapaArranque.WEBVIEW
+    }
+
+    /**
+     * Saneia a falha para tela/registro: so o nome simples da
+     * excecao e a mensagem limpa e tetada (sem quebra de linha,
+     * sem caminho de arquivo do aparelho).
+     */
+    fun falhaArranque(
+        etapa: EtapaArranque,
+        tipoErro: String?,
+        mensagem: String?,
+    ): FalhaArranque {
+        val tipo = (tipoErro ?: "Erro")
+            .substringAfterLast('.')
+            .filter { it.isLetterOrDigit() || it == '_' || it == '$' }
+            .take(60)
+            .ifBlank { "Erro" }
+        val detalhe = limparMensagemRegistro(mensagem ?: "")
+            .replace(Regex("/[^\\s]*"), "[caminho]")
+            .replace(
+                Regex(
+                    "(?i)(token|senha|password|secret|chave)" +
+                        "\\s*[:=]\\s*\\S+",
+                ),
+                "$1=[oculto]",
+            )
+            .replace(Regex("[\\w.+-]+@[\\w-]+\\.[\\w.]+"), "[email]")
+            .take(200)
+        return FalhaArranque(etapa, tipo, detalhe)
+    }
+
+    /** Titulo da tela de erro de arranque, em pt-BR direto. */
+    fun tituloErroArranque(falha: FalhaArranque): String =
+        if (falha.suspeitaWebView) {
+            "O WebView do aparelho nao respondeu"
+        } else {
+            "O navegador tropecou ao abrir"
+        }
+
+    /**
+     * Texto da tela de erro: o que falhou, o que isso significa
+     * e o que ele pode fazer. Nunca promete o que nao sabe.
+     */
+    fun textoErroArranque(falha: FalhaArranque): String {
+        val base = "Falhou ao ${falha.etapa.rotulo} " +
+            "(${falha.tipoErro}" +
+            (if (falha.detalhe.isBlank()) "" else ": ${falha.detalhe}") +
+            ")."
+        val explicacao = if (falha.suspeitaWebView) {
+            " O navegador usa o motor WebView do Android; " +
+                "quando ele esta quebrado ou no meio de uma " +
+                "atualizacao, a pagina nao nasce. Atualizar o " +
+                "Android System WebView (ou o Chrome, que faz " +
+                "esse papel em muitos aparelhos) na Play Store " +
+                "e reiniciar o aparelho costuma resolver."
+        } else {
+            " Nada foi apagado ainda: perfil e logins " +
+                "continuam onde estavam."
+        }
+        return base + explicacao
+    }
+
+    /**
+     * Arranques seguidos sem estabilizar a partir dos quais o
+     * proximo abre em modo seguro. 2 = ele ja viu fechar duas
+     * vezes; a terceira abertura mostra a tela de recuperacao
+     * em vez de repetir o fechamento.
+     */
+    const val ARRANQUES_PARA_MODO_SEGURO = 2
+
+    fun modoSeguroArranque(falhasSeguidas: Int): Boolean =
+        falhasSeguidas >= ARRANQUES_PARA_MODO_SEGURO
+
+    /**
+     * Contador de arranques seguidos: incrementa ao abrir,
+     * zera quando a tela estabiliza. Valor guardado corrompido
+     * (negativo/absurdo) volta a zero em vez de travar o app
+     * em modo seguro para sempre.
+     */
+    fun contadorArranqueValido(guardado: Int): Int = when {
+        guardado < 0 -> 0
+        guardado > 100 -> 100
+        else -> guardado
+    }
+
+    fun proximoContadorArranque(guardado: Int): Int =
+        contadorArranqueValido(guardado) + 1
+
+    /**
+     * O que o modo seguro desliga: WebView (nao nasce ate ele
+     * tocar em tentar), hospedeiro/extensoes e link recebido.
+     * A tela, o registro e o controle manual continuam.
+     */
+    enum class ModoArranque { NORMAL, SEGURO }
+
+    fun modoArranque(falhasSeguidas: Int): ModoArranque =
+        if (modoSeguroArranque(falhasSeguidas)) {
+            ModoArranque.SEGURO
+        } else {
+            ModoArranque.NORMAL
+        }
 }

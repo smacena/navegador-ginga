@@ -441,7 +441,16 @@ class HospedeiroExtensoes(
             paradoPeloUsuario = false
             for (extensao in instaladas.filter { it.ativa }) {
                 if (!fundos.containsKey(extensao.id)) {
-                    ligarFundo(extensao)
+                    try {
+                        ligarFundo(extensao)
+                    } catch (e: Exception) {
+                        estadoFundoPorExtensao[extensao.id] =
+                            CicloVida.EstadoFundo.DESLIGADO
+                        retorno.registrar(
+                            "Extensoes: fundo nao religou " +
+                                "(${e.javaClass.simpleName})",
+                        )
+                    }
                 }
             }
             retorno.registrar(
@@ -529,12 +538,32 @@ class HospedeiroExtensoes(
             )
         }
         val raiz = File(contexto.filesDir, "extensoes").apply { mkdirs() }
-        recuperarInstalacoesInterrompidas(raiz)
-        instalarEmbutidaSePreciso(raiz)
+        // Arranque isolado (0.8.2): recuperacao, Eco embutida,
+        // cada pasta e cada fundo falham sozinhos, com
+        // registro; nenhum derruba o navegador ao abrir.
+        try {
+            recuperarInstalacoesInterrompidas(raiz)
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            retorno.registrar(
+                "Extensoes: recuperacao de instalacao falhou " +
+                    "(${e.javaClass.simpleName})",
+            )
+        }
+        try {
+            instalarEmbutidaSePreciso(raiz)
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            retorno.registrar(
+                "Extensoes: Eco de teste nao instalou " +
+                    "(${e.javaClass.simpleName})",
+            )
+        }
         val idTeste = Extensoes.idDaExtensao("Eco de teste (Ginga)")
         for (pasta in raiz.listFiles()?.filter {
             it.isDirectory && !it.name.startsWith(".")
         } ?: emptyList()) {
+          try {
             val manifestoArquivo = File(pasta, "manifest.json")
             if (!manifestoArquivo.exists()) continue
             val textoManifesto = lerTextoLimitado(
@@ -560,23 +589,70 @@ class HospedeiroExtensoes(
                 Extensoes.resolverMensagemI18n(
                     manifesto.descricao, catalogo,
                 )
-            instaladas += instalada
             carregarDnr(id)
             diagnosticoDe(id) // recarrega do disco
+            // So entra no catalogo depois de carregar inteiro:
+            // falha no meio nao deixa extensao ativa pela
+            // metade com fundo ligando (auditoria 0.8.2).
+            instaladas += instalada
+          } catch (e: Throwable) {
+              if (e is VirtualMachineError) throw e
+            // Pasta corrompida nao derruba as outras nem o
+            // arranque; fica fora desta abertura.
+            retorno.registrar(
+                "Extensoes: pasta ${pasta.name} nao carregou " +
+                    "(${e.javaClass.simpleName})",
+            )
+          }
         }
         for (extensao in instaladas.filter { it.ativa }) {
-            alarmesDe(extensao.id) // recarrega do disco
-            // Recuperacao ao reabrir: fundo religa, storage/
-            // DNR ja voltaram do disco, onStartup dispara no
-            // fim da carga, alarmes vencidos no meio sao
-            // entregues uma vez na primeira manutencao.
-            // Depuracao e sessao CDP nao ressuscitam.
-            ligarFundo(extensao)
+            try {
+                alarmesDe(extensao.id) // recarrega do disco
+                // Recuperacao ao reabrir: fundo religa,
+                // storage/DNR ja voltaram do disco, onStartup
+                // dispara no fim da carga, alarmes vencidos
+                // no meio sao entregues uma vez na primeira
+                // manutencao. Depuracao e sessao CDP nao
+                // ressuscitam. Fundo que nao nasce (WebView
+                // quebrado) nao fecha o app.
+                ligarFundo(extensao)
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
+                estadoFundoPorExtensao[extensao.id] =
+                    CicloVida.EstadoFundo.DESLIGADO
+                retorno.registrar(
+                    "Extensoes: fundo de ${extensao.nomeResolvido} " +
+                        "nao ligou (${e.javaClass.simpleName})",
+                )
+                registrarDiagnostico(
+                    extensao.id, "arranque",
+                    "fundo nao ligou: " +
+                        (e.message ?: e.javaClass.simpleName),
+                )
+            }
         }
-        sincronizarServico()
+        try {
+            sincronizarServico()
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            retorno.registrar(
+                "Extensoes: servico de fundo nao sincronizou " +
+                    "(${e.javaClass.simpleName})",
+            )
+        }
         // Primeira manutencao logo: entrega alarme vencido
         // durante a morte do processo/Doze, sem esperar o teto.
-        relogio.postDelayed({ manutencao() }, 1_000)
+        relogio.postDelayed({
+            try {
+                manutencao()
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
+                retorno.registrar(
+                    "Extensoes: manutencao inicial falhou " +
+                        "(${e.javaClass.simpleName})",
+                )
+            }
+        }, 1_000)
         retorno.registrar(
             "Extensoes: hospedeiro pronto (mundo isolado=" +
                 "$suportaMundoIsolado, document_start=" +
@@ -593,7 +669,8 @@ class HospedeiroExtensoes(
     private fun recuperarInstalacoesInterrompidas(raiz: File) {
         for (arquivo in raiz.listFiles() ?: emptyArray()) {
             when {
-                arquivo.name.startsWith(".staging-") ->
+                arquivo.name.startsWith(".staging-") ||
+                    arquivo.name == ".eco-staging" ->
                     PacoteExtensao.apagarRecursivo(arquivo, raiz)
                 arquivo.name.startsWith(".backup-") -> {
                     // .backup-<id de 32 letras>-<uuid>
@@ -614,16 +691,32 @@ class HospedeiroExtensoes(
         val idTeste = Extensoes.idDaExtensao("Eco de teste (Ginga)")
         val destino = File(raiz, idTeste)
         if (preferencias.getBoolean("teste-removida", false)) return
-        if (File(destino, "manifest.json").exists()) return
-        destino.mkdirs()
         val arquivos = contexto.assets.list("extensoes/teste-eco")
             ?: return
+        // Completa de verdade: copia parcial de arranque
+        // anterior nao conta como instalada.
+        if (arquivos.all {
+                File(destino, it).let { f -> f.exists() && f.length() > 0 }
+            }
+        ) {
+            return
+        }
+        // Staging + rename: processo morto no meio nao deixa
+        // Eco quebrada no lugar.
+        val staging = File(raiz, ".eco-staging")
+        staging.deleteRecursively()
+        staging.mkdirs()
         for (nome in arquivos) {
             contexto.assets.open("extensoes/teste-eco/$nome").use { entrada ->
-                File(destino, nome).outputStream().use { saida ->
+                File(staging, nome).outputStream().use { saida ->
                     entrada.copyTo(saida)
                 }
             }
+        }
+        destino.deleteRecursively()
+        if (!staging.renameTo(destino)) {
+            staging.deleteRecursively()
+            throw java.io.IOException("Eco de teste nao instalou")
         }
         retorno.registrar("Extensoes: extensao de teste instalada ($idTeste)")
     }
@@ -719,14 +812,20 @@ class HospedeiroExtensoes(
             }
             receptorTelaRegistrado = false
         }
-        cancelarAlarmeAndroid()
-        sincronizarServico()
-        fecharSessoesDebugger("canceled_by_user")
+        try { cancelarAlarmeAndroid() } catch (e: Throwable) { }
+        try { sincronizarServico() } catch (e: Throwable) { }
+        try {
+            fecharSessoesDebugger("canceled_by_user")
+        } catch (e: Throwable) { }
         if (depuracaoAtual) {
             depuracaoAtual = false
-            WebView.setWebContentsDebuggingEnabled(false)
+            try {
+                WebView.setWebContentsDebuggingEnabled(false)
+            } catch (e: Throwable) { }
         }
-        for (id in fundos.keys.toList()) desligarFundo(id)
+        for (id in fundos.keys.toList()) {
+            try { desligarFundo(id) } catch (e: Throwable) { }
+        }
         executor.shutdownNow()
         executorStorage.shutdownNow()
     }
@@ -734,6 +833,32 @@ class HospedeiroExtensoes(
     // --------------------------------------------------------- fundo
 
     private fun ligarFundo(
+        extensao: ExtensaoInstalada,
+        dispararStartup: Boolean = true,
+    ) {
+        // Guarda num lugar so: provedor WebView que quebra
+        // no meio da sessao nao fecha o app por alarme,
+        // evento, reload ou interruptor (0.8.2).
+        try {
+            ligarFundoInterno(extensao, dispararStartup)
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            fundos.remove(extensao.id)?.let { view ->
+                try {
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    view.destroy()
+                } catch (e2: Exception) { }
+            }
+            estadoFundoPorExtensao[extensao.id] =
+                CicloVida.EstadoFundo.DESLIGADO
+            retorno.registrar(
+                "Extensoes: fundo de ${extensao.manifesto.nome} " +
+                    "nao ligou (${e.javaClass.simpleName})",
+            )
+        }
+    }
+
+    private fun ligarFundoInterno(
         extensao: ExtensaoInstalada,
         dispararStartup: Boolean = true,
     ) {
@@ -789,22 +914,35 @@ class HospedeiroExtensoes(
         } catch (e: Exception) {
             // WebView antigo: segue sem prioridade
         }
-        recipienteOculto?.addView(webView)
         fundos[extensao.id] = webView
-        val token = registrarContexto(
-            extensao.id, Extensoes.Contexto.FUNDO, webView, null,
-        )
-        val pagina = paginaFundo(extensao, token)
-        webView.loadDataWithBaseURL(
-            origem(extensao.id), pagina, "text/html", "utf-8", null,
-        )
-        // onInstalled quando o fundo terminar de carregar
-        // (ver onPageFinished em novaWebViewExtensao).
-        val chaveInstalada = "instalada-${extensao.id}-${extensao.manifesto.versao}"
-        if (!preferencias.getBoolean(chaveInstalada, false) ||
-            motivoInstalacao.containsKey(extensao.id)
-        ) {
-            instalacaoPendente[extensao.id] = chaveInstalada
+        try {
+            recipienteOculto?.addView(webView)
+            val token = registrarContexto(
+                extensao.id, Extensoes.Contexto.FUNDO, webView, null,
+            )
+            val pagina = paginaFundo(extensao, token)
+            webView.loadDataWithBaseURL(
+                origem(extensao.id), pagina, "text/html", "utf-8", null,
+            )
+            // onInstalled quando o fundo terminar de carregar
+            // (ver onPageFinished em novaWebViewExtensao).
+            val chaveInstalada =
+                "instalada-${extensao.id}-${extensao.manifesto.versao}"
+            if (!preferencias.getBoolean(chaveInstalada, false) ||
+                motivoInstalacao.containsKey(extensao.id)
+            ) {
+                instalacaoPendente[extensao.id] = chaveInstalada
+            }
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            // Fundo quebrado nao fica em fundos travando todo
+            // ligarFundo futuro desta abertura.
+            fundos.remove(extensao.id)
+            try {
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.destroy()
+            } catch (e2: Exception) { }
+            throw e
         }
         if (dispararStartup) {
             startupPendente.add(extensao.id)
@@ -2232,14 +2370,31 @@ class HospedeiroExtensoes(
         // usada se o canal de mensagens nao existir, e so
         // existe com alguma extensao ligada (pagina nao precisa
         // enxergar a interface a toa).
-        if (instaladas.any { it.ativa }) {
-            webView.addJavascriptInterface(Ponte(webView), "GingaExt")
-        }
-        if (suportaCanalMensagens && !suportaMundoIsolado) {
-            registrarListenerCompartilhado(webView)
+        try {
+            if (instaladas.any { it.ativa }) {
+                webView.addJavascriptInterface(Ponte(webView), "GingaExt")
+            }
+            if (suportaCanalMensagens && !suportaMundoIsolado) {
+                registrarListenerCompartilhado(webView)
+            }
+        } catch (e: Exception) {
+            retorno.registrar(
+                "Extensoes: ponte da aba nao registrou " +
+                    "(${e.javaClass.simpleName})",
+            )
         }
         for (extensao in instaladas.filter { it.ativa }) {
-            registrarContentScripts(webView, extensao)
+            try {
+                registrarContentScripts(webView, extensao)
+            } catch (e: Exception) {
+                // Content script que nao registra nao derruba
+                // a aba nem as outras extensoes (0.8.2).
+                registrarDiagnostico(
+                    extensao.id, "arranque",
+                    "content script nao registrou: " +
+                        (e.message ?: e.javaClass.simpleName),
+                )
+            }
         }
     }
 

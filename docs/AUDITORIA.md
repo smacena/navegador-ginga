@@ -1961,3 +1961,42 @@ CI da 0.8.1 (run 52863541414): rust e android verdes
 (testes, lint, assemble), publicar falhou no upload da
 release latest, que ficou sem assets. Novo push desta nota
 para republicar.
+
+## Correcao 0.8.2 (fechava ao abrir, instalacao limpa)
+
+Relato real no S22: 0.8.1 instalada do zero simplesmente
+fechava ao abrir; antes a 0.8.0 abria e crashava na pagina
+oficial, com o Android culpando o WebView ("Desinstalar as
+atualizacoes do WebView?"), dialogo cancelado por ele.
+Auditoria do arranque com estado vazio (onCreate, interface,
+primeira WebView, hospedeiro/Eco, registro, intent, servicos,
+JNI) nao achou crash Kotlin deterministico de instalacao
+limpa, e o que a 0.8.1 mudou nao toca o arranque; APK 0.8.1
+conferido integro (dex, .so arm64 com simbolos JNI, manifesto,
+assinatura da chave fixa). Sem logcat, a causa pontual nao e
+deterministica daqui: o suspeito maior e o provedor WebView
+do aparelho apos o crash anterior (criar o primeiro WebView
+pode lancar MissingWebViewPackageException ou matar o
+processo), caminho que nao tinha protecao nenhuma.
+
+O defeito eliminado e fechar em silencio: onCreate por
+etapas isoladas (interface, registro, hospedeiro, intent,
+pagina), falha saneada gravada e mostrada em tela legivel
+com saidas (tentar de novo, limpar estado do app mantendo
+logins, configuracoes do WebView); WebView que nao nasce em
+criarAba/fecharAba/recriarWebView vira tela de recuperacao
+com estado de abas coerente (Logic.Abas.remover); hospedeiro
+isola recuperacao, Eco embutida, cada pasta, cada fundo e
+content script; registro com teto de leitura; comandos
+remotos sem pagina respondem erro JSON claro e o status
+declara webview_indisponivel/modo_seguro_arranque. Contador
+de arranques seguidos sem estabilizar (commit ao abrir, zera
+apos 3 s de tela de pe; valor corrompido volta a zero): dois
+seguidos ligam o modo seguro de abertura, sem WebView nem
+hospedeiro ate ele mandar tentar, para loop de crash nativo
+tambem ter saida. Regressao em Correcao082Test (falha
+saneada, texto, contador/modo seguro, remover aba).
+Residual honesto: so o S22 prova se o provedor WebView era a
+causa e se a recuperacao aparece; morte nativa do processo
+antes de qualquer tela continua possivel na primeira
+abertura, mas a segunda/terceira tem saida explicada.
