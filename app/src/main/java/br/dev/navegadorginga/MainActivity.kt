@@ -328,7 +328,8 @@ class MainActivity : Activity() {
     @Volatile private var marcaPendenteProcesso = false
     private var placeholderArranque: View? = null
     private var telaErroArranque = false
-    private var intentPendenteArranque: Intent? = null
+    private val intentsPendentesArranque = mutableListOf<Intent>()
+    private var marcaNaoGravouArranque = false
     // Arranque nativo primeiro (0.8.3): a marca de morte e
     // gravada com commit ANTES de criar a primeira WebView do
     // processo e limpa depois do sucesso. Marca presente na
@@ -427,7 +428,7 @@ class MainActivity : Activity() {
             if (intent?.action == Intent.ACTION_VIEW ||
                 intent?.action == Intent.ACTION_SEND
             ) {
-                intentPendenteArranque = intent
+                enfileirarIntentPendente(intent)
             }
             registrar(
                 if (marcaMorteArranque) {
@@ -465,24 +466,71 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Grava/limpa a marca de morte com commit (sobrevive a morte). */
-    private fun gravarMarcaCriacaoWebView(pendente: Boolean) {
-        marcaPendenteProcesso = pendente
-        try {
-            val gravou = getSharedPreferences(
+    /**
+     * Enfileira link recebido na casca/recuperacao: so
+     * VIEW/SEND, sem duplicar o mesmo link e com teto de
+     * MAX_ABAS; toque no icone (MAIN) nao vira link guardado.
+     */
+    private fun enfileirarIntentPendente(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_VIEW &&
+            intent.action != Intent.ACTION_SEND
+        ) return false
+        val chave = intent.dataString
+            ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?: return false
+        val jaTem = intentsPendentesArranque.any {
+            (it.dataString
+                ?: it.getStringExtra(Intent.EXTRA_TEXT)) == chave
+        }
+        if (jaTem) return false
+        if (intentsPendentesArranque.size >= Logic.MAX_ABAS) {
+            avisar("Muitos links guardados; este nao entrou")
+            return false
+        }
+        intentsPendentesArranque.add(intent)
+        return true
+    }
+
+    /** A marca ja esta gravada em disco? */
+    private fun marcaJaEmDisco(): Boolean = try {
+        getSharedPreferences("ginga", MODE_PRIVATE)
+            .getBoolean("webview-criacao-pendente", false)
+    } catch (e: Exception) {
+        false
+    }
+
+    /**
+     * Grava/limpa a marca de morte com commit (sobrevive a
+     * morte). Retorna se gravou: gravar a marca e pre-condicao
+     * para criar a pagina (sem marca, morte nativa nao deixa
+     * saida); limpar falhando mantem a marca em memoria para
+     * retentar, nunca finge que limpou (0.8.4).
+     */
+    private fun gravarMarcaCriacaoWebView(pendente: Boolean): Boolean {
+        val gravou = try {
+            getSharedPreferences(
                 "ginga", MODE_PRIVATE,
             ).edit()
                 .putBoolean("webview-criacao-pendente", pendente)
                 .commit()
-            if (!gravou) {
-                registrar(
-                    "Arranque: marca de criacao nao gravou " +
-                        "(pendente=$pendente)",
-                )
-            }
         } catch (e: Exception) {
-            registrar("Arranque: marca de criacao nao gravou")
+            false
         }
+        if (gravou) {
+            marcaPendenteProcesso = pendente
+        } else {
+            registrar(
+                "Arranque: marca de criacao nao gravou " +
+                    "(pendente=$pendente)",
+            )
+            if (!pendente) {
+                // Limpeza falhou: marca segue pendente em
+                // memoria e a proxima confirmacao/onDestroy
+                // retenta, em vez de recuperar para sempre.
+                marcaPendenteProcesso = true
+            }
+        }
+        return gravou
     }
 
     /**
@@ -507,7 +555,16 @@ class MainActivity : Activity() {
      */
     private fun criarPrimeiraWebViewArranque() {
         if (!primeiraWebViewDoProcesso || abas.isNotEmpty()) return
-        gravarMarcaCriacaoWebView(true)
+        if (!gravarMarcaCriacaoWebView(true) &&
+            !marcaJaEmDisco()
+        ) {
+            // Sem marca gravada, criar a pagina arrisca morte
+            // sem saida: recuperacao explicada em vez disso.
+            primeiraWebViewDoProcesso = false
+            marcaNaoGravouArranque = true
+            mostrarPlaceholderArranque(modoSeguro = false)
+            return
+        }
         val aba = criarAba(ativar = true)
         primeiraWebViewDoProcesso = false
         if (aba == null) {
@@ -535,12 +592,33 @@ class MainActivity : Activity() {
             if (semHospedeiroNestaAbertura) {
                 try { hospedeiro?.encerrar() } catch (e: Exception) { }
                 hospedeiro = null
+            } else if (hospedeiro == null) {
+                // "Tentar abrir normal" depois de um "sem
+                // extensoes" que falhou: religa o hospedeiro
+                // como no primeiro ciclo.
+                val ok = etapaArranque(
+                    Logic.EtapaArranque.HOSPEDEIRO,
+                ) {
+                    iniciarHospedeiroExtensoes()
+                    true
+                } ?: false
+                if (!ok) {
+                    try { hospedeiro?.encerrar() }
+                    catch (e: Exception) { }
+                    hospedeiro = null
+                }
             }
-            val pendente2 = intentPendenteArranque
-            intentPendenteArranque = null
-            if (pendente2 != null) {
-                etapaArranque(Logic.EtapaArranque.INTENT) {
-                    tratarIntent(pendente2)
+            val pendentes2 = intentsPendentesArranque.toList()
+            intentsPendentesArranque.clear()
+            if (pendentes2.isNotEmpty()) {
+                pendentes2.forEachIndexed { indice, pendente2 ->
+                    etapaArranque(Logic.EtapaArranque.INTENT) {
+                        tratarIntent(
+                            pendente2,
+                            forcarNovaAba = indice > 0,
+                            drenandoFila = true,
+                        )
+                    }
                 }
             } else if (aba.url.isBlank()) {
                 etapaArranque(Logic.EtapaArranque.WEBVIEW) {
@@ -584,19 +662,25 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val pendente = intentPendenteArranque
-        intentPendenteArranque = null
-        // Link original da abertura e link recebido na casca:
-        // os dois sao tratados, nenhum descarta o outro.
-        val intentsAbertura = listOfNotNull(intent, pendente)
+        val pendentes = intentsPendentesArranque.toList()
+        intentsPendentesArranque.clear()
+        // Link original da abertura e links recebidos na
+        // casca: todos tratados, nenhum descarta o outro; o
+        // segundo em diante abre aba nova para nao cancelar
+        // a carga do primeiro (0.8.4).
+        val intentsAbertura = (listOfNotNull(intent) + pendentes)
             .distinct()
             .filter {
                 it.action == Intent.ACTION_VIEW ||
                     it.action == Intent.ACTION_SEND
             }
-        for (intentDaAbertura in intentsAbertura) {
+        intentsAbertura.forEachIndexed { indice, intentDaAbertura ->
             etapaArranque(Logic.EtapaArranque.INTENT) {
-                tratarIntent(intentDaAbertura)
+                tratarIntent(
+                    intentDaAbertura,
+                    forcarNovaAba = indice > 0,
+                    drenandoFila = true,
+                )
             }
         }
         if (!intentTratado && aba.url.isBlank()) {
@@ -604,6 +688,8 @@ class MainActivity : Activity() {
                 aba.view.loadUrl("about:blank")
             }
         }
+        // Link original ja tratado nao reabre em recreate.
+        setIntent(Intent(Intent.ACTION_MAIN))
         try {
             atualizarCallbackVoltar()
         } catch (e: Exception) { }
@@ -788,12 +874,19 @@ class MainActivity : Activity() {
                     "reabrindo mesmo assim",
             )
         }
+        // Reseta tambem as prefs "ginga": se a escrita da
+        // marca era o que falhava, o arquivo quebrado sai.
+        try {
+            deleteSharedPreferences("ginga")
+        } catch (e: Exception) {
+            parcial = true
+        }
         zerarContadorArranque()
         gravarMarcaCriacaoWebView(false)
         // Recreate retem o intent: link ja tratado nao abre
         // de novo na nova instancia.
         setIntent(Intent(Intent.ACTION_MAIN))
-        intentPendenteArranque = null
+        intentsPendentesArranque.clear()
         recreate()
     }
 
@@ -907,7 +1000,14 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
+        // Na casca/recuperacao o intent original de abertura
+        // nao e substituido: o novo entra na fila e os dois
+        // sao tratados depois (0.8.4).
+        if (!modoSeguroArranque && !webViewIndisponivel &&
+            !telaErroArranque
+        ) {
+            setIntent(intent)
+        }
         if (telaErroArranque) {
             registrar("Link externo ignorado: tela de erro de arranque")
             avisar("Link nao aberto: o navegador esta em tela de erro")
@@ -916,12 +1016,18 @@ class MainActivity : Activity() {
         if (modoSeguroArranque || webViewIndisponivel) {
             // Modo seguro nao cria WebView por link de fora;
             // guarda e trata quando ele mandar tentar.
-            if (intentPendenteArranque != null) {
-                avisar("Link anterior guardado foi substituido")
+            if (enfileirarIntentPendente(intent)) {
+                registrar(
+                    "Link externo guardado ate sair da recuperacao",
+                )
+                avisar(
+                    if (modoSeguroArranque) {
+                        "Link guardado; toque em Tentar abrir normal"
+                    } else {
+                        "Link guardado; abre quando a pagina nascer"
+                    },
+                )
             }
-            intentPendenteArranque = intent
-            registrar("Link externo guardado ate sair da recuperacao")
-            avisar("Link guardado; toque em Tentar abrir normal")
             return
         }
         etapaArranque(Logic.EtapaArranque.INTENT) {
@@ -1495,6 +1601,13 @@ class MainActivity : Activity() {
                 "aberturas, entao desta vez ele abriu sem " +
                 "pagina e sem extensoes, para nao repetir o " +
                 "fechamento. Nada foi apagado."
+        } else if (marcaNaoGravouArranque) {
+            "Nao consegui gravar a marca de arranque no " +
+                "armazenamento do app, entao a pagina nao foi " +
+                "criada: sem a marca, uma morte na criacao " +
+                "nao deixaria saida explicada. Liberar espaco " +
+                "ou Limpar estado (que reseta esse arquivo) " +
+                "costuma destravar. Nada foi apagado."
         } else if (falha != null) {
             Logic.textoErroArranque(falha)
         } else {
@@ -1579,13 +1692,27 @@ class MainActivity : Activity() {
         modoSeguroArranque = false
         marcaMorteArranque = false
         semHospedeiroNestaAbertura = semHospedeiro
+        if (semHospedeiro && hospedeiro != null) {
+            // "Abrir sem extensoes" encerra antes de criar a
+            // aba, nao depois: nenhuma extensao prepara a
+            // pagina nova nem segue atras da recuperacao.
+            try { hospedeiro?.encerrar() } catch (e: Exception) { }
+            hospedeiro = null
+        }
         if (falhaArranqueAtual?.etapa ==
             Logic.EtapaArranque.WEBVIEW
         ) {
             falhaArranqueAtual = null
         }
         val aba = if (abas.isEmpty()) {
-            gravarMarcaCriacaoWebView(true)
+            if (!gravarMarcaCriacaoWebView(true) &&
+                !marcaJaEmDisco()
+            ) {
+                marcaNaoGravouArranque = true
+                mostrarPlaceholderArranque(modoSeguro = false)
+                return
+            }
+            marcaNaoGravouArranque = false
             val criada = criarAba(ativar = true)
             if (criada == null) gravarMarcaCriacaoWebView(false)
             primeiraWebViewDoProcesso = false
@@ -4053,10 +4180,12 @@ class MainActivity : Activity() {
     }
 
     /** Link de fora nao pisa na pagina aberta: aba nova. */
-    private fun abaParaLinkExterno(): Aba? {
+    private fun abaParaLinkExterno(forcarNovaAba: Boolean = false): Aba? {
         if (abas.isEmpty()) return criarAba(ativar = true)
         val atual = abaAtiva
-        if (atual.url.isBlank() || atual.url == "about:blank") return atual
+        if (!forcarNovaAba &&
+            (atual.url.isBlank() || atual.url == "about:blank")
+        ) return atual
         val nova = criarAba(ativar = true)
         if (nova == null) {
             avisarNovaAbaFalhou()
@@ -4064,22 +4193,26 @@ class MainActivity : Activity() {
         return nova
     }
 
-    private fun tratarIntent(intent: Intent?) {
+    private fun tratarIntent(
+        intent: Intent?,
+        forcarNovaAba: Boolean = false,
+        drenandoFila: Boolean = false,
+    ) {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_VIEW -> intent.dataString?.let { url ->
                 if (Logic.urlPermitida(url)) {
-                    val destino = abaParaLinkExterno()
+                    val destino = abaParaLinkExterno(forcarNovaAba)
                     if (destino != null) {
                         intentTratado = true
                         carregarComDnsValidado(url, rapido = false, aba = destino)
                     } else {
                         // Limite de abas: link nao abriu, tentativa
                         // bloqueada invalida a segurada da ativa.
-                        invalidarSeguradaAtiva()
+                        if (!drenandoFila) invalidarSeguradaAtiva()
                     }
                 } else {
-                    invalidarSeguradaAtiva()
+                    if (!drenandoFila) invalidarSeguradaAtiva()
                     registrarPagina("Link externo bloqueado", url)
                     avisarCurto("Link bloqueado: so http/https publico")
                 }
@@ -4089,15 +4222,15 @@ class MainActivity : Activity() {
                 // comum compartilhado nao vira busca nem navegacao.
                 val url = Logic.extrairUrlHttpDoTexto(texto)
                 if (url != null) {
-                    val destino = abaParaLinkExterno()
+                    val destino = abaParaLinkExterno(forcarNovaAba)
                     if (destino != null) {
                         intentTratado = true
                         carregarComDnsValidado(url, rapido = false, aba = destino)
                     } else {
-                        invalidarSeguradaAtiva()
+                        if (!drenandoFila) invalidarSeguradaAtiva()
                     }
                 } else {
-                    invalidarSeguradaAtiva()
+                    if (!drenandoFila) invalidarSeguradaAtiva()
                     avisar("Texto compartilhado sem link http/https; nada aberto")
                     registrarPagina("Texto compartilhado sem link", null)
                 }
@@ -5068,6 +5201,20 @@ class MainActivity : Activity() {
                 }
 
                 override fun webViewParaPopupAutenticacao(): WebView? {
+                    // Recuperacao na tela: extensao nao cria
+                    // pagina nem remove a recuperacao sem ele
+                    // tocar em tentar (0.8.4).
+                    if (webViewIndisponivel) {
+                        registrar(
+                            "Extensoes: popup recusado na recuperacao",
+                        )
+                        avisar(
+                            "Login nao aberto: navegador em " +
+                                "recuperacao; toque em Tentar " +
+                                "abrir normal",
+                        )
+                        return null
+                    }
                     // Popup de login do painel vira aba visivel,
                     // com os cookies do perfil compartilhados.
                     val aba = criarAba(ativar = true) ?: run {
@@ -5349,6 +5496,13 @@ class MainActivity : Activity() {
                 "Pagina oficial: sem navegador externo " +
                     "(${e.javaClass.simpleName}); abrindo aqui",
             )
+        }
+        if (webViewIndisponivel) {
+            avisar(
+                "Pagina oficial nao abriu aqui: o navegador " +
+                    "esta em recuperacao",
+            )
+            return
         }
         val aba = criarAba(ativar = true)
         if (aba == null) {
@@ -5901,9 +6055,16 @@ class MainActivity : Activity() {
             mostrarDialogo(
                 dialogoPadrao(
                     titulo = "Pagina indisponivel",
-                    mensagem = "Nesta abertura a pagina nao " +
-                        "nasceu (veja a tela). O registro " +
-                        "continua acessivel.",
+                    mensagem = if (modoSeguroArranque ||
+                        placeholderArranque != null &&
+                        !primeiraWebViewDoProcesso) {
+                        "Nesta abertura a pagina nao nasceu " +
+                            "(veja a tela). O registro continua " +
+                            "acessivel."
+                    } else {
+                        "A pagina ainda esta nascendo. O " +
+                            "registro continua acessivel."
+                    },
                     botoes = listOf(
                         Triple("Registro de acoes", true) {
                             mostrarRegistro()

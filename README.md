@@ -1,7 +1,13 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.8.3** (0.8.3: arranque nativo
+do Sandro. Versao **0.8.4** (0.8.4: auditoria independente da 0.8.3
+aplicada — gravar a marca de morte virou pre-condicao para
+criar a pagina e limpar falhando retenta em vez de fingir;
+links recebidos na casca entram em fila e o segundo abre
+aba nova, nenhum se perde; popup de login e Pagina oficial
+nao desviam a recuperacao; "Abrir sem extensoes" encerra
+o hospedeiro antes de criar a aba. Sobre a 0.8.3: arranque nativo
 primeiro — a 0.8.2 ainda fechava ao abrir no S22 com o
 dialogo do Android culpando o WebView, sem a tela de
 recuperacao, porque a primeira WebView nascia dentro da

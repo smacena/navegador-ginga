@@ -2043,3 +2043,46 @@ Residual honesto: sem logcat, por que o provedor mata o
 processo neste aparelho continua nao provado; so o S22
 prova se a casca abre, se a marca captura a morte e se o
 guia destrava o motor.
+
+## Correcao 0.8.4 (auditoria independente da 0.8.3 aplicada)
+
+A rodada da 0.8.3 terminou sem relatorio final; estado
+auditado antes de afirmar: codigo existia, APK local era
+0.8.3/versionCode 22 com codigo novo no dex (mesmo tamanho
+do 0.8.2 por coincidencia de empacotamento, hash distinto),
+push c3d0d9b pousado, CI verde nos tres jobs e release
+latest conferida por download (0.8.3, SHA batendo, mesma
+chave fixa). Auditoria independente somente-leitura nao
+achou furo alto no caminho normal do S22, mas achou medios
+de borda, corrigidos nesta rodada: (1) commit da marca de
+morte falhando nao impedia a criacao nem era retentado ao
+limpar — agora gravar e pre-condicao e limpar falhando
+mantem a marca em memoria para retentar; (2) link recebido
+na casca substituia o original e o segundo cancelava a
+carga do primeiro — fila de links, segundo em diante em
+aba nova; (3) popup de autenticacao e fallback da Pagina
+oficial criavam aba sobre a recuperacao pos-pagina — trava
+webViewIndisponivel nos dois; (4) "Abrir sem extensoes"
+encerrava o hospedeiro so depois de criar a aba — encerra
+antes. Baixas corrigidas: <queries> com todos os pacotes
+candidatos do diagnostico e texto do menu na casca.
+Residuais declarados: falso-positivo de marca se o Android
+matar o processo nos 10 s pos-pagina (texto hedgeia, saida
+de um toque); fundo/Eco religando por alarme atras da
+recuperacao pos-pagina; fiacao Android do arranque sem
+teste automatizado (so logica pura em Correcao083Test) —
+compilacao nao cobre comportamento, so o S22 prova.
+Re-auditoria em cascata das correcoes 0.8.4 achou 3 medios
+de borda nas proprias correcoes, corrigidos na mesma
+rodada: fila de links com teto/filtro VIEW-SEND/dedup por
+URL; link bloqueado no dreno da fila nao invalida mais a
+carga segurada do link valido anterior; marca ja presente
+em disco satisfaz a pre-condicao, limpar estado reseta as
+prefs "ginga" e a causa aparece na tela, nao so em toast;
+segundo ciclo religa o hospedeiro quando "tentar normal"
+segue um "sem extensoes" que falhou. Baixas: menu distingue
+casca de recuperacao parada, popup recusado avisa e
+registra, intent original neutralizado apos o dreno.
+Residuais: falso-positivo de marca nos 10 s pos-pagina,
+fundo/Eco religando atras da recuperacao pos-pagina,
+fiacao Android sem teste automatizado.
