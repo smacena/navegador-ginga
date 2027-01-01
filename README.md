@@ -1,7 +1,21 @@
 # Navegador do Ginga
 
 Navegador Android leve e controlavel pelo Ginga, feito para o S22 Ultra
-do Sandro. Versao **0.8.2** (0.8.2: arranque endurecido —
+do Sandro. Versao **0.8.3** (0.8.3: arranque nativo
+primeiro — a 0.8.2 ainda fechava ao abrir no S22 com o
+dialogo do Android culpando o WebView, sem a tela de
+recuperacao, porque a primeira WebView nascia dentro da
+montagem da interface, antes de qualquer tela, e a morte
+era nativa. Agora a primeira tela e 100% nativa, com o
+diagnostico do provedor WebView (pacote e versao via
+PackageManager, sem criar pagina); a primeira WebView so
+nasce depois, em etapa isolada, com marca persistida
+gravada antes e limpa depois do sucesso. Se o processo
+morrer criando a pagina, a proxima abertura cai direto na
+recuperacao nativa, sem tentar sozinha: uma morte basta.
+Hospedeiro/extensoes e link recebido so depois da pagina
+existir, com saida "Abrir sem extensoes" na recuperacao.
+Sobre a 0.8.2: arranque endurecido —
 a 0.8.1 instalada do zero fechava ao abrir no S22 sem
 explicacao; agora cada etapa do arranque falha isolada com
 tela legivel e saidas (tentar de novo, limpar estado do app
@@ -814,3 +828,26 @@ de teste no S22 em `docs/TESTE-S22-FINAL.md`; detalhes,
 rotas pesquisadas e riscos em `docs/EXTENSAO-MUSE.md`;
 auditoria completa em `docs/AUDITORIA.md`. So o teste com
 a sua conta prova se a Meta aceita este ambiente no login.
+
+
+## Se o navegador fechar ao abrir (WebView)
+
+O navegador usa o motor WebView do Android. Se ele fechar
+ao abrir, ou o Android mostrar "Desinstalar as
+atualizacoes do WebView?", a proxima abertura mostra a
+tela de recuperacao com o diagnostico do provedor. Para
+consertar o motor, nesta ordem:
+
+1. Atualize o Android System WebView e o Chrome na Play
+   Store (a tela de recuperacao tem o botao direto).
+2. Reinicie o aparelho e abra o navegador de novo.
+3. Se continuar, limpe o cache do WebView: Configuracoes
+   do aparelho, Apps, Android System WebView,
+   Armazenamento, Limpar cache (nao limpe os dados).
+4. Ultimo recurso: se o Android mostrar de novo o aviso
+   "Desinstalar as atualizacoes do WebView?", aceitar
+   volta o motor para a versao de fabrica e costuma
+   destravar; depois atualize o WebView na Play Store
+   para nao ficar na versao antiga. Cancelar e o certo
+   enquanto houver outro caminho; aceitar e para quando
+   atualizar, reiniciar e limpar o cache nao resolveram.

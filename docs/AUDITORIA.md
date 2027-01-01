@@ -2000,3 +2000,46 @@ Residual honesto: so o S22 prova se o provedor WebView era a
 causa e se a recuperacao aparece; morte nativa do processo
 antes de qualquer tela continua possivel na primeira
 abertura, mas a segunda/terceira tem saida explicada.
+
+
+## Correcao 0.8.3 (0.8.2 fechava ao abrir, sem recuperacao)
+
+Relato real no S22: 0.8.2 instalada da release fechava ao
+abrir e voltava o dialogo do Android culpando o WebView,
+SEM a tela de recuperacao da 0.8.2. Segunda vez do mesmo
+componente travando a fila: arranque/WebView virou
+incremento proprio.
+
+Causa estrutural, com evidencia no codigo: a primeira
+WebView nascia dentro de montarInterface() (criarAba no
+fim da montagem), antes de qualquer tela poder aparecer e
+antes do hospedeiro; morte nativa ao carregar o provedor
+nesse ponto nao passa pelo try/catch Kotlin, entao nenhuma
+tela de recuperacao tinha chance. E o modo seguro da
+0.8.2 so ligava na terceira abertura (limiar de 2 falhas
+seguidas), ou seja, ele via fechar de novo antes de
+qualquer saida. O .so Rust nao participa do arranque
+(Core so carrega sob demanda, com fallback), e Eco/
+hospedeiro so subiam depois da primeira WebView: nao sao
+suspeitos do fechamento na abertura.
+
+Redesenho: primeira tela 100% nativa (casca sem WebView,
+com diagnostico do provedor via PackageManager, sem criar
+pagina); primeira WebView postada, em etapa isolada, com
+marca persistida (commit) gravada antes da criacao e limpa
+apos sucesso ou falha capturada. Morte nativa no meio
+deixa a marca: a proxima abertura abre direto na
+recuperacao nativa e nao tenta sozinha (uma morte basta;
+contador segue como segunda rede). Hospedeiro/extensoes e
+link recebido so depois da pagina existir; recuperacao
+ganhou diagnostico do provedor, guia de conserto em ordem
+(atualizar WebView/Chrome, reiniciar, limpar cache do
+WebView, ultimo recurso aceitar desinstalar atualizacoes
+pelo dialogo do sistema), botoes Play Store e "Abrir sem
+extensoes"; limpar estado tambem limpa a marca. Regressao
+em Correcao083Test (decisao por marca/contador,
+diagnostico saneado, guia completo e em ordem).
+Residual honesto: sem logcat, por que o provedor mata o
+processo neste aparelho continua nao provado; so o S22
+prova se a casca abre, se a marca captura a morte e se o
+guia destrava o motor.

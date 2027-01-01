@@ -321,12 +321,23 @@ class MainActivity : Activity() {
     // isolada e vira tela legivel; contador de arranques
     // seguidos sem estabilizar liga o modo seguro (sem
     // WebView nem hospedeiro ate ele mandar tentar).
-    private var modoSeguroArranque = false
+    @Volatile private var modoSeguroArranque = false
     private var falhaArranqueAtual: Logic.FalhaArranque? = null
-    private var webViewIndisponivel = false
+    @Volatile private var webViewIndisponivel = false
+    private var arranqueConcluido = false
+    @Volatile private var marcaPendenteProcesso = false
     private var placeholderArranque: View? = null
     private var telaErroArranque = false
     private var intentPendenteArranque: Intent? = null
+    // Arranque nativo primeiro (0.8.3): a marca de morte e
+    // gravada com commit ANTES de criar a primeira WebView do
+    // processo e limpa depois do sucesso. Marca presente na
+    // abertura = o processo morreu criando a pagina na vez
+    // passada (morte nativa, fora do try/catch): abre direto
+    // na recuperacao nativa, sem tentar sozinho de novo.
+    private var marcaMorteArranque = false
+    private var primeiraWebViewDoProcesso = true
+    private var semHospedeiroNestaAbertura = false
 
     /**
      * A aba capturada na decisao ainda vale no instante do efeito?
@@ -351,35 +362,44 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Contador de arranques seguidos sem estabilizar:
-        // incrementa ja (commit, nao apply: se o processo
-        // morrer no arranque, o numero fica) e zera quando a
-        // tela estabiliza. Dois seguidos = proxima abertura em
-        // modo seguro, com tela de recuperacao em vez de
-        // repetir o fechamento em silencio.
+        // Arranque nativo primeiro (0.8.3): le a marca de
+        // morte e o contador ANTES de qualquer WebView. A
+        // casca monta sem pagina; a primeira WebView so nasce
+        // depois, postada, em etapa isolada com a marca
+        // gravada. Marca presente = morreu criando na vez
+        // passada: recuperacao nativa direto, sem tentar
+        // sozinho. Contador segue como segunda rede.
+        val prefs = try {
+            getSharedPreferences("ginga", MODE_PRIVATE)
+        } catch (e: Exception) {
+            null
+        }
         val falhasSeguidas = try {
             Logic.contadorArranqueValido(
-                getSharedPreferences("ginga", MODE_PRIVATE)
-                    .getInt("arranque-falhas-seguidas", 0),
+                prefs?.getInt("arranque-falhas-seguidas", 0) ?: 0,
             )
         } catch (e: Exception) {
             0
         }
+        marcaMorteArranque = try {
+            prefs?.getBoolean("webview-criacao-pendente", false)
+                ?: false
+        } catch (e: Exception) {
+            false
+        }
+        val decisao = Logic.decisaoArranqueWebView(
+            marcaMorteArranque, falhasSeguidas,
+        )
         modoSeguroArranque =
-            Logic.modoArranque(falhasSeguidas) ==
-                Logic.ModoArranque.SEGURO
+            decisao != Logic.DecisaoArranqueWebView.CRIAR_APOS_CASCA
         try {
-            val gravou = getSharedPreferences("ginga", MODE_PRIVATE)
-                .edit()
-                .putInt(
+            val gravou = prefs?.edit()
+                ?.putInt(
                     "arranque-falhas-seguidas",
                     Logic.proximoContadorArranque(falhasSeguidas),
                 )
-                .commit()
+                ?.commit() ?: false
             if (!gravou) {
-                // Disco cheio: sem contador persistido, loop de
-                // crash nao ligaria o modo seguro. Registro
-                // depois que o registro carregar (abaixo).
                 falhaArranqueAtual = Logic.falhaArranque(
                     Logic.EtapaArranque.REGISTRO,
                     "CommitArranque",
@@ -410,10 +430,134 @@ class MainActivity : Activity() {
                 intentPendenteArranque = intent
             }
             registrar(
-                "Arranque em modo seguro apos " +
-                    "$falhasSeguidas aberturas sem estabilizar",
+                if (marcaMorteArranque) {
+                    "Arranque em recuperacao: processo morreu " +
+                        "criando a pagina na abertura anterior"
+                } else {
+                    "Arranque em modo seguro apos " +
+                        "$falhasSeguidas aberturas sem estabilizar"
+                },
             )
         } else {
+            // Casca nativa ja na tela. A primeira WebView
+            // nasce no proximo giro do looper, isolada e com
+            // a marca gravada antes; hospedeiro e link so
+            // depois dela existir.
+            // Depois do primeiro frame desenhado: a casca
+            // nativa e vista de verdade antes de a pagina
+            // nascer (Handler.post poderia rodar antes do
+            // primeiro desenho).
+            android.view.Choreographer.getInstance()
+                .postFrameCallback {
+                    relogio.post {
+                        if (!encerrada && !isFinishing &&
+                            !isDestroyed
+                        ) {
+                            criarPrimeiraWebViewArranque()
+                        }
+                    }
+                }
+        }
+        try {
+            atualizarCallbackVoltar()
+        } catch (e: Exception) {
+            // Voltar do sistema segue o padrao sem callback.
+        }
+    }
+
+    /** Grava/limpa a marca de morte com commit (sobrevive a morte). */
+    private fun gravarMarcaCriacaoWebView(pendente: Boolean) {
+        marcaPendenteProcesso = pendente
+        try {
+            val gravou = getSharedPreferences(
+                "ginga", MODE_PRIVATE,
+            ).edit()
+                .putBoolean("webview-criacao-pendente", pendente)
+                .commit()
+            if (!gravou) {
+                registrar(
+                    "Arranque: marca de criacao nao gravou " +
+                        "(pendente=$pendente)",
+                )
+            }
+        } catch (e: Exception) {
+            registrar("Arranque: marca de criacao nao gravou")
+        }
+    }
+
+    /**
+     * Pagina terminou de carregar com o processo vivo: a
+     * marca sai e o contador zera. Antes disso, morte
+     * assincrona de renderer/Eco ainda deixa a marca.
+     */
+    private fun confirmarArranqueEstavel() {
+        if (!marcaPendenteProcesso) return
+        gravarMarcaCriacaoWebView(false)
+        zerarContadorArranque()
+    }
+
+    /**
+     * Primeira WebView do processo, em etapa isolada: marca
+     * gravada antes, limpa depois do sucesso (ou da falha
+     * capturada, com o processo vivo). Morte nativa no meio
+     * deixa a marca, e a proxima abertura cai na recuperacao
+     * sem tentar sozinha. Hospedeiro/Eco e link recebido so
+     * depois da pagina existir: extensao nao participa do
+     * nascimento da primeira pagina.
+     */
+    private fun criarPrimeiraWebViewArranque() {
+        if (!primeiraWebViewDoProcesso || abas.isNotEmpty()) return
+        gravarMarcaCriacaoWebView(true)
+        val aba = criarAba(ativar = true)
+        primeiraWebViewDoProcesso = false
+        if (aba == null) {
+            // Falha capturada, processo vivo: marca sai.
+            gravarMarcaCriacaoWebView(false)
+            mostrarPlaceholderArranque(modoSeguro = false)
+            falhaArranqueAtual?.let { falha ->
+                registrar(
+                    "Arranque: falha ao ${falha.etapa.rotulo} " +
+                        "(${falha.tipoErro})",
+                )
+            }
+            return
+        }
+        concluirArranqueAposWebView(aba)
+    }
+
+    /** Hospedeiro, link guardado e estabilizacao pos-pagina. */
+    private fun concluirArranqueAposWebView(aba: Aba) {
+        if (arranqueConcluido) {
+            // Segundo ciclo de recuperacao pos-arranque:
+            // trata link guardado, carrega a pagina e agenda
+            // a limpeza da marca; hospedeiro ja de pe fica,
+            // salvo pedido explicito de abrir sem extensoes.
+            if (semHospedeiroNestaAbertura) {
+                try { hospedeiro?.encerrar() } catch (e: Exception) { }
+                hospedeiro = null
+            }
+            val pendente2 = intentPendenteArranque
+            intentPendenteArranque = null
+            if (pendente2 != null) {
+                etapaArranque(Logic.EtapaArranque.INTENT) {
+                    tratarIntent(pendente2)
+                }
+            } else if (aba.url.isBlank()) {
+                etapaArranque(Logic.EtapaArranque.WEBVIEW) {
+                    aba.view.loadUrl("about:blank")
+                }
+            }
+            relogio.postDelayed({
+                if (!encerrada) confirmarArranqueEstavel()
+            }, 10_000)
+            return
+        }
+        arranqueConcluido = true
+        if (semHospedeiroNestaAbertura && hospedeiro != null) {
+            try { hospedeiro?.encerrar() } catch (e: Exception) { }
+            hospedeiro = null
+        }
+        if (!semHospedeiroNestaAbertura && hospedeiro == null) {
             val hospedeiroOk = etapaArranque(
                 Logic.EtapaArranque.HOSPEDEIRO,
             ) {
@@ -421,63 +565,132 @@ class MainActivity : Activity() {
                 true
             } ?: false
             if (!hospedeiroOk) {
-                // Extensao nao derruba o navegador: sem
-                // hospedeiro, abas e controle seguem. Encerra
-                // antes de anular: fundo/servico orfao nao fica
-                // vivo sem dono nem duplica no recreate.
                 try { hospedeiro?.encerrar() } catch (e: Exception) { }
                 hospedeiro = null
-            }
-            if (webViewIndisponivel &&
-                (intent?.action == Intent.ACTION_VIEW ||
-                    intent?.action == Intent.ACTION_SEND)
-            ) {
-                // Link nao some: trata ao recuperar.
-                intentPendenteArranque = intent
-            } else {
-                etapaArranque(Logic.EtapaArranque.INTENT) {
-                    tratarIntent(intent)
-                }
-            }
-        }
-        try {
-            atualizarCallbackVoltar()
-        } catch (e: Exception) {
-            // Voltar do sistema segue o padrao sem callback.
-        }
-        if (!intentTratado && urlAtual.isBlank() &&
-            ::webView.isInitialized
-        ) {
-            etapaArranque(Logic.EtapaArranque.WEBVIEW) {
-                webView.loadUrl("about:blank")
-            }
-        }
-        falhaArranqueAtual?.let { falha ->
-            registrar(
-                "Arranque: falha ao ${falha.etapa.rotulo} " +
-                    "(${falha.tipoErro})",
-            )
-            // Placeholder ja explica na tela; dialogo so para
-            // falha que nao tem tela propria (hospedeiro etc.).
-            if (placeholderArranque == null) {
-                relogio.post {
-                    try {
-                        mostrarDialogoFalhaArranque(falha)
-                    } catch (e: Exception) {
-                        registrar("Arranque: dialogo de falha nao abriu")
+                falhaArranqueAtual?.let { falha ->
+                    registrar(
+                        "Arranque: falha ao ${falha.etapa.rotulo} " +
+                            "(${falha.tipoErro})",
+                    )
+                    relogio.post {
+                        try {
+                            mostrarDialogoFalhaArranque(falha)
+                        } catch (e: Exception) {
+                            registrar(
+                                "Arranque: dialogo de falha nao abriu",
+                            )
+                        }
                     }
                 }
             }
         }
-        if (!modoSeguroArranque && falhaArranqueAtual == null &&
-            placeholderArranque == null
-        ) {
-            // Tela de pe por 3 s sem falha = estabilizou. Com
-            // falha/placeholder, o contador fica: fechar e
-            // reabrir nao finge que estabilizou.
-            relogio.postDelayed({
-                if (!encerrada) zerarContadorArranque()
-            }, 3_000)
+        val pendente = intentPendenteArranque
+        intentPendenteArranque = null
+        // Link original da abertura e link recebido na casca:
+        // os dois sao tratados, nenhum descarta o outro.
+        val intentsAbertura = listOfNotNull(intent, pendente)
+            .distinct()
+            .filter {
+                it.action == Intent.ACTION_VIEW ||
+                    it.action == Intent.ACTION_SEND
+            }
+        for (intentDaAbertura in intentsAbertura) {
+            etapaArranque(Logic.EtapaArranque.INTENT) {
+                tratarIntent(intentDaAbertura)
+            }
+        }
+        if (!intentTratado && aba.url.isBlank()) {
+            etapaArranque(Logic.EtapaArranque.WEBVIEW) {
+                aba.view.loadUrl("about:blank")
+            }
+        }
+        try {
+            atualizarCallbackVoltar()
+        } catch (e: Exception) { }
+        // A marca so sai quando a pagina termina de carregar
+        // (onPageFinished) ou, no teto, 10 s depois: morte
+        // assincrona de renderer/fundo Eco na subida ainda
+        // deixa a marca para a proxima abertura.
+        relogio.postDelayed({
+            if (!encerrada) confirmarArranqueEstavel()
+        }, 10_000)
+    }
+
+    /**
+     * Diagnostico do provedor sem criar WebView: so
+     * PackageManager sobre os pacotes candidatos. Nunca
+     * instancia pagina nem carrega o provedor.
+     */
+    private fun diagnosticoProvedorTexto(): String {
+        val linhas = mutableListOf<String>()
+        for (pacote in listOf(
+            "com.google.android.webview",
+            "com.android.webview",
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.dev",
+            "com.chrome.canary",
+        )) {
+            val info = try {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(pacote, 0)
+            } catch (e: Exception) {
+                null
+            }
+            if (info != null) {
+                val estado = try {
+                    if (packageManager
+                            .getApplicationInfo(pacote, 0)
+                            .enabled
+                    ) {
+                        info.versionName
+                    } else {
+                        (info.versionName ?: "?") +
+                            " (desativado)"
+                    }
+                } catch (e: Exception) {
+                    info.versionName
+                }
+                linhas += Logic.diagnosticoProvedorWebView(
+                    pacote, estado,
+                )
+            }
+        }
+        return if (linhas.isEmpty()) {
+            Logic.diagnosticoProvedorWebView(null, null)
+        } else {
+            linhas.joinToString("\n")
+        }
+    }
+
+    /** Play Store na pagina do WebView; fallback navegador. */
+    private fun abrirPlayStoreWebView() {
+        val loja = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse(
+                "market://details?id=com.google.android.webview",
+            ),
+        ).setPackage("com.android.vending")
+        try {
+            startActivity(loja)
+            return
+        } catch (e: Exception) {
+            // Sem loja: pagina web do pacote.
+        }
+        try {
+            // Pacote fixo: sem ele, o fallback poderia cair
+            // neste proprio navegador se ele for o padrao.
+            startActivity(
+                Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse(
+                        "https://play.google.com/store/apps/" +
+                            "details?id=com.google.android.webview",
+                    ),
+                ).setPackage("com.android.chrome"),
+            )
+        } catch (e: Exception) {
+            avisarCurto("Nao consegui abrir a Play Store")
         }
     }
 
@@ -576,6 +789,11 @@ class MainActivity : Activity() {
             )
         }
         zerarContadorArranque()
+        gravarMarcaCriacaoWebView(false)
+        // Recreate retem o intent: link ja tratado nao abre
+        // de novo na nova instancia.
+        setIntent(Intent(Intent.ACTION_MAIN))
+        intentPendenteArranque = null
         recreate()
     }
 
@@ -1117,6 +1335,18 @@ class MainActivity : Activity() {
             setTextColor(corTexto)
             setOnCheckedChangeListener { _, ligado ->
                 if (ignorarInterruptor) return@setOnCheckedChangeListener
+                if (ligado && webViewIndisponivel) {
+                    // Casca/recuperacao 100% nativa: sessao
+                    // remota nao abre sem pagina (nem carrega
+                    // o nucleo Rust pelo status).
+                    ignorarInterruptor = true
+                    interruptor.isChecked = false
+                    ignorarInterruptor = false
+                    avisar(
+                        "Sessao so depois que a pagina abrir",
+                    )
+                    return@setOnCheckedChangeListener
+                }
                 if (ligado) escolherDuracao(abrir = true)
                 else fecharSessao("interruptor desligado")
             }
@@ -1181,13 +1411,47 @@ class MainActivity : Activity() {
         raiz.addView(recipienteWebView)
         montarSobreposicoesVelocidade()
         setContentView(raiz)
+        // Primeira tela 100% nativa (0.8.3): nenhuma WebView
+        // nasce aqui dentro. Modo seguro/marca de morte mostra
+        // a recuperacao; arranque normal mostra a casca e a
+        // pagina nasce postada, em etapa isolada.
         if (modoSeguroArranque) {
-            // Modo seguro: nenhum WebView nasce ate ele mandar
-            // tentar; a tela de recuperacao ocupa o recipiente.
             mostrarPlaceholderArranque(modoSeguro = true)
-        } else if (criarAba(ativar = true) == null) {
-            mostrarPlaceholderArranque(modoSeguro = false)
+        } else {
+            mostrarCascaArranque()
         }
+    }
+
+    /** Casca nativa enquanto a primeira pagina nao nasce. */
+    private fun mostrarCascaArranque() {
+        webViewIndisponivel = true
+        atualizarContadorAbas()
+        val caixa = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(corFundo)
+            setPadding(dp(24), dp(32), dp(24), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        caixa.addView(
+            textoEstilo(
+                "Abrindo a pagina...", 18f, corTexto,
+                negrito = true,
+            ),
+        )
+        caixa.addView(
+            textoEstilo(
+                diagnosticoProvedorTexto(), 14f, corSuave,
+            ).apply {
+                setPadding(0, dp(12), 0, 0)
+                setLineSpacing(0f, 1.3f)
+            },
+        )
+        placeholderArranque = caixa
+        recipienteWebView.addView(caixa)
+        trazerSobreposicoesParaFrente()
     }
 
     /**
@@ -1219,21 +1483,30 @@ class MainActivity : Activity() {
         } else {
             "A pagina nao abriu"
         }
-        val texto = if (modoSeguro) {
+        val texto = (if (modoSeguro && marcaMorteArranque) {
+            "Na abertura anterior o processo nao terminou " +
+                "de criar a pagina (morreu no caminho, ou foi " +
+                "encerrado bem nessa hora). " +
+                "Desta vez o navegador abriu so com a casca, " +
+                "sem pagina e sem extensoes, e nao vai tentar " +
+                "sozinho de novo. Nada foi apagado."
+        } else if (modoSeguro) {
             "O navegador nao estabilizou nas ultimas " +
-                "aberturas, entao " +
-                "desta vez ele abriu sem pagina e sem " +
-                "extensoes, para nao repetir o fechamento. " +
-                "Nada foi apagado. Toque em tentar para abrir " +
-                "normal; se fechar de novo, limpe o estado do " +
-                "app (extensoes e dados delas somem; logins " +
-                "de site ficam) ou atualize o WebView do " +
-                "aparelho."
+                "aberturas, entao desta vez ele abriu sem " +
+                "pagina e sem extensoes, para nao repetir o " +
+                "fechamento. Nada foi apagado."
         } else if (falha != null) {
             Logic.textoErroArranque(falha)
         } else {
             "A pagina nao nasceu desta vez. Nada foi apagado."
-        }
+        }) + "\n\n" + diagnosticoProvedorTexto() +
+            "\n\n" + Logic.guiaConsertoWebView() +
+            "\n\nLimpar o estado do app mantem os logins " +
+            "(perfil da pagina). Se limpar, tentar e cair " +
+            "aqui de novo, o perfil pode ser a causa: ai o " +
+            "caminho e limpar os dados do app nas " +
+            "Configuracoes do Android, sabendo que os " +
+            "logins somem."
         val caixa = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(corFundo)
@@ -1265,13 +1538,19 @@ class MainActivity : Activity() {
             })
         }
         botao("Tentar abrir normal") {
-            tentarRecuperarNaTela()
+            tentarRecuperarNaTela(semHospedeiro = false)
         }
-        botao("Limpar estado do app e reabrir") {
-            confirmarLimparEstado()
+        botao("Abrir sem extensoes") {
+            tentarRecuperarNaTela(semHospedeiro = true)
+        }
+        botao("Atualizar WebView na Play Store") {
+            abrirPlayStoreWebView()
         }
         botao("Configuracoes do WebView") {
             abrirConfiguracoesWebView()
+        }
+        botao("Limpar estado do app e reabrir") {
+            confirmarLimparEstado()
         }
         // Rolagem: paisagem/fonte grande nao esconde botoes.
         val rolagem = ScrollView(this).apply {
@@ -1293,18 +1572,24 @@ class MainActivity : Activity() {
      * trata o link guardado. Se o WebView continua sem
      * nascer, a recuperacao volta com a falha nova.
      */
-    private fun tentarRecuperarNaTela() {
-        // Contador so zera depois de estabilizar: se o
-        // processo morrer nesta tentativa, a proxima
-        // abertura volta ao modo seguro.
+    private fun tentarRecuperarNaTela(semHospedeiro: Boolean) {
+        // Tentativa mandada por ele: marca gravada antes de
+        // criar a pagina; se o processo morrer nela, a
+        // proxima abertura volta direto para esta tela.
         modoSeguroArranque = false
+        marcaMorteArranque = false
+        semHospedeiroNestaAbertura = semHospedeiro
         if (falhaArranqueAtual?.etapa ==
             Logic.EtapaArranque.WEBVIEW
         ) {
             falhaArranqueAtual = null
         }
         val aba = if (abas.isEmpty()) {
-            criarAba(ativar = true)
+            gravarMarcaCriacaoWebView(true)
+            val criada = criarAba(ativar = true)
+            if (criada == null) gravarMarcaCriacaoWebView(false)
+            primeiraWebViewDoProcesso = false
+            criada
         } else {
             abas.firstOrNull { it.id == estadoAbas.ativaId }
                 ?.also { mostrarAba(it) }
@@ -1313,48 +1598,7 @@ class MainActivity : Activity() {
             mostrarPlaceholderArranque(modoSeguro = false)
             return
         }
-        if (hospedeiro == null) {
-            val ok = etapaArranque(Logic.EtapaArranque.HOSPEDEIRO) {
-                iniciarHospedeiroExtensoes()
-                true
-            } ?: false
-            if (!ok) {
-                try { hospedeiro?.encerrar() } catch (e: Exception) { }
-                hospedeiro = null
-                falhaArranqueAtual?.let { mostrarDialogoFalhaArranque(it) }
-            }
-        }
-        val pendente = intentPendenteArranque
-        intentPendenteArranque = null
-        if (pendente != null) {
-            val okIntent = etapaArranque(
-                Logic.EtapaArranque.INTENT,
-            ) {
-                tratarIntent(pendente)
-                true
-            } ?: false
-            if (!okIntent) {
-                falhaArranqueAtual?.let {
-                    try {
-                        mostrarDialogoFalhaArranque(it)
-                    } catch (e: Exception) { }
-                }
-            }
-        } else if (aba.url.isBlank()) {
-            etapaArranque(Logic.EtapaArranque.WEBVIEW) {
-                aba.view.loadUrl("about:blank")
-            }
-        }
-        try {
-            atualizarCallbackVoltar()
-        } catch (e: Exception) { }
-        if (!webViewIndisponivel) {
-            relogio.postDelayed({
-                if (!encerrada && !webViewIndisponivel) {
-                    zerarContadorArranque()
-                }
-            }, 3_000)
-        }
+        concluirArranqueAposWebView(aba)
     }
 
     /** Detalhes do provedor WebView nas configuracoes. */
@@ -2325,6 +2569,7 @@ class MainActivity : Activity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                confirmarArranqueEstavel()
                 if (view != null && url != null) {
                     hospedeiro?.aoTerminarPagina(
                         aba.id.toInt(), view, url,
@@ -3755,8 +4000,13 @@ class MainActivity : Activity() {
     private fun abrirEndereco(entrada: String) {
         if (webViewIndisponivel || abas.isEmpty()) {
             avisar(
-                "Pagina indisponivel nesta abertura; " +
-                    "use Tentar abrir normal na tela",
+                if (!arranqueConcluido && !modoSeguroArranque) {
+                    "A pagina ainda esta abrindo; " +
+                        "tente de novo em instantes"
+                } else {
+                    "Pagina indisponivel nesta abertura; " +
+                        "use Tentar abrir normal na tela"
+                },
             )
             return
         }
@@ -4005,10 +4255,20 @@ class MainActivity : Activity() {
         ) {
             agendarTiqueVelocidade()
         }
-        if (::webView.isInitialized) webView.onResume()
+        if (::webView.isInitialized && !webViewIndisponivel) {
+            webView.onResume()
+        }
     }
 
     override fun onDestroy() {
+        // Fechamento normal com pagina de pe nao pune a
+        // proxima abertura (sessao curta legitima).
+        if (arranqueConcluido && !webViewIndisponivel &&
+            placeholderArranque == null
+        ) {
+            confirmarArranqueEstavel()
+            zerarContadorArranque()
+        }
         encerrada = true
         // Nenhum callback do relogio sobrevive a activity:
         // tique da sessao, descarga de eventos agregados,
@@ -4619,6 +4879,10 @@ class MainActivity : Activity() {
                     url: String,
                     ativar: Boolean,
                 ): Int? {
+                    // Recuperacao na tela: extensao nao cria
+                    // pagina nem remove a recuperacao sem ele
+                    // tocar em tentar.
+                    if (webViewIndisponivel) return null
                     // Aba nova (link externo do painel, login)
                     // precisa aparecer: painel em tela cheia
                     // fecha, ele reabre depois com o estado
@@ -4658,11 +4922,13 @@ class MainActivity : Activity() {
                 }
 
                 override fun ativarAbaReal(id: Int) {
+                    if (webViewIndisponivel) return
                     abas.firstOrNull { it.id.toInt() == id }
                         ?.let { mostrarAba(it) }
                 }
 
                 override fun navegarAbaReal(id: Int, url: String) {
+                    if (webViewIndisponivel) return
                     if (!Extensoes.ehUrlPaginaExtensao(url) &&
                         !urlPermitidaExtensao(url)
                     ) {
@@ -5643,7 +5909,7 @@ class MainActivity : Activity() {
                             mostrarRegistro()
                         },
                         Triple("Tentar abrir normal", false) {
-                            tentarRecuperarNaTela()
+                            tentarRecuperarNaTela(semHospedeiro = false)
                         },
                         Triple("Fechar", false) { },
                     ),

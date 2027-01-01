@@ -2348,4 +2348,107 @@ object Logic {
         } else {
             ModoArranque.NORMAL
         }
+
+    // ----------------------------------------------------------
+    // Arranque nativo primeiro (0.8.3). A 0.8.2 fechava ao
+    // abrir no S22 e voltava o dialogo do Android culpando o
+    // WebView, sem a tela de recuperacao: a primeira WebView
+    // nascia dentro de montarInterface(), antes de qualquer
+    // tela poder aparecer, e a morte era nativa (fora do
+    // try/catch Kotlin). Pior: o modo seguro so ligava na
+    // terceira abertura (limiar 2), entao ele via fechar de
+    // novo antes de qualquer saida.
+    //
+    // Redesenho: a primeira tela e 100% nativa (casca sem
+    // WebView), o diagnostico do provedor vem do
+    // PackageManager sem criar WebView, e a primeira WebView
+    // so nasce depois, em etapa isolada, com uma marca
+    // persistida (commit) gravada ANTES da criacao e limpa
+    // depois do sucesso. Se o processo morrer criando, a
+    // marca fica: o proximo arranque abre direto na
+    // recuperacao nativa e NAO tenta sozinho de novo. Uma
+    // morte basta; nao precisa fechar tres vezes.
+
+    /** Decisao do arranque quanto a primeira WebView. */
+    enum class DecisaoArranqueWebView {
+        /** Casca nativa primeiro; criar a WebView em seguida. */
+        CRIAR_APOS_CASCA,
+
+        /** Morreu criando na vez passada: recuperacao, sem tentar. */
+        RECUPERACAO_MARCA_MORTE,
+
+        /** Arranques seguidos sem estabilizar: modo seguro. */
+        RECUPERACAO_MODO_SEGURO,
+    }
+
+    fun decisaoArranqueWebView(
+        marcaMorteCriacao: Boolean,
+        falhasSeguidas: Int,
+    ): DecisaoArranqueWebView = when {
+        marcaMorteCriacao ->
+            DecisaoArranqueWebView.RECUPERACAO_MARCA_MORTE
+        modoSeguroArranque(falhasSeguidas) ->
+            DecisaoArranqueWebView.RECUPERACAO_MODO_SEGURO
+        else -> DecisaoArranqueWebView.CRIAR_APOS_CASCA
+    }
+
+    /**
+     * Diagnostico do provedor WebView para a tela de
+     * recuperacao, saneado: pacote e versao como o
+     * PackageManager contou, sem caminho nem segredo. Nulo
+     * vira "nao identificado", nunca inventa versao.
+     */
+    fun diagnosticoProvedorWebView(
+        pacote: String?,
+        versao: String?,
+    ): String {
+        val pacoteLimpo = (pacote ?: "")
+            .filter { it.isLetterOrDigit() || it == '.' || it == '_' }
+            .take(80)
+        val versaoLimpa = (versao ?: "")
+            .filter {
+                it.isLetterOrDigit() || it in "._-+ "
+            }
+            .trim()
+            .take(40)
+        return when {
+            pacoteLimpo.isBlank() ->
+                "Provedor WebView: nenhum pacote candidato " +
+                    "encontrado sem criar pagina. Pode estar " +
+                    "quebrado, desativado ou fora da lista " +
+                    "conhecida."
+            versaoLimpa.isBlank() ->
+                "Pacote candidato a provedor: $pacoteLimpo " +
+                    "(versao nao informada)."
+            else ->
+                "Pacote candidato a provedor: $pacoteLimpo, " +
+                    "versao $versaoLimpa."
+        }
+    }
+
+    /**
+     * Guia de conserto do provedor, em ordem, pt-BR direto.
+     * O ultimo passo e o dialogo do sistema que ele vinha
+     * cancelando: aceitar so como ultimo recurso, sabendo o
+     * que acontece (volta a versao de fabrica do WebView;
+     * depois atualiza de novo pela Play Store).
+     */
+    fun guiaConsertoWebView(): String =
+        "Para consertar o motor, nesta ordem:\n" +
+            "1. Atualize o Android System WebView e o " +
+            "Chrome na Play Store.\n" +
+            "2. Reinicie o aparelho e abra o navegador " +
+            "de novo.\n" +
+            "3. Se continuar, limpe o cache do WebView: " +
+            "Configuracoes do aparelho, Apps, Android " +
+            "System WebView, Armazenamento, Limpar cache " +
+            "(nao limpe os dados).\n" +
+            "4. Ultimo recurso: se o Android mostrar de " +
+            "novo o aviso \"Desinstalar as atualizacoes " +
+            "do WebView?\", aceitar volta o motor para a " +
+            "versao de fabrica e costuma destravar; " +
+            "depois atualize o WebView na Play Store " +
+            "para nao ficar na versao antiga. Ate aqui " +
+            "voce tocou Cancelar, que era o certo " +
+            "enquanto havia outro caminho."
 }
